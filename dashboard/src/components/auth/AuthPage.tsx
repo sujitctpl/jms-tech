@@ -144,7 +144,7 @@ export const AuthPage: React.FC = () => {
                   <div className="w-5 h-5 rounded-full bg-blue-500/20 text-blue-400 flex items-center justify-center shrink-0 mt-0.5">
                     ✓
                   </div>
-                  <span>Real-time visitor footfall & AI new vs. returning tracking</span>
+                  <span>Real-time visitor footfall & AI visitor tracking</span>
                 </li>
                 <li className="flex items-start gap-2.5">
                   <div className="w-5 h-5 rounded-full bg-blue-500/20 text-blue-400 flex items-center justify-center shrink-0 mt-0.5">

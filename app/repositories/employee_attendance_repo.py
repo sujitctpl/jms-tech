@@ -240,6 +240,43 @@ class EmployeeAttendanceRepository:
 
         return query.order_by(EmployeeAttendanceLog.timestamp.desc()).limit(limit).all()
 
+    def get_day_segments(self, employee_uuid: uuid.UUID, target_date: date) -> List[dict]:
+        """
+        Pairs a day's CHECK_IN / CHECK_OUT logs into [{check_in, check_out}] segments.
+        A check-in with no later check-out (or followed by another check-in) has check_out=None;
+        a check-out with no open check-in has check_in=None. PRESENCE events are ignored.
+        """
+        window_start = datetime.combine(target_date, time.min, tzinfo=timezone.utc) - timedelta(days=1)
+        window_end = window_start + timedelta(days=3)
+        logs = (
+            self.db.query(EmployeeAttendanceLog)
+            .filter(
+                EmployeeAttendanceLog.employee_id == employee_uuid,
+                EmployeeAttendanceLog.timestamp >= window_start,
+                EmployeeAttendanceLog.timestamp < window_end,
+                EmployeeAttendanceLog.event_type.in_(["CHECK_IN", "CHECK_OUT"]),
+            )
+            .order_by(EmployeeAttendanceLog.timestamp.asc())
+            .all()
+        )
+
+        segments: List[dict] = []
+        open_seg: Optional[dict] = None
+        for lg in logs:
+            ts = ensure_tz_aware(lg.timestamp)
+            if ts.date() != target_date:
+                continue
+            if lg.event_type == "CHECK_IN":
+                # Back-to-back check-ins: the earlier visit never recorded an exit.
+                open_seg = {"check_in": ts, "check_out": None}
+                segments.append(open_seg)
+            elif open_seg is not None:
+                open_seg["check_out"] = ts
+                open_seg = None
+            else:
+                segments.append({"check_in": None, "check_out": ts})
+        return segments
+
     def mark_absences(self, target_date: date) -> int:
         """
         Creates ABSENT daily attendance records for all active employees

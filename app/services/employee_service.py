@@ -432,6 +432,7 @@ class EmployeeService:
                     is_early_departure=r.is_early_departure,
                     early_departure_minutes=r.early_departure_minutes,
                     status=r.status,
+                    segments=self.attendance_repo.get_day_segments(r.employee_id, r.date),
                 )
             )
             if r.status == "PRESENT":

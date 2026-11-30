@@ -1,0 +1,192 @@
+{
+ "VIS-2026-1042": {
+  "entry": "VIS-2026-1042_1795771999.jpg",
+  "exit": "VIS-2026-1042_exit_1795768180.jpg",
+  "label": "different"
+ },
+ "VIS-2026-1043": {
+  "entry": "VIS-2026-1043_1795759657.jpg",
+  "exit": "VIS-2026-1043_exit_1795759739.jpg",
+  "label": "different"
+ },
+ "VIS-2026-1044": {
+  "entry": "VIS-2026-1044_1795759659.jpg",
+  "exit": "VIS-2026-1044_exit_1795770455.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1045": {
+  "entry": "VIS-2026-1045_1795759734.jpg",
+  "exit": "VIS-2026-1045_exit_1795768371.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1048": {
+  "entry": "VIS-2026-1048_1795763088.jpg",
+  "exit": "VIS-2026-1048_exit_1795763199.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1049": {
+  "entry": "VIS-2026-1049_1795764484.jpg",
+  "exit": "VIS-2026-1049_exit_1795764498.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1051": {
+  "entry": "VIS-2026-1051_1795764984.jpg",
+  "exit": "VIS-2026-1051_exit_1795765269.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1052": {
+  "entry": "VIS-2026-1052_1795765302.jpg",
+  "exit": "VIS-2026-1052_exit_1795769803.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1053": {
+  "entry": "VIS-2026-1053_1795765968.jpg",
+  "exit": "VIS-2026-1053_exit_1795766203.jpg",
+  "label": "different"
+ },
+ "VIS-2026-1058": {
+  "entry": "VIS-2026-1058_1795766210.jpg",
+  "exit": "VIS-2026-1058_exit_1795766797.jpg",
+  "label": "different"
+ },
+ "VIS-2026-1060": {
+  "entry": "VIS-2026-1060_1795766785.jpg",
+  "exit": "VIS-2026-1060_exit_1795769591.jpg",
+  "label": "different"
+ },
+ "VIS-2026-1063": {
+  "entry": "VIS-2026-1063_1795766851.jpg",
+  "exit": "VIS-2026-1063_exit_1795770959.jpg",
+  "label": "different"
+ },
+ "VIS-2026-1069": {
+  "entry": "VIS-2026-1069_1795768377.jpg",
+  "exit": "VIS-2026-1069_exit_1795778364.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1070": {
+  "entry": "VIS-2026-1070_1795768491.jpg",
+  "exit": "VIS-2026-1070_exit_1795768609.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1071": {
+  "entry": "VIS-2026-1071_1795769361.jpg",
+  "exit": "VIS-2026-1071_exit_1795770951.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1072": {
+  "entry": "VIS-2026-1072_1795769643.jpg",
+  "exit": "VIS-2026-1072_exit_1795769978.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1075": {
+  "entry": "VIS-2026-1075_1795770563.jpg",
+  "exit": "VIS-2026-1075_exit_1795771237.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1076": {
+  "entry": "VIS-2026-1076_1795770626.jpg",
+  "exit": "VIS-2026-1076_exit_1795771167.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1078": {
+  "entry": "VIS-2026-1078_1795770888.jpg",
+  "exit": "VIS-2026-1078_exit_1795775843.jpg",
+  "label": "different"
+ },
+ "VIS-2026-1080": {
+  "entry": "VIS-2026-1080_1795771037.jpg",
+  "exit": "VIS-2026-1080_exit_1795776419.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1081": {
+  "entry": "VIS-2026-1081_1795771171.jpg",
+  "exit": "VIS-2026-1081_exit_1795772111.jpg",
+  "label": "different"
+ },
+ "VIS-2026-1084": {
+  "entry": "VIS-2026-1084_1795775692.jpg",
+  "exit": "VIS-2026-1084_exit_1795779113.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1085": {
+  "entry": "VIS-2026-1085_1795775752.jpg",
+  "exit": "VIS-2026-1085_exit_1795776421.jpg",
+  "label": "different"
+ },
+ "VIS-2026-1086": {
+  "entry": "VIS-2026-1086_1795775876.jpg",
+  "exit": "VIS-2026-1086_exit_1795775961.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1088": {
+  "entry": "VIS-2026-1088_1795776028.jpg",
+  "exit": "VIS-2026-1088_exit_1795776207.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1090": {
+  "entry": "VIS-2026-1090_1795778052.jpg",
+  "exit": "VIS-2026-1090_exit_1795778089.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1092": {
+  "entry": "VIS-2026-1092_1795778062.jpg",
+  "exit": "VIS-2026-1092_exit_1795778159.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1093": {
+  "entry": "VIS-2026-1093_1795778108.jpg",
+  "exit": "VIS-2026-1093_exit_1795779166.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1099": {
+  "entry": "VIS-2026-1099_1796014185.jpg",
+  "exit": "VIS-2026-1099_exit_1796014515.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1100": {
+  "entry": "VIS-2026-1100_1796014195.jpg",
+  "exit": "VIS-2026-1100_exit_1796016508.jpg",
+  "label": "different"
+ },
+ "VIS-2026-1103": {
+  "entry": "VIS-2026-1103_1796014247.jpg",
+  "exit": "VIS-2026-1103_exit_1796015107.jpg",
+  "label": "different"
+ },
+ "VIS-2026-1105": {
+  "entry": "VIS-2026-1105_1796014414.jpg",
+  "exit": "VIS-2026-1105_exit_1796014676.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1106": {
+  "entry": "VIS-2026-1106_1796014466.jpg",
+  "exit": "VIS-2026-1106_exit_1796014581.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1116": {
+  "entry": "VIS-2026-1116_1796015722.jpg",
+  "exit": "VIS-2026-1116_exit_1796015804.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1123": {
+  "entry": "VIS-2026-1123_1796016859.jpg",
+  "exit": "VIS-2026-1123_exit_1796018720.jpg",
+  "label": "different"
+ },
+ "VIS-2026-1127": {
+  "entry": "VIS-2026-1127_1796017655.jpg",
+  "exit": "VIS-2026-1127_exit_1796018730.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1130": {
+  "entry": "VIS-2026-1130_1796018231.jpg",
+  "exit": "VIS-2026-1130_exit_1796018311.jpg",
+  "label": "same"
+ },
+ "VIS-2026-1131": {
+  "entry": "VIS-2026-1131_1796018413.jpg",
+  "exit": "VIS-2026-1131_exit_1796018514.jpg",
+  "label": "same"
+ }
+}

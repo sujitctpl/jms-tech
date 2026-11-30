@@ -5,14 +5,12 @@ import { TrendingUp, Clock, Info, Flame, Users, Calendar, ArrowUpRight } from 'l
 export const PeakHoursView: React.FC = () => {
   const { metrics, dateFilter } = useShowroom();
 
-  const [chartMode, setChartMode] = useState<'comparative' | 'stacked' | 'new_only'>('comparative');
+  const [chartMode, setChartMode] = useState<'comparative' | 'walkins'>('comparative');
   const [selectedHourIdx, setSelectedHourIdx] = useState<number>(8); // Default to 5:00 - 6:00 PM peak
   const TARGET_HOURLY = [8, 12, 18, 16, 12, 10, 15, 20, 25, 22, 12];
   const selectedSlot = metrics.hourlyChartData[selectedHourIdx] || {
     hour: '09:00 - 10:00 AM',
     visitors: 0,
-    newVisitors: 0,
-    returningVisitors: 0,
     testRides: 0,
     deliveries: 0,
   };
@@ -202,25 +200,14 @@ export const PeakHoursView: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => setChartMode('stacked')}
+              onClick={() => setChartMode('walkins')}
               className={`px-3 py-1.5 text-xs font-bold rounded-lg transition ${
-                chartMode === 'stacked'
+                chartMode === 'walkins'
                   ? 'bg-blue-600 text-white shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Stacked Flow
-            </button>
-            <button
-              type="button"
-              onClick={() => setChartMode('new_only')}
-              className={`px-3 py-1.5 text-xs font-bold rounded-lg transition ${
-                chartMode === 'new_only'
-                  ? 'bg-blue-600 text-white shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              New Only
+              Walk-ins Only
             </button>
           </div>
         </div>
@@ -259,10 +246,6 @@ export const PeakHoursView: React.FC = () => {
               <div className="flex items-center gap-2.5 text-xs text-slate-600 mt-1 flex-wrap">
                 <span><strong>{selectedSlot.visitors}</strong> Total Visitors</span>
                 <span>•</span>
-                <span className="text-blue-700 font-semibold">{selectedSlot.newVisitors} New Walk-ins</span>
-                <span>•</span>
-                <span className="text-indigo-700 font-semibold">{selectedSlot.returningVisitors} Returning</span>
-                <span>•</span>
                 <span className="text-amber-700 font-semibold">Target: {TARGET_HOURLY[selectedHourIdx]}</span>
               </div>
             </div>
@@ -297,7 +280,6 @@ export const PeakHoursView: React.FC = () => {
 
               const actualHeightPct = Math.round((slot.visitors / maxScale) * 100);
               const targetHeightPct = Math.round((targetVal / maxScale) * 100);
-              const newRatio = slot.visitors > 0 ? (slot.newVisitors / slot.visitors) * 100 : 50;
 
               return (
                 <div
@@ -346,36 +328,11 @@ export const PeakHoursView: React.FC = () => {
                         />
                       </div>
                     </div>
-                  ) : chartMode === 'stacked' ? (
-                    /* Stacked Flow: New vs Returning */
-                    <div
-                      className={`w-full max-w-[40px] rounded-t-xl overflow-hidden flex flex-col justify-end transition-all ${
-                        isSelected
-                          ? 'ring-3 ring-blue-500 shadow-md scale-105'
-                          : isPeak
-                          ? 'ring-2 ring-red-400 shadow-xs'
-                          : 'group-hover:opacity-90'
-                      }`}
-                      style={{ height: `${Math.max(actualHeightPct, 12)}%` }}
-                    >
-                      <div
-                        className="w-full bg-gradient-to-t from-indigo-500 to-indigo-400"
-                        style={{ height: `${100 - newRatio}%` }}
-                      />
-                      <div
-                        className={`w-full ${
-                          isPeak
-                            ? 'bg-gradient-to-t from-red-600 to-rose-500'
-                            : 'bg-gradient-to-t from-blue-700 to-blue-500'
-                        }`}
-                        style={{ height: `${newRatio}%` }}
-                      />
-                    </div>
                   ) : (
-                    /* New Walk-ins Only */
+                    /* Walk-ins Only */
                     <div
                       className="w-full max-w-[36px] rounded-t-xl bg-gradient-to-t from-blue-700 to-cyan-400 transition-all group-hover:brightness-105"
-                      style={{ height: `${Math.max(Math.round((slot.newVisitors / maxScale) * 100), 10)}%` }}
+                      style={{ height: `${Math.max(Math.round((slot.visitors / maxScale) * 100), 10)}%` }}
                     />
                   )}
 
@@ -414,11 +371,7 @@ export const PeakHoursView: React.FC = () => {
                 <>
                   <span className="flex items-center gap-1.5 font-semibold text-blue-700">
                     <span className="w-2.5 h-2.5 rounded-sm bg-blue-600 inline-block" />
-                    New First-time Walk-ins
-                  </span>
-                  <span className="flex items-center gap-1.5 font-semibold text-indigo-700">
-                    <span className="w-2.5 h-2.5 rounded-sm bg-indigo-500 inline-block" />
-                    Returning Customers
+                    Walk-ins
                   </span>
                   <span className="flex items-center gap-1.5 font-semibold text-red-600">
                     <span className="w-2.5 h-2.5 rounded-sm bg-red-600 inline-block" />

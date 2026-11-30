@@ -720,6 +720,60 @@ class CameraService {
   }
 
   /**
+   * Undo a wrongly recorded exit: the visitor is still inside
+   */
+  async undoVisitorExit(personId: string): Promise<boolean> {
+    try {
+      const res = await fetch(`${this.getBaseUrl()}/api/v1/visitors/${encodeURIComponent(personId)}/undo-exit`, {
+        method: 'POST',
+      });
+      return res.ok;
+    } catch (e) {
+      console.warn('[CameraService] Failed to undo visitor exit:', e);
+      return false;
+    }
+  }
+
+  /**
+   * Staff confirms a flagged exit match is the right person (clears the review flag)
+   */
+  async confirmVisitorExit(personId: string): Promise<boolean> {
+    try {
+      const res = await fetch(`${this.getBaseUrl()}/api/v1/visitors/${encodeURIComponent(personId)}/confirm-exit`, {
+        method: 'POST',
+      });
+      return res.ok;
+    } catch (e) {
+      console.warn('[CameraService] Failed to confirm visitor exit:', e);
+      return false;
+    }
+  }
+
+  /**
+   * Admin correction: the other record is the SAME person. The earlier record is kept and absorbs the
+   * later one's visits. Resolves to null with an error message when the server refuses (e.g. overlap).
+   */
+  async mergeVisitors(personId: string, mergeWith: string): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const res = await fetch(`${this.getBaseUrl()}/api/v1/visitors/${encodeURIComponent(personId)}/merge`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ merge_with: mergeWith }),
+      });
+      if (res.ok) return { ok: true };
+      let detail = `Merge failed (${res.status})`;
+      try {
+        const body = await res.json();
+        if (typeof body?.detail === 'string') detail = body.detail;
+      } catch { /* keep default */ }
+      return { ok: false, error: detail };
+    } catch (e) {
+      console.warn('[CameraService] Failed to merge visitors:', e);
+      return { ok: false, error: 'Could not reach the server.' };
+    }
+  }
+
+  /**
    * Mark visitor departure with checkout time
    */
   async checkoutVisitor(personId: string, exitTime: string): Promise<any | null> {

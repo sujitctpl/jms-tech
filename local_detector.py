@@ -1494,6 +1494,9 @@ class VisitorZoneTracker:
       with the backend CRM and Tag Visitor modal card.
     - Automatically marks departure time and zone breakdown when visitors leave the camera view.
     """
+    # Seconds of continuous staff contact / department engagement that ends a waiting streak.
+    ATTENDED_RESET_SECONDS = 10.0
+
     def __init__(self, sync_client: Optional[Any] = None, sync_interval: float = 4.0, waiting_cutoff_seconds: float = 900.0):
         self.sync_client = sync_client
         self.sync_interval = float(sync_interval)
@@ -1608,10 +1611,20 @@ class VisitorZoneTracker:
             if zone_name not in session["zone_dwell"]:
                 session["zone_dwell"][zone_name] = 0.0
 
-        # Waiting time accumulates ONLY if visitor is unassisted in the showroom
-        # (no employee nearby and not engaged in a department)
+        # Waiting time is CONTINUOUS: `waiting_seconds` is the length of the current
+        # unassisted streak (no employee nearby and not engaged in a department).
+        # Once the visitor has been attended for >= ATTENDED_RESET_SECONDS in a row the
+        # streak restarts from zero. The short grace avoids resetting on a staff
+        # detection flicker. `waiting_breach` stays sticky once a streak hit the cutoff.
         is_waiting_now = (not is_employee_nearby) and (not is_in_dept_raw)
         session["is_waiting"] = is_waiting_now
+
+        if is_waiting_now:
+            session["attended_streak"] = 0.0
+        else:
+            session["attended_streak"] = session.get("attended_streak", 0.0) + delta
+            if session["attended_streak"] >= self.ATTENDED_RESET_SECONDS:
+                session["waiting_seconds"] = 0.0
 
         max_dwell = max(0.0, now_ts - session.get("first_seen_ts", now_ts))
         session["waiting_seconds"] = min(session.get("waiting_seconds", 0.0), max_dwell)
@@ -3369,8 +3382,8 @@ class SpatialTemporalHandoffTracker:
                 sig["display_id"] = display_id
             if first_seen_ts is not None:
                 sig["first_seen_ts"] = min(sig.get("first_seen_ts", first_seen_ts), first_seen_ts)
-            if waiting_seconds > sig.get("waiting_seconds", 0.0):
-                sig["waiting_seconds"] = float(waiting_seconds)
+            # Latest value wins: waiting is a continuous streak that can reset.
+            sig["waiting_seconds"] = float(waiting_seconds)
             if waiting_breach:
                 sig["waiting_breach"] = True
             if zone_dwell:
@@ -4844,13 +4857,18 @@ def run_local_detector(
                                 vis_timer_str = f"{v_h}:{v_m:02d}:{v_s:02d}" if v_h > 0 else f"{v_m:02d}:{v_s:02d}"
 
                             # Cross-camera waiting metrics check & sync
-                            xc_sec, xc_breach = cross_cam_tracker.get_visitor_waiting(pid_val)
-                            if xc_sec > w_sec or (xc_breach and not is_breach):
-                                tid_str = str(obj_id)
-                                if tid_str in visitor_zone_tracker.sessions:
-                                    visitor_zone_tracker.sessions[tid_str]["waiting_seconds"] = max(w_sec, xc_sec)
-                                    visitor_zone_tracker.sessions[tid_str]["waiting_breach"] = is_breach or xc_breach
-                                w_sec, is_waiting, is_breach, w_fmt = visitor_zone_tracker.get_waiting_info(obj_id)
+                            # Seed a fresh local session from the cross-camera streak ONCE, so a
+                            # handoff continues the streak; afterwards the local session is
+                            # authoritative (otherwise a reset would be undone by the stale max).
+                            tid_str = str(obj_id)
+                            sess_xc = visitor_zone_tracker.sessions.get(tid_str)
+                            if sess_xc is not None and not sess_xc.get("xc_seeded"):
+                                sess_xc["xc_seeded"] = True
+                                xc_sec, xc_breach = cross_cam_tracker.get_visitor_waiting(pid_val)
+                                if xc_sec > w_sec or (xc_breach and not is_breach):
+                                    sess_xc["waiting_seconds"] = max(w_sec, xc_sec)
+                                    sess_xc["waiting_breach"] = is_breach or xc_breach
+                                    w_sec, is_waiting, is_breach, w_fmt = visitor_zone_tracker.get_waiting_info(obj_id)
 
                             cross_cam_tracker.update_visitor_waiting(
                                 person_id=pid_val,

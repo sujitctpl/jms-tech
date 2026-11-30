@@ -144,7 +144,6 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const [hoveredHourIndex, setHoveredHourIndex] = useState<number | null>(null);
   const [chartStyle, setChartStyle] = useState<'wave' | 'dual' | 'stacked'>('wave');
   const [chartTimeframe, setChartTimeframe] = useState<'today' | 'yesterday' | 'week'>('today');
-  const [chartViewMode, setChartViewMode] = useState<'combined' | 'new' | 'returning'>('combined');
 
   // AI Face Snapshot Inspection Modal
   const [inspectedVisitor, setInspectedVisitor] = useState<VisitorRecord | null>(null);
@@ -246,7 +245,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       </div>
 
       {/* ⚠️ UNATTENDED WAITING ATTENTION BANNER (< 15 MINS) */}
-      {metrics.unattendedWaitingCount > 0 && metrics.waitingBreachCount === 0 && (
+      {metrics.unattendedWaitingCount > 0 && metrics.activeBreachCount === 0 && (
         <div className="bg-gradient-to-r from-amber-500/15 via-orange-500/10 to-amber-500/5 border-2 border-amber-300 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm animate-fadeIn">
           <div className="flex items-start gap-3.5">
             <div className="p-2.5 bg-amber-100 text-amber-800 rounded-xl shrink-0 mt-0.5 border border-amber-300">
@@ -322,7 +321,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 </span>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                Total footfall, new vs. returning breakdown, and interactive hourly distribution
+                Total footfall and interactive hourly distribution
               </p>
             </div>
           </div>
@@ -371,8 +370,8 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </div>
         </div>
 
-        {/* 5 Elevated KPI Cards */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 sm:gap-4 mb-6">
+        {/* 3 Elevated KPI Cards */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-4 mb-6">
           {/* Total Visitors Today */}
           <div className="p-5 rounded-2xl bg-gradient-to-br from-blue-50/70 via-slate-50/40 to-white border border-blue-200/70 shadow-xs hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 group">
             <div className="flex items-center justify-between mb-3">
@@ -403,81 +402,30 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             </div>
           </div>
 
-          {/* New Visitors */}
-          <div className="p-5 rounded-2xl bg-gradient-to-br from-emerald-50/70 via-slate-50/40 to-white border border-emerald-200/70 shadow-xs hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 group">
-            <div className="flex items-center justify-between mb-3">
-              <div className="flex items-center gap-1.5">
-                <span className="text-xs font-bold text-emerald-950 uppercase tracking-wider">New Visitors</span>
-                <MetricInfoTooltip
-                  title="New Visitors"
-                  description="First-time customers entering the showroom with no prior biometric record in the 14-day history."
-                />
-              </div>
-              <div className="p-2 rounded-xl bg-emerald-100/70 text-emerald-700 border border-emerald-200/60 group-hover:scale-110 transition-transform">
-                <Sparkles className="w-4 h-4" />
-              </div>
-            </div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-3xl sm:text-4xl font-extrabold text-slate-900 font-['Outfit'] tracking-tight">
-                {metrics.newVisitors}
-              </span>
-              <span className="text-xs font-bold text-emerald-800 bg-emerald-100/80 px-2 py-0.5 rounded-md border border-emerald-200/60">
-                {metrics.newVisitorPct}% share
-              </span>
-            </div>
-            <p className="text-[11px] text-slate-600 font-medium mt-3">First-time showroom walk-ins</p>
-          </div>
-
-          {/* Returning Visitors */}
-          <div className="p-5 rounded-2xl bg-gradient-to-br from-indigo-50/70 via-slate-50/40 to-white border border-indigo-200/70 shadow-xs hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 group">
-            <div className="flex items-center justify-between mb-3">
-              <div className="flex items-center gap-1.5">
-                <span className="text-xs font-bold text-indigo-950 uppercase tracking-wider">Returning</span>
-                <MetricInfoTooltip
-                  title="Returning Visitors"
-                  description="Repeat customers who previously visited the showroom (for follow-ups, test rides, or delivery)."
-                />
-              </div>
-              <div className="p-2 rounded-xl bg-indigo-100/70 text-indigo-700 border border-indigo-200/60 group-hover:scale-110 transition-transform">
-                <UserCheck className="w-4 h-4" />
-              </div>
-            </div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-3xl sm:text-4xl font-extrabold text-slate-900 font-['Outfit'] tracking-tight">
-                {metrics.returningVisitors}
-              </span>
-              <span className="text-xs font-bold text-indigo-800 bg-indigo-100/80 px-2 py-0.5 rounded-md border border-indigo-200/60">
-                {metrics.returningVisitorPct}% share
-              </span>
-            </div>
-            <p className="text-[11px] text-slate-600 font-medium mt-3">Repeat visits & test ride follow-ups</p>
-          </div>
-
-          {/* Day-over-Day Comparison */}
+          {/* Currently In Showroom (live occupancy) */}
           <div className="p-5 rounded-2xl bg-gradient-to-br from-purple-50/70 via-slate-50/40 to-white border border-purple-200/70 shadow-xs hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 group">
             <div className="flex items-center justify-between mb-3">
               <div className="flex items-center gap-1.5">
-                <span className="text-xs font-bold text-purple-950 uppercase tracking-wider">Day-over-Day</span>
+                <span className="text-xs font-bold text-purple-950 uppercase tracking-wider">In Showroom Now</span>
                 <MetricInfoTooltip
-                  title="Day-over-Day Footfall Growth"
-                  description="Percentage comparison of today's customer footfall relative to total visitors yesterday."
+                  title="Currently In Showroom"
+                  description="Visitors who have entered and not yet been detected leaving. Also shows how many have already departed and the average time spent per visit."
                 />
               </div>
               <div className="p-2 rounded-xl bg-purple-100/70 text-purple-700 border border-purple-200/60 group-hover:scale-110 transition-transform">
-                <TrendingUp className="w-4 h-4" />
+                <Users className="w-4 h-4" />
               </div>
             </div>
             <div className="flex items-baseline gap-2">
               <span className="text-3xl sm:text-4xl font-extrabold text-slate-900 font-['Outfit'] tracking-tight">
-                {metrics.totalVisitors > 0
-                  ? (metrics.comparisonYesterdayPct >= 0 ? `+${metrics.comparisonYesterdayPct}%` : `${metrics.comparisonYesterdayPct}%`)
-                  : '0%'}
+                {visitors.filter((v) => !v.exitTime).length}
               </span>
-              <span className="text-xs font-semibold text-slate-600">({metrics.yesterdayVisitors ?? 0} y&apos;day)</span>
+              <span className="text-xs font-semibold text-slate-600">inside now</span>
             </div>
-            <p className="text-[11px] text-slate-600 font-medium mt-3">
-              {metrics.totalVisitors === 0 ? "Awaiting today's showroom footfall" : "Steady day-over-day showroom growth"}
-            </p>
+            <div className="mt-3 flex items-center justify-between text-[11px] text-slate-600 font-medium">
+              <span>{visitors.filter((v) => v.exitTime).length} departed</span>
+              <span>Avg stay {Math.round(metrics.avgDurationMinutes || 0)}m</span>
+            </div>
           </div>
 
           {/* Customer Wait Time & Floor SLA (5th Card) */}
@@ -684,42 +632,6 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               </p>
             </div>
 
-            {/* Histogram View Mode Toggles */}
-            <div className="flex items-center bg-slate-100/90 p-1 rounded-xl border border-slate-200 shadow-2xs self-start lg:self-center">
-              <button
-                type="button"
-                onClick={() => setChartViewMode('combined')}
-                className={`px-3 py-1.5 text-xs font-bold rounded-lg transition ${
-                  chartViewMode === 'combined'
-                    ? 'bg-blue-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Density Histogram
-              </button>
-              <button
-                type="button"
-                onClick={() => setChartViewMode('new')}
-                className={`px-3 py-1.5 text-xs font-bold rounded-lg transition ${
-                  chartViewMode === 'new'
-                    ? 'bg-blue-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                New Walk-ins
-              </button>
-              <button
-                type="button"
-                onClick={() => setChartViewMode('returning')}
-                className={`px-3 py-1.5 text-xs font-bold rounded-lg transition ${
-                  chartViewMode === 'returning'
-                    ? 'bg-blue-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Returning Cohort
-              </button>
-            </div>
           </div>
 
           {/* Statistical Distribution Parameters Strip */}
@@ -796,10 +708,6 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 <div className="flex items-center gap-2 text-xs text-slate-600 mt-0.5 flex-wrap">
                   <span><strong>{selectedHourData.visitors}</strong> Visitors (Frequency)</span>
                   <span>•</span>
-                  <span className="text-blue-700 font-semibold">{selectedHourData.newVisitors} New ({selectedHourData.visitors > 0 ? Math.round((selectedHourData.newVisitors / selectedHourData.visitors) * 100) : 0}%)</span>
-                  <span>•</span>
-                  <span className="text-indigo-700 font-semibold">{selectedHourData.returningVisitors} Returning</span>
-                  <span>•</span>
                   <span className="text-slate-500 font-medium">Share of Total: {Math.round((selectedHourData.visitors / Math.max(metrics.totalVisitors, 1)) * 100)}%</span>
                 </div>
               </div>
@@ -844,15 +752,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                     const isPeak = slot.visitors === metrics.busiestHourCount;
                     const maxScale = Math.max(maxHourlyVisitors, 30);
 
-                    const displayVal =
-                      chartViewMode === 'new'
-                        ? slot.newVisitors
-                        : chartViewMode === 'returning'
-                        ? slot.returningVisitors
-                        : slot.visitors;
+                    const displayVal = slot.visitors;
 
                     const heightPct = Math.round((displayVal / maxScale) * 100);
-                    const newRatio = slot.visitors > 0 ? (slot.newVisitors / slot.visitors) * 100 : 50;
 
                     return (
                       <div
@@ -887,23 +789,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                               : 'border-t-blue-500 bg-gradient-to-t from-blue-600/85 via-blue-500/75 to-sky-400/70 group-hover:brightness-105'
                           }`}
                           style={{ height: `${Math.max(heightPct, 6)}%` }}
-                        >
-                          {chartViewMode === 'combined' && (
-                            <>
-                              {/* Stacked Segment Divider */}
-                              <div
-                                className="w-full bg-indigo-600/90 border-b border-white/20 transition-all"
-                                style={{ height: `${100 - newRatio}%` }}
-                                title={`Returning: ${slot.returningVisitors}`}
-                              />
-                              <div
-                                className="w-full transition-all"
-                                style={{ height: `${newRatio}%` }}
-                                title={`New: ${slot.newVisitors}`}
-                              />
-                            </>
-                          )}
-                        </div>
+                        />
 
                         {/* Active Crosshair Indicator */}
                         {isSelected && (
@@ -933,10 +819,6 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 <span className="flex items-center gap-1.5 font-semibold text-blue-700">
                   <span className="w-3 h-3 rounded-xs bg-blue-600 inline-block shadow-2xs" />
                   New Walk-ins
-                </span>
-                <span className="flex items-center gap-1.5 font-semibold text-indigo-700">
-                  <span className="w-3 h-3 rounded-xs bg-indigo-600 inline-block shadow-2xs" />
-                  Returning Customers
                 </span>
                 <span className="flex items-center gap-1.5 font-semibold text-red-600">
                   <span className="w-3 h-3 rounded-xs bg-gradient-to-t from-red-600 to-amber-400 inline-block shadow-2xs" />
@@ -1281,7 +1163,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               {metrics.waitingBreachCount}
             </p>
             <span className={`text-[10px] ${metrics.waitingBreachCount > 0 ? 'text-red-600 font-bold' : 'text-slate-500'}`}>
-              {metrics.waitingBreachCount > 0 ? 'Requires immediate action' : 'Zero breaches today'}
+              {metrics.activeBreachCount > 0
+                ? `${metrics.activeBreachCount} still unattended — act now`
+                : metrics.waitingBreachCount > 0
+                ? 'All breaches since attended or exited'
+                : 'Zero breaches today'}
             </span>
           </div>
         </div>
@@ -1359,6 +1245,13 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                     </p>
                     <p className="text-[10px] text-red-600 font-bold mt-1">
                       Waited {vis.waitingFormatted || `${vis.waitingSeconds}s`}
+                      {vis.exitTime && !vis.assignedSalesperson
+                        ? ' • left unattended'
+                        : vis.assignedSalesperson
+                        ? ' • later attended'
+                        : vis.isWaiting
+                        ? ' • still waiting'
+                        : ''}
                     </p>
                   </div>
                 </div>
@@ -1684,7 +1577,6 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   <th className="py-3 px-3.5">Visitor ID</th>
                   <th className="py-3 px-2">First Seen</th>
                   <th className="py-3 px-2">Exit / Last Seen</th>
-                  <th className="py-3 px-2">Type</th>
                   <th className="py-3 px-3">Visit Purpose</th>
                   <th className="py-3 px-2">Salesperson</th>
                   <th className="py-3 px-2">Duration</th>
@@ -1749,17 +1641,6 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                             On Floor
                           </span>
                         )}
-                      </td>
-                      <td className="py-3 px-2">
-                        <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                            vis.visitorType === 'New'
-                              ? 'bg-blue-100 text-blue-800'
-                              : 'bg-indigo-100 text-indigo-800'
-                          }`}
-                        >
-                          {vis.visitorType}
-                        </span>
                       </td>
                       <td className="py-3 px-3">
                         {vis.visitPurpose ? (

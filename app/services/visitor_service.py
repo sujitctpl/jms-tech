@@ -137,11 +137,14 @@ class VisitorService:
             try:
                 data = json.loads(raw)
                 if isinstance(data, list):
-                    segs = [
-                        {"in": s.get("in"), "out": s.get("out")}
-                        for s in data
-                        if isinstance(s, dict) and s.get("in")
-                    ]
+                    segs = []
+                    for s in data:
+                        if isinstance(s, dict) and s.get("in"):
+                            seg = {"in": s.get("in"), "out": s.get("out")}
+                            for k in ("in_img", "out_img"):
+                                if s.get(k):
+                                    seg[k] = s[k]
+                            segs.append(seg)
                     if segs:
                         return segs
             except Exception:
@@ -175,12 +178,40 @@ class VisitorService:
         segs[-1]["out"] = max(end, entry).isoformat()
         self._save_visit_log(record, segs)
 
-    def _open_visit_segment(self, record: PersonIdentity, when: datetime) -> int:
+    def _set_segment_image(self, record: PersonIdentity, key: str, url: Optional[str], idx: int = -1) -> None:
+        """Attach a snapshot URL ('in_img' / 'out_img') to a visit segment (default: the latest)."""
+        segs = self._load_visit_log(record)
+        if not segs or not url:
+            return
+        segs[idx][key] = url
+        self._save_visit_log(record, segs)
+
+    def _save_reentry_snapshot(self, record: PersonIdentity, crop: Optional[np.ndarray]) -> Optional[str]:
+        """Write the crop taken at a re-entry; returns its URL. Kept per segment (purged by retention)."""
+        if crop is None or getattr(crop, "size", 0) == 0:
+            return None
+        try:
+            os.makedirs("static/uploads/visitors", exist_ok=True)
+            filename = f"{record.person_id}_in_{int(datetime.now(timezone.utc).timestamp())}.jpg"
+            cv2.imwrite(os.path.join("static", "uploads", "visitors", filename), crop, [cv2.IMWRITE_JPEG_QUALITY, 95])
+            return f"/static/uploads/visitors/{filename}"
+        except Exception as e:
+            logger.error("Failed to write re-entry snapshot: %s", str(e))
+            return None
+
+    def _open_visit_segment(self, record: PersonIdentity, when: datetime, in_img: Optional[str] = None) -> int:
         """Append a new open segment. Returns the number of re-entries (segments - 1)."""
         segs = self._load_visit_log(record)
         if segs and segs[-1]["out"] is None:
             segs[-1]["out"] = (to_ist(record.last_seen_at) or to_ist(when)).isoformat()
-        segs.append({"in": to_ist(when).isoformat(), "out": None})
+        if segs and not segs[-1].get("out_img") and getattr(record, "exit_avatar_url", None):
+            segs[-1]["out_img"] = record.exit_avatar_url  # backfill before the exit photo is cleared
+        if segs and not segs[0].get("in_img") and getattr(record, "avatar_url", None):
+            segs[0]["in_img"] = record.avatar_url
+        new_seg = {"in": to_ist(when).isoformat(), "out": None}
+        if in_img:
+            new_seg["in_img"] = in_img
+        segs.append(new_seg)
         self._save_visit_log(record, segs)
         return len(segs) - 1
 
@@ -193,15 +224,72 @@ class VisitorService:
         except Exception:
             return None
 
+    def _recheck_exit_match(
+        self, record: PersonIdentity, exit_crop: Optional[np.ndarray], trusted: bool = False
+    ) -> Optional[str]:
+        """Decides whether staff should confirm this exit (human-in-the-loop).
+
+        Returns None when the match can stand on its own: face-based, the same continuous track that
+        registered the visitor (`trusted`), or a body match scoring >= EXIT_CONFIDENT_SCORE.
+        Otherwise a short reason the match should be reviewed by staff. Body Re-ID and clothing colour
+        cannot reliably tell similar-looking people apart on this camera (labelled snapshots: 12 of 38
+        automatic matches were wrong, with overlapping scores), so a person confirms the doubtful ones.
+        """
+        pct = latest_exit_match_pct(record.notes)
+        if pct is None or trusted:
+            return None
+        # Face-based exit matches are scored on a different scale and are not reviewed here.
+        last_note = (record.notes or "").rsplit("Exit Match:", 1)[-1]
+        if "Face Sim" in last_note:
+            return None
+        confident = float(getattr(settings, "EXIT_CONFIDENT_SCORE", 0.85))
+        uncertain = f"{pct:.0f}% match is not certain, please confirm" if pct / 100.0 < confident else None
+        if exit_crop is None or exit_crop.size == 0:
+            return uncertain
+        low = float(getattr(settings, "EXIT_RECHECK_BAND_LOW", 0.60))
+        high = float(getattr(settings, "EXIT_RECHECK_BAND_HIGH", 0.75))
+        if not (low <= pct / 100.0 < high):
+            return uncertain
+        entry_crop = None
+        if getattr(record, "avatar_url", None):
+            c_path = record.avatar_url.lstrip("/").split("?")[0]
+            if os.path.isfile(c_path):
+                entry_crop = cv2.imread(c_path)
+        if entry_crop is None:
+            return uncertain
+        try:
+            d1 = clothing_color.describe(self.body_embedder.unpad_canvas(exit_crop))
+            d2 = clothing_color.describe(self.body_embedder.unpad_canvas(entry_crop))
+            if d1.torso is None or d2.torso is None:
+                return f"{pct:.0f}% match, shirt not visible to confirm"
+            torso_sim = clothing_color.hist_similarity(d1.torso, d2.torso)
+            torso_min = float(getattr(settings, "EXIT_RECHECK_TORSO_MIN", 0.60))
+            same_tag = (
+                d1.torso.tag == d2.torso.tag
+                or clothing_color.TAG_UNKNOWN in (d1.torso.tag, d2.torso.tag)
+                or d1.torso.patterned
+                or d2.torso.patterned
+            )
+            if torso_sim < torso_min or not same_tag:
+                logger.info(
+                    "Exit recheck FAILED for %s (score %.0f%%): torso_sim=%.2f (min %.2f), '%s' vs '%s'. Flagged for review.",
+                    record.person_id, pct, torso_sim, torso_min, d2.tag, d1.tag,
+                )
+                return f"{pct:.0f}% match, shirt differs ({d2.torso.tag} vs {d1.torso.tag})"
+        except Exception as ex:
+            logger.debug("Exit recheck skipped: %s", ex)
+        return uncertain
+
     def _reopen_visit(
         self,
         record: PersonIdentity,
         req: VisitorDetectRequest,
         now_utc: datetime,
         similarity: float,
+        crop: Optional[np.ndarray] = None,
     ) -> VisitorDetectResponse:
         """Resume a same-day visitor who left and came back: same ID, new entry segment."""
-        n_reentries = self._open_visit_segment(record, now_utc)
+        n_reentries = self._open_visit_segment(record, now_utc, self._save_reentry_snapshot(record, crop))
         record.exit_time = None
         record.last_seen_at = now_utc
         if req.camera_name:
@@ -210,16 +298,9 @@ class VisitorService:
             record.zone_entered = req.zone
         if not record.assigned_salesperson:
             record.is_waiting = bool(getattr(req, "is_waiting", False) or False)
-        # The previous exit photo belongs to the closed segment; the next exit will save a fresh one.
-        if getattr(record, "exit_avatar_url", None):
-            old_f = os.path.join(".", record.exit_avatar_url.lstrip("/").split("?")[0])
-            entry_f = os.path.join(".", record.avatar_url.lstrip("/").split("?")[0]) if record.avatar_url else None
-            if os.path.isfile(old_f) and (not entry_f or os.path.abspath(old_f) != os.path.abspath(entry_f)):
-                try:
-                    os.remove(old_f)
-                except Exception:
-                    pass
-            record.exit_avatar_url = None
+        # The previous exit photo belongs to the closed segment (kept in its visit-log entry);
+        # the next exit will save a fresh one.
+        record.exit_avatar_url = None
         note = f"Re-entry #{n_reentries}"
         if req.tracker_id:
             note += f" (Tracker #{req.tracker_id})"
@@ -243,6 +324,53 @@ class VisitorService:
             visitor=self._to_visitor_response(record),
             message=f"Visitor {record.person_id} re-entered (visit #{n_reentries + 1}). Resumed existing record.",
         )
+
+    def _match_departed_by_body(self, crop: np.ndarray, now_utc: datetime) -> Optional[tuple]:
+        """Find the visitor who departed earlier today and looks like `crop`.
+
+        Returns (record, combined_score) or None when there is no match or it is not clear-cut.
+        """
+        reid_min = float(getattr(settings, "REENTRY_BODY_REID_MIN", 0.74))
+        margin = float(getattr(settings, "REENTRY_BODY_MARGIN", 0.04))
+        today = datetime.now(IST).date()
+        curr_emb = self.body_embedder.extract_embedding(crop)
+        if curr_emb is None:
+            return None
+        cands = (
+            self.db.query(PersonIdentity)
+            .filter(
+                PersonIdentity.is_expired.is_(False),
+            )
+            .all()
+        )
+        scored = []  # (reid, score, is_match, departed, record)
+        for cand in cands:
+            created = to_ist(cand.created_at)
+            if created is None or created.date() != today:
+                continue
+            cand_crop = None
+            if getattr(cand, "avatar_url", None):
+                c_path = cand.avatar_url.lstrip("/").split("?")[0]
+                if os.path.isfile(c_path):
+                    cand_crop = cv2.imread(c_path)
+            cand_emb = cand.get_body_embedding_vector()
+            if cand_crop is None and cand_emb is None:
+                continue
+            reid_s, _, score, is_m = self.body_embedder.verify_appearance(
+                crop1=crop, crop2=cand_crop, emb1=curr_emb, emb2=cand_emb)
+            scored.append((float(reid_s), float(score), bool(is_m), cand.exit_time is not None, cand))
+        eligible = [s for s in scored if s[3] and s[2] and s[0] >= reid_min]
+        if not eligible:
+            return None
+        best = max(eligible, key=lambda s: s[0])
+        runner_up = max([s[0] for s in scored if s[4] is not best[4]] + [0.0])
+        if best[0] - runner_up < margin:
+            logger.info("Body re-entry for %s suppressed: reid %.3f vs runner-up %.3f (margin < %.2f).",
+                        best[4].person_id, best[0], runner_up, margin)
+            return None
+        logger.info("Body re-entry matched departed visitor %s (reid %.3f, runner-up %.3f).",
+                    best[4].person_id, best[0], runner_up)
+        return best[4], best[1]
 
     def _to_visitor_response(self, record: PersonIdentity) -> VisitorResponse:
         # Convert created_at and last_seen_at to Indian Standard Time (IST) 12-hour AM/PM format
@@ -301,7 +429,17 @@ class VisitorService:
             out_str = self._fmt_clock(seg["out"])
             if out_str is None and idx == len(visit_segs) - 1 and exit_time_val:
                 out_str = exit_time_val  # closed via legacy path without a stored out time
-            visit_log_out.append({"entryTime": self._fmt_clock(seg["in"]) or first_seen_str, "exitTime": out_str})
+            is_last = idx == len(visit_segs) - 1
+            in_img = seg.get("in_img") or (record.avatar_url if idx == 0 else None)
+            out_img = seg.get("out_img") or (
+                record.exit_avatar_url if is_last and out_str and getattr(record, "exit_avatar_url", None) else None
+            )
+            visit_log_out.append({
+                "entryTime": self._fmt_clock(seg["in"]) or first_seen_str,
+                "exitTime": out_str,
+                "entryImage": in_img,
+                "exitImage": out_img,
+            })
 
         # Calculate duration in minutes (till exit if departed, or till now if active inside)
         duration = 0
@@ -493,6 +631,215 @@ class VisitorService:
             self.db.commit()
             self.db.refresh(record)
         return self._to_visitor_response(record)
+
+    @staticmethod
+    def _log_exit_review(record: PersonIdentity, verdict: str) -> None:
+        """Append staff's verdict on an exit match ('same' / 'different') for later model testing.
+
+        Only file names and the score are stored, never images: snapshots follow the retention policy
+        (FACE_RETENTION_DAYS) and must not be copied elsewhere. Join with static/uploads/visitors/ within
+        the retention window, or export labels before it expires.
+        """
+        if settings.APP_ENV == "testing":
+            return
+        try:
+            os.makedirs("logs", exist_ok=True)
+            base = lambda u: os.path.basename((u or "").split("?")[0]) or None  # noqa: E731
+            event = {
+                "ts": datetime.now(IST).isoformat(timespec="seconds"),
+                "person_id": record.person_id,
+                "verdict": verdict,
+                "entry": base(record.avatar_url),
+                "exit": base(getattr(record, "exit_avatar_url", None)),
+                "exit_match_pct": latest_exit_match_pct(record.notes),
+            }
+            with open(os.path.join("logs", "exit_review_labels.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps(event) + "\n")
+        except Exception:
+            pass
+
+    def confirm_exit(self, person_id: str) -> VisitorResponse:
+        """Staff confirmation: the recorded exit is the right person. Clears the review flag."""
+        record = self.repo.get_by_person_id(person_id)
+        if not record or record.is_expired:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Visitor with ID '{person_id}' not found.",
+            )
+        if not record.exit_time:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Visitor '{person_id}' has no recorded exit to confirm.",
+            )
+        self._log_exit_review(record, "same")
+        parts = [p for p in (record.notes or "").split(" | ") if p and not p.startswith("Needs Review")]
+        parts.append("Exit confirmed by staff")
+        new_notes = " | ".join(parts)
+        if len(new_notes) > 500:  # notes column is String(500): keep the newest part
+            new_notes = new_notes[-500:]
+        record.notes = new_notes
+        self.db.add(record)
+        self.db.commit()
+        self.db.refresh(record)
+        return self._to_visitor_response(record)
+
+    def undo_exit(self, person_id: str) -> VisitorResponse:
+        """Staff correction: the recorded exit was wrong, so the visitor is still inside.
+
+        Reopens the visit (same segment, no re-entry), drops the exit photo and the review flag, and lets
+        the real exit match this visitor again later.
+        """
+        record = self.repo.get_by_person_id(person_id)
+        if not record or record.is_expired:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Visitor with ID '{person_id}' not found.",
+            )
+        if not record.exit_time:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Visitor '{person_id}' has no recorded exit to undo.",
+            )
+        self._log_exit_review(record, "different")
+        # Reopen the last segment instead of appending one: the visitor never actually left.
+        segs = self._load_visit_log(record)
+        if segs and segs[-1]["out"] is not None:
+            segs[-1]["out"] = None
+            self._save_visit_log(record, segs)
+        record.exit_time = None
+        record.last_seen_at = datetime.now(timezone.utc)
+        record.is_waiting = not bool(record.assigned_salesperson)
+        if getattr(record, "exit_avatar_url", None):
+            old_f = os.path.join(".", record.exit_avatar_url.lstrip("/").split("?")[0])
+            entry_f = os.path.join(".", record.avatar_url.lstrip("/").split("?")[0]) if record.avatar_url else None
+            if os.path.isfile(old_f) and (not entry_f or os.path.abspath(old_f) != os.path.abspath(entry_f)):
+                try:
+                    os.remove(old_f)
+                except Exception:
+                    pass
+            record.exit_avatar_url = None
+        parts = [p for p in (record.notes or "").split(" | ") if p and not p.startswith("Needs Review")]
+        parts.append("Exit undone by staff")
+        new_notes = " | ".join(parts)
+        if len(new_notes) > 500:  # notes column is String(500): keep the newest part
+            new_notes = new_notes[-500:]
+        record.notes = new_notes
+        self.db.add(record)
+        self.db.commit()
+        self.db.refresh(record)
+        logger.info("Exit undone by staff for visitor %s.", record.person_id)
+        return self._to_visitor_response(record)
+
+    @staticmethod
+    def _merge_zone_dwell(a: Optional[str], b: Optional[str]) -> Optional[str]:
+        """Sum per-zone dwell ("22 mins") of two records; falls back to the first value if unparsable."""
+        def parse(raw):
+            try:
+                d = json.loads(raw) if isinstance(raw, str) else (raw or {})
+                return {z: int(re.search(r"\d+", str(t)).group()) for z, t in d.items()}
+            except Exception:
+                return None
+        da, db_ = parse(a), parse(b)
+        if da is None or db_ is None:
+            return a or b
+        for z, mins in db_.items():
+            da[z] = da.get(z, 0) + mins
+        return json.dumps({z: f"{m} mins" for z, m in da.items()}) if da else None
+
+    def merge_visitors(self, person_id: str, merge_with: str) -> VisitorResponse:
+        """Admin correction: two records are the SAME person (e.g. no face was captured, so the system minted
+        a second ID on re-entry). The earlier record is kept and absorbs the later one's visits; the later
+        record is removed. Both must be from the same day and their visits must not overlap in time.
+        """
+        if person_id == merge_with:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot merge a visitor with itself.")
+        recs = []
+        for pid in (person_id, merge_with):
+            rec = self.repo.get_by_person_id(pid)
+            if not rec or rec.is_expired:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visitor with ID '{pid}' not found.")
+            recs.append(rec)
+        keep, absorb = sorted(recs, key=lambda r: to_ist(r.created_at))
+        if to_ist(keep.created_at).date() != to_ist(absorb.created_at).date():
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                detail="Only visitors from the same day can be merged.")
+
+        k_segs = self._load_visit_log(keep)
+        a_segs = self._load_visit_log(absorb)
+        if not k_segs or not a_segs:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="A visitor has no visit log to merge.")
+        # The same person cannot be in two places: the earlier visit must be over before the later one starts.
+        k_out = k_segs[-1]["out"]
+        if k_out is None or datetime.fromisoformat(k_out) > datetime.fromisoformat(a_segs[0]["in"]):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"{keep.person_id} was still inside when {absorb.person_id} arrived, so they overlap and cannot be the same person.",
+            )
+        # Per-segment photos: backfill from each record's own entry/exit snapshots before they are combined.
+        for segs, rec in ((k_segs, keep), (a_segs, absorb)):
+            if not segs[0].get("in_img") and rec.avatar_url:
+                segs[0]["in_img"] = rec.avatar_url
+            if segs[-1].get("out") and not segs[-1].get("out_img") and getattr(rec, "exit_avatar_url", None):
+                segs[-1]["out_img"] = rec.exit_avatar_url
+        merged_segs = k_segs + a_segs
+
+        # Keep the absorbed record's tracker tokens (so a later exit for a still-inside tracker resolves) and
+        # its latest exit score; drop review flags, since an admin has now vouched for the identity.
+        def clean(rec): return [p for p in (rec.notes or "").split(" | ") if p and not p.startswith("Needs Review")]
+        k_parts, a_parts = clean(keep), clean(absorb)
+        extra = [p for p in a_parts if p not in k_parts and (p.startswith("Tracker #") or p.startswith("Exit Match:"))]
+        mark = f"Merged with {absorb.person_id} by admin"
+        parts = k_parts + extra + [mark]
+        while len(" | ".join(parts)) > 500 and len(parts) > 2:
+            del parts[1]  # keep the leading "Appearance" part and the newest evidence
+        keep_notes = " | ".join(parts)[:500]
+
+        keep.visit_log = json.dumps(merged_segs)
+        keep.exit_time = absorb.exit_time
+        keep.exit_avatar_url = getattr(absorb, "exit_avatar_url", None)
+        keep.last_seen_at = max(to_ist(keep.last_seen_at) or to_ist(keep.created_at),
+                                to_ist(absorb.last_seen_at) or to_ist(absorb.created_at))
+        keep.notes = keep_notes
+        keep.zone_dwell = self._merge_zone_dwell(keep.zone_dwell, absorb.zone_dwell)
+        keep.waiting_seconds = int(keep.waiting_seconds or 0) + int(absorb.waiting_seconds or 0)
+        keep.waiting_breach = bool(keep.waiting_breach or absorb.waiting_breach)
+        keep.is_waiting = bool(absorb.is_waiting) if absorb.exit_time is None else False
+        for attr in ("face_embedding", "body_embedding", "visit_purpose", "assigned_salesperson",
+                     "gender_estimated", "age_group_estimated"):
+            if getattr(keep, attr) is None and getattr(absorb, attr) is not None:
+                setattr(keep, attr, getattr(absorb, attr))
+        if keep.visit_purpose:
+            keep.tagging_status = "Tagged"
+        for track in self.db.query(VisitorTrack).filter(VisitorTrack.person_identity_id == absorb.id).all():
+            track.person_identity_id = keep.id
+            track.person_id = keep.person_id
+        self._log_merge(keep, absorb)
+        absorb_id = absorb.person_id
+        self.db.delete(absorb)
+        self.db.add(keep)
+        self.db.commit()
+        self.db.refresh(keep)
+        logger.info("Admin merged visitor %s into %s (%d visit segments).", absorb_id, keep.person_id, len(merged_segs))
+        return self._to_visitor_response(keep)
+
+    @staticmethod
+    def _log_merge(keep: PersonIdentity, absorb: PersonIdentity) -> None:
+        """Record an admin-confirmed 'same person' pair (file names only) for later threshold calibration."""
+        if settings.APP_ENV == "testing":
+            return
+        try:
+            os.makedirs("logs", exist_ok=True)
+            base = lambda u: os.path.basename((u or "").split("?")[0]) or None  # noqa: E731
+            event = {
+                "ts": datetime.now(IST).isoformat(timespec="seconds"),
+                "kept": keep.person_id, "merged": absorb.person_id, "verdict": "same",
+                "kept_entry": base(keep.avatar_url), "kept_exit": base(getattr(keep, "exit_avatar_url", None)),
+                "merged_entry": base(absorb.avatar_url), "merged_exit": base(getattr(absorb, "exit_avatar_url", None)),
+            }
+            with open(os.path.join("logs", "merge_labels.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps(event) + "\n")
+        except Exception:
+            pass
 
     def update_visitor_zone(self, payload: VisitorZoneUpdateRequest) -> Optional[VisitorResponse]:
         """Updates real-time zone dwell durations, active zone, and departure time for a visitor."""
@@ -958,6 +1305,21 @@ class VisitorService:
             # re-opened, and readers take the latest (latest_exit_match_pct / VisitorsView).
             if exit_match_note and exit_match_note not in (record.notes or ""):
                 record.notes = f"{record.notes} | {exit_match_note}" if record.notes else exit_match_note
+            # Grey-zone recheck: a doubtful body match is re-verified with stricter clothing evidence.
+            # The exit is still recorded, but a failed recheck is flagged so staff can confirm or undo it.
+            review_reason = self._recheck_exit_match(record, exit_crop_img, trusted=direct_trusted)
+            if review_reason:
+                review_note = f"Needs Review: {review_reason}"
+                # Dedupe only against flags written for THIS exit (after the latest score). A flag with identical
+                # text from an earlier exit (re-entry, then a second exit at a similar score, VIS-2026-1077) must
+                # not suppress it, or the dashboard shows the new exit as confirmed.
+                current_exit_notes = (record.notes or "").rsplit("Exit Match:", 1)[-1]
+                if "Needs Review" not in current_exit_notes:
+                    new_notes = f"{record.notes} | {review_note}" if record.notes else review_note
+                    if len(new_notes) > 500:  # notes column is String(500)
+                        new_notes = f"{record.notes} | Needs Review"
+                    if len(new_notes) <= 500:
+                        record.notes = new_notes
         if payload.zone_dwell:
             record.zone_dwell = json.dumps(payload.zone_dwell)
 
@@ -980,6 +1342,7 @@ class VisitorService:
                 filepath = os.path.join("static", "uploads", "visitors", filename)
                 cv2.imwrite(filepath, exit_crop_img, [cv2.IMWRITE_JPEG_QUALITY, 95])
                 record.exit_avatar_url = f"/static/uploads/visitors/{filename}"
+                self._set_segment_image(record, "out_img", record.exit_avatar_url)
                 logger.info("Saved exit snapshot for visitor %s to %s", record.person_id, filepath)
             except Exception as e:
                 logger.error("Failed to write visitor exit snapshot: %s", str(e))
@@ -1354,8 +1717,6 @@ class VisitorService:
         matched_person_id = None
         matched_similarity = 0.0
         is_active_session = False
-        is_returning_customer = False
-        past_record = None
 
         now_ist = datetime.now(IST)
         if req.is_entrance is not None:
@@ -1364,7 +1725,6 @@ class VisitorService:
             c_name = (req.camera_name or "").lower()
             is_cam_entrance = ("entrance" in c_name or "gate" in c_name or "door" in c_name or "entry" in c_name)
 
-        returning_match_sim = None
         if embedding is not None:
             visitor_reid_thresh = float(getattr(settings, "VISITOR_REID_THRESHOLD", 0.65))
 
@@ -1385,16 +1745,16 @@ class VisitorService:
                     if cand_ist and cand_ist.date() == now_ist.date():
                         time_since_creation = (now_ist - cand_ist).total_seconds()
                         if not is_cam_entrance or time_since_creation <= 14400.0:
-                            # If customer hasn't been seen for > 2 hours, prior visit timed out: close it out
-                            if c_last_ist and (now_ist - c_last_ist).total_seconds() > 7200.0:
+                            # Unseen for > 2 hours on the SAME day: still the same visit.
+                            # Entrance camera -> close the old segment and resume the same record (re-entry).
+                            # Interior camera -> the person is simply still inside; resume as active.
+                            if c_last_ist and (now_ist - c_last_ist).total_seconds() > 7200.0 and is_cam_entrance:
                                 cand.exit_time = c_last_ist.strftime("%I:%M %p")
                                 self._close_visit_segment(cand, c_last_ist)
                                 cand.is_waiting = False
                                 self.db.add(cand)
                                 self.db.commit()
-                                is_returning_customer = True
-                                past_record = cand
-                                is_active_session = False
+                                return self._reopen_visit(cand, req, now_utc, active_sim, face_img)
                             else:
                                 # Customer is continuously active inside the showroom on their ongoing visit!
                                 matched_person_id = active_pid
@@ -1410,7 +1770,7 @@ class VisitorService:
                         self.db.add(cand)
                         self.db.commit()
 
-            # Step 2B: If not currently active today, check 14-day history for returning customer
+            # Step 2B: If not currently active today, check retained history for a SAME-DAY re-entry (previous-day matches are ignored)
             if not is_active_session:
                 history_pid, history_sim = self.repo.find_best_match(
                     embedding=embedding,
@@ -1423,7 +1783,7 @@ class VisitorService:
                         hist_ist = to_ist(history_cand.created_at)
                         h_last_ist = to_ist(history_cand.last_seen_at) or hist_ist
 
-                        # Appearance / Clothing verification for returning customer candidate:
+                        # Appearance / Clothing verification for the same-day candidate:
                         # Prevent merging two completely different visitors who entered on the same day
                         # (e.g. Green Top vs Red/Maroon Top) just because overhead side-profile faces score high similarity
                         appearance_consistent = True
@@ -1446,45 +1806,34 @@ class VisitorService:
                                 if not is_app_match:
                                     appearance_consistent = False
                                     logger.info(
-                                        "Suppressed false returning customer match %s: face sim %.3f matched but clothing/body appearance contradicted.",
+                                        "Suppressed false same-day re-entry match %s: face sim %.3f matched but clothing/body appearance contradicted.",
                                         history_pid,
                                         history_sim,
                                     )
 
                         if appearance_consistent:
-                            returning_match_sim = history_sim
                             if hist_ist and hist_ist.date() < now_ist.date():
-                                # Visit from a previous day: new visit, new ID, linked as a returning customer
-                                is_returning_customer = True
-                                past_record = history_cand
-                                if not history_cand.exit_time:
-                                    history_cand.exit_time = h_last_ist.strftime("%I:%M %p") if h_last_ist else "Exited"
-                                    self._close_visit_segment(history_cand, h_last_ist)
-                                    self.db.add(history_cand)
-                                    self.db.commit()
+                                # Previous-day visit: cross-day identity is intentionally not tracked.
+                                # Fall through so today's walk-in is minted as a fresh visitor.
+                                pass
                             elif history_cand.exit_time is not None:
-                                # Same day, already departed: this is a re-entry. Resume the same record.
+                                # Same day, already departed: a re-entry on the SAME record.
+                                # Interior cameras do nothing here; they cannot start a visit.
                                 if is_cam_entrance:
-                                    return self._reopen_visit(history_cand, req, now_utc, history_sim)
-                                is_returning_customer = True
-                                past_record = history_cand
+                                    return self._reopen_visit(history_cand, req, now_utc, history_sim, face_img)
                             else:
                                 # Same day and not marked exited:
-                                # If at entrance camera and absent for > 90s, or inside absent for > 30 mins:
-                                # the previous segment ended when last seen; resume the same record
-                                cutoff_sec = 90.0 if is_cam_entrance else 1800.0
-                                if h_last_ist and (now_ist - h_last_ist).total_seconds() > cutoff_sec:
-                                    history_cand.exit_time = h_last_ist.strftime("%I:%M %p")
-                                    self._close_visit_segment(history_cand, h_last_ist)
-                                    history_cand.is_waiting = False
-                                    self.db.add(history_cand)
-                                    self.db.commit()
-                                    if is_cam_entrance:
-                                        return self._reopen_visit(history_cand, req, now_utc, history_sim)
-                                    is_returning_customer = True
-                                    past_record = history_cand
-                                    is_active_session = False
-                                elif not is_cam_entrance:
+                                # Entrance + absent > 90s: previous segment ended when last seen; resume the same record.
+                                # Interior: the person is still inside; keep the active visit.
+                                if is_cam_entrance:
+                                    if h_last_ist and (now_ist - h_last_ist).total_seconds() > 90.0:
+                                        history_cand.exit_time = h_last_ist.strftime("%I:%M %p")
+                                        self._close_visit_segment(history_cand, h_last_ist)
+                                        history_cand.is_waiting = False
+                                        self.db.add(history_cand)
+                                        self.db.commit()
+                                        return self._reopen_visit(history_cand, req, now_utc, history_sim, face_img)
+                                else:
                                     matched_person_id = history_pid
                                     matched_similarity = history_sim
                                     is_active_session = True
@@ -1492,7 +1841,7 @@ class VisitorService:
         # Dual-Factor Body Re-ID check for active visitors who entered in the last 15 minutes
         # Runs for both entrance and interior cameras to catch tracker ID flips (e.g. #41 became #83)
         # even when face is tilted, looking down, or occluded on overhead CCTV
-        if not is_active_session and not is_returning_customer and face_img is not None and face_img.size > 0:
+        if not is_active_session and face_img is not None and face_img.size > 0:
             recent_active = (
                 self.db.query(PersonIdentity)
                 .filter(
@@ -1533,9 +1882,19 @@ class VisitorService:
                             )
                             break
 
+        # Body-only re-entry: a visitor who just LEFT and walks back in (back to camera, no usable face)
+        # must resume the same record, otherwise every door bounce mints a new ID with its own row.
+        # Strict: strong Re-ID, no face/clothing contradiction (is_match), and a clear lead over everyone else.
+        if (not is_active_session and is_cam_entrance
+                and face_img is not None and face_img.shape[0] >= 160 and face_img.shape[1] >= 80):
+            reentry = self._match_departed_by_body(face_img, now_utc)
+            if reentry is not None:
+                rec, score = reentry
+                return self._reopen_visit(rec, req, now_utc, score, face_img)
+
         # Extended recency safety net: Match visitors active in the showroom today (within 2 hours)
         # ONLY on interior cameras and if biometric match is genuinely high (sim >= 0.65)
-        if not is_active_session and not is_returning_customer and embedding is not None and not is_cam_entrance:
+        if not is_active_session and embedding is not None and not is_cam_entrance:
             recent_identities = (
                 self.db.query(PersonIdentity)
                 .filter(
@@ -1559,27 +1918,17 @@ class VisitorService:
                     if time_diff < 7200.0 and sim >= 0.65:
                         rec_ist = to_ist(rec.created_at)
                         r_last_ist = to_ist(rec.last_seen_at) or rec_ist
+                        # Interior cameras only ever keep an existing same-day visit alive;
+                        # they never create a visit.
                         if rec_ist and rec_ist.date() == now_ist.date() and rec.exit_time is None:
-                            if r_last_ist and (now_ist - r_last_ist).total_seconds() > 1800.0:
-                                rec.exit_time = r_last_ist.strftime("%I:%M %p")
-                                rec.is_waiting = False
-                                self.db.add(rec)
-                                self.db.commit()
-                                is_returning_customer = True
-                                past_record = rec
-                                is_active_session = False
-                            else:
-                                matched_person_id = rec.person_id
-                                matched_similarity = sim
-                                is_active_session = True
-                        elif (rec_ist and rec_ist.date() < now_ist.date()) or rec.exit_time is not None:
-                            is_returning_customer = True
-                            past_record = rec
+                            matched_person_id = rec.person_id
+                            matched_similarity = sim
+                            is_active_session = True
                         break
 
         # Interior Camera Safety Net: Interior cameras (Floor, Display Area, Service Desk)
         # should NEVER mint new store walk-ins without an entrance line crossing.
-        if not is_active_session and not is_returning_customer and not is_cam_entrance:
+        if not is_active_session and not is_cam_entrance:
             logger.info("Interior camera %s: suppressed new visitor creation (no entrance line crossing).", req.camera_name)
             return VisitorDetectResponse(
                 status="IGNORED_INTERIOR",
@@ -1629,7 +1978,7 @@ class VisitorService:
                 )
 
         # ---------------------------------------------------------------------
-        # 3. New or Returning Customer Arrival -> Mint ID, Save Crisp Snapshot, Add to Visit Purpose
+        # 3. New Customer Arrival -> Mint ID, Save Crisp Snapshot, Add to Visit Purpose
         # ---------------------------------------------------------------------
         new_person_id = self._mint_person_id()
 
@@ -1651,11 +2000,7 @@ class VisitorService:
             avatar_url = None
 
         note_text = f"AI Face Detection walk-in (Tracker #{req.tracker_id or 'auto'})"
-        if is_returning_customer and past_record:
-            note_text = f"Returning customer (previously {past_record.person_id}) | Tracker #{req.tracker_id or 'auto'}"
-            if returning_match_sim:
-                note_text += f" | Entry Match: {returning_match_sim*100:.1f}%"
-        elif getattr(req, "appearance", None):
+        if getattr(req, "appearance", None):
             note_text = f"Appearance: {req.appearance} | Tracker #{req.tracker_id or 'auto'}"
 
         # Extract full-body OSNet Person Re-ID embedding from the arrival body snapshot
@@ -1675,7 +2020,7 @@ class VisitorService:
             zone_entered=req.zone or "Main Showroom",
             notes=note_text,
         )
-        new_record.visitor_type = "Returning" if is_returning_customer else "New"
+        new_record.visitor_type = "New"
         new_record.exit_time = None
 
         if getattr(req, "zone_dwell", None):
@@ -1703,33 +2048,17 @@ class VisitorService:
             self.db.commit()
             self.db.refresh(new_record)
 
-        if is_returning_customer:
-            logger.info(
-                "Returning Customer Registered: %s (previously %s) with face snapshot saved to %s.",
-                new_person_id,
-                past_record.person_id if past_record else "known",
-                avatar_url,
-            )
-            return VisitorDetectResponse(
-                status="VISITOR_CREATED",
-                is_employee=False,
-                person_id=new_person_id,
-                is_new=False,
-                visitor=self._to_visitor_response(new_record),
-                message=f"Returning visitor {new_person_id} registered and added to Visit Purpose queue.",
-            )
-        else:
-            logger.info(
-                "New Customer Registered: %s with face snapshot saved to %s.",
-                new_person_id,
-                avatar_url,
-            )
-            return VisitorDetectResponse(
-                status="VISITOR_CREATED",
-                is_employee=False,
-                person_id=new_person_id,
-                is_new=True,
-                visitor=self._to_visitor_response(new_record),
-                message=f"New visitor {new_person_id} registered and added to Visit Purpose queue.",
-            )
+        logger.info(
+            "New Customer Registered: %s with face snapshot saved to %s.",
+            new_person_id,
+            avatar_url,
+        )
+        return VisitorDetectResponse(
+            status="VISITOR_CREATED",
+            is_employee=False,
+            person_id=new_person_id,
+            is_new=True,
+            visitor=self._to_visitor_response(new_record),
+            message=f"New visitor {new_person_id} registered and added to Visit Purpose queue.",
+        )
 

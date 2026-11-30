@@ -23,11 +23,11 @@ export type VisitPurpose =
 
 export type TaggingStatus = 'Tagged' | 'Untagged';
 
-export type VisitorType = 'New' | 'Returning';
-
 export interface VisitLogEntry {
   entryTime: string; // e.g. "10:01:00 AM"
   exitTime: string | null; // null while still inside
+  entryImage?: string | null; // snapshot taken at this entry
+  exitImage?: string | null; // snapshot taken at this exit
 }
 
 export interface VisitorRecord {
@@ -38,7 +38,6 @@ export interface VisitorRecord {
   firstSeenTime: string; // ISO string or time string
   lastSeenTime: string | null; // null if currently in showroom
   exitTime: string | null;
-  visitorType: VisitorType;
   visitPurpose: VisitPurpose | null;
   assignedSalesperson: string | null;
   durationMinutes: number; // calculated from entry to exit, or ongoing duration
@@ -84,6 +83,8 @@ export interface AttendanceRecord {
   date: string;
   checkInTime: string | null;
   checkOutTime: string | null;
+  /** Every in/out pair for the day; null = not recorded (shown as MISSING for exits). */
+  segments?: { checkIn: string | null; checkOut: string | null }[];
   status: AttendanceStatus;
   workHours: number;
   method: 'Biometric' | 'CCTV AI Check-in' | 'Manual Override';
@@ -110,8 +111,6 @@ export interface DateRangeFilter {
 export interface HourlyFootfall {
   hour: string; // "09:00", "10:00", etc.
   visitors: number;
-  newVisitors: number;
-  returningVisitors: number;
   testRides: number;
   deliveries: number;
 }

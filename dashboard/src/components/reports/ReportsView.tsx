@@ -44,8 +44,6 @@ export const ReportsView: React.FC = () => {
     const rows = [
       ['Report Date', new Date().toLocaleDateString(), 'Showroom Intelligence Summary'],
       ['Total Footfall Today', metrics.totalVisitors, 'Edge AI Detection'],
-      ['New Visitors', `${metrics.newVisitors} (${metrics.newVisitorPct}%)`, 'First-time walk-ins'],
-      ['Returning Visitors', `${metrics.returningVisitors} (${metrics.returningVisitorPct}%)`, 'Repeat customers'],
       ['Peak Hour', metrics.busiestHour, `${metrics.busiestHourCount} visitors in peak hour`],
       ['Average Visit Duration', `${metrics.avgDurationMinutes} mins`, 'Completed visits'],
       ['Median Visit Duration', `${metrics.medianDurationMinutes} mins`, 'Center of duration distribution'],

@@ -33,6 +33,9 @@ interface ShowroomContextType {
   tagVisitor: (visitorId: string, purpose: VisitPurpose, salesperson: string, notes: string) => void;
   addNewVisitor: (record: Partial<VisitorRecord>) => void;
   checkoutVisitor: (visitorId: string) => void;
+  undoVisitorExit: (visitorId: string) => Promise<boolean>;
+  confirmVisitorExit: (visitorId: string) => Promise<boolean>;
+  mergeVisitors: (visitorId: string, mergeWithId: string) => Promise<{ ok: boolean; error?: string }>;
   refreshVisitors: () => Promise<void>;
   clearAllVisitors: () => Promise<void>;
 
@@ -70,10 +73,6 @@ interface ShowroomContextType {
   metrics: {
     virtualLineCrossings: number;
     totalVisitors: number;
-    newVisitors: number;
-    returningVisitors: number;
-    newVisitorPct: number;
-    returningVisitorPct: number;
     comparisonYesterdayPct: number;
     yesterdayVisitors: number;
     employeesTotal: number;
@@ -100,6 +99,7 @@ interface ShowroomContextType {
     sectionOccupancy: { sales: number; accounts: number; [key: string]: number };
     unattendedWaitingCount: number;
     waitingBreachCount: number;
+    activeBreachCount: number;
     breachVisitors: VisitorRecord[];
     avgWaitingSeconds: number;
     avgWaitingFormatted: string;
@@ -243,6 +243,16 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 checkOutTime: hasCheckedOut
                   ? new Date(r.last_check_out).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
                   : null,
+                segments: Array.isArray(r.segments)
+                  ? r.segments.map((s: any) => ({
+                      checkIn: s.check_in
+                        ? new Date(s.check_in).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
+                        : null,
+                      checkOut: s.check_out
+                        ? new Date(s.check_out).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
+                        : null,
+                    }))
+                  : [],
                 status: r.status === 'PRESENT' ? 'Present' : r.status === 'LATE' ? 'Late' : r.status === 'HALF_DAY' ? 'Present' : 'Absent',
                 workHours: r.total_work_hours || 0,
                 method: 'CCTV AI Check-in',
@@ -486,7 +496,6 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           firstSeenTime: v.firstSeenTime,
           lastSeenTime: v.lastSeenTime,
           exitTime: v.exitTime,
-          visitorType: (v.visitorType as 'New' | 'Returning') || 'New',
           visitPurpose: v.visitPurpose || null,
           assignedSalesperson: v.assignedSalesperson || null,
           durationMinutes: v.durationMinutes || 1,
@@ -503,7 +512,12 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           isWaiting: Boolean(v.isWaiting && !v.exitTime && !v.assignedSalesperson),
           waitingBreach: Boolean((v.waitingBreach || (v.waitingSeconds && v.waitingSeconds >= 900)) && !v.exitTime && !v.assignedSalesperson),
           waitingFormatted: v.waitingFormatted || (v.waitingSeconds ? `${Math.floor(v.waitingSeconds / 60)}m ${v.waitingSeconds % 60}s` : '0s'),
-          visitLog: Array.isArray(v.visitLog) ? v.visitLog : [],
+          visitLog: Array.isArray(v.visitLog)
+            ? v.visitLog.map((seg: any) => {
+                const abs = (u?: string | null) => (u ? (u.startsWith('http') ? u : `${FASTAPI_BASE_URL}${u}`) : null);
+                return { ...seg, entryImage: abs(seg.entryImage), exitImage: abs(seg.exitImage) };
+              })
+            : [],
         }));
 
         setVisitors(mapped);
@@ -549,7 +563,6 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       firstSeenTime: timeStr,
       lastSeenTime: null,
       exitTime: null,
-      visitorType: (record.visitorType as 'New' | 'Returning') || 'New',
       visitPurpose: record.visitPurpose || null,
       assignedSalesperson: record.assignedSalesperson || null,
       durationMinutes: 1,
@@ -609,8 +622,36 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setStoreHours((prev) => ({ ...prev, actualLastExitToday: timeStr }));
   };
 
+  // Undo a wrongly recorded exit (server is the source of truth; refresh afterwards)
+  const undoVisitorExit = async (visitorId: string): Promise<boolean> => {
+    const target = visitors.find((v) => v.id === visitorId || v.visitorId === visitorId);
+    if (!target) return false;
+    const ok = await cameraService.undoVisitorExit(target.visitorId || target.id);
+    if (ok) await refreshVisitors();
+    return ok;
+  };
+
+  // Confirm a flagged exit match is correct (server clears the review flag; refresh afterwards)
+  const confirmVisitorExit = async (visitorId: string): Promise<boolean> => {
+    const target = visitors.find((v) => v.id === visitorId || v.visitorId === visitorId);
+    if (!target) return false;
+    const ok = await cameraService.confirmVisitorExit(target.visitorId || target.id);
+    if (ok) await refreshVisitors();
+    return ok;
+  };
+
+  // Admin: two records are the same person. Server keeps the earlier one; refresh afterwards.
+  const mergeVisitors = async (visitorId: string, mergeWithId: string): Promise<{ ok: boolean; error?: string }> => {
+    const a = visitors.find((v) => v.id === visitorId || v.visitorId === visitorId);
+    const b = visitors.find((v) => v.id === mergeWithId || v.visitorId === mergeWithId);
+    if (!a || !b) return { ok: false, error: 'Visitor not found.' };
+    const result = await cameraService.mergeVisitors(a.visitorId || a.id, b.visitorId || b.id);
+    if (result.ok) await refreshVisitors();
+    return result;
+  };
+
   // Attendance & Employee management
-  const addEmployee = (newEmployee: Employee, initialAttendance?: AttendanceRecord) => {
+  const addEmployee =(newEmployee: Employee, initialAttendance?: AttendanceRecord) => {
     setEmployees((prev) => {
       const filtered = prev.filter((e) => e.id !== newEmployee.id);
       return [newEmployee, ...filtered];
@@ -956,10 +997,6 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     // Total visitors
     const totalVisitors = activeVisitors.length;
-    const newVisitors = activeVisitors.filter((v) => v.visitorType === 'New').length;
-    const returningVisitors = activeVisitors.filter((v) => v.visitorType === 'Returning').length;
-    const newVisitorPct = totalVisitors > 0 ? Math.round((newVisitors / totalVisitors) * 100) : 0;
-    const returningVisitorPct = totalVisitors > 0 ? Math.round((returningVisitors / totalVisitors) * 100) : 0;
 
     // Real yesterday count & comparison
     const yesterdayVisitors = visitors.filter((v) => v.date === yesterdayStr).length;
@@ -998,8 +1035,6 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const hourlyChartData: HourlyFootfall[] = BASE_HOURLY_SLOTS.map((s) => ({
       hour: s.hour,
       visitors: 0,
-      newVisitors: 0,
-      returningVisitors: 0,
       testRides: 0,
       deliveries: 0,
     }));
@@ -1019,11 +1054,6 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         const slotIdx = BASE_HOURLY_SLOTS.findIndex((s) => hour24 >= s.startH && hour24 < s.endH);
         const targetIdx = slotIdx !== -1 ? slotIdx : (hour24 < 9 ? 0 : BASE_HOURLY_SLOTS.length - 1);
         hourlyChartData[targetIdx].visitors += 1;
-        if (v.visitorType === 'Returning') {
-          hourlyChartData[targetIdx].returningVisitors += 1;
-        } else {
-          hourlyChartData[targetIdx].newVisitors += 1;
-        }
         if (v.visitPurpose === 'Test Ride') {
           hourlyChartData[targetIdx].testRides += 1;
         } else if (v.visitPurpose === 'Vehicle Delivery') {
@@ -1148,10 +1178,15 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     const cutoffSec = (waitingConfig.slaCutoffMinutes || 15) * 60;
     const unattendedWaitingCount = activeVisitors.filter((v) => v.isWaiting && !v.exitTime && !v.assignedSalesperson).length;
+    // A breach is a historical fact for the visit: it stays counted after staff
+    // assist the visitor or the visitor leaves (walk-outs after a long wait are
+    // exactly what the SLA should flag).
     const breachVisitors = activeVisitors
-      .filter((v) => !v.exitTime && !v.assignedSalesperson && Boolean((v.waitingBreach && v.isWaiting) || ((v.waitingSeconds || 0) >= cutoffSec && v.isWaiting)))
+      .filter((v) => Boolean(v.waitingBreach) || (v.waitingSeconds || 0) >= cutoffSec)
       .sort((a, b) => (b.waitingSeconds || 0) - (a.waitingSeconds || 0));
     const waitingBreachCount = breachVisitors.length;
+    // Subset that still needs action right now.
+    const activeBreachCount = breachVisitors.filter((v) => v.isWaiting && !v.exitTime && !v.assignedSalesperson).length;
     const currentlyWaitingVisitors = activeVisitors
       .filter((v) => v.isWaiting && !v.exitTime && !v.assignedSalesperson)
       .sort((a, b) => (b.waitingSeconds || 0) - (a.waitingSeconds || 0));
@@ -1177,10 +1212,6 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return {
       virtualLineCrossings,
       totalVisitors,
-      newVisitors,
-      returningVisitors,
-      newVisitorPct,
-      returningVisitorPct,
       comparisonYesterdayPct,
       yesterdayVisitors,
       employeesTotal,
@@ -1207,6 +1238,7 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       sectionOccupancy,
       unattendedWaitingCount,
       waitingBreachCount,
+      activeBreachCount,
       breachVisitors,
       avgWaitingSeconds,
       avgWaitingFormatted,
@@ -1224,7 +1256,6 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       'First Seen Time',
       'Last Seen Time',
       'Exit Time',
-      'Type',
       'Visit Purpose',
       'Assigned Salesperson',
       'Duration (Mins)',
@@ -1241,7 +1272,6 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       v.firstSeenTime,
       v.lastSeenTime || 'In Showroom',
       v.exitTime || 'Active',
-      v.visitorType,
       v.visitPurpose || 'Untagged',
       v.assignedSalesperson || 'Unassigned',
       v.durationMinutes,
@@ -1308,6 +1338,9 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         tagVisitor,
         addNewVisitor,
         checkoutVisitor,
+        undoVisitorExit,
+        confirmVisitorExit,
+        mergeVisitors,
         refreshVisitors,
         clearAllVisitors,
         employees,

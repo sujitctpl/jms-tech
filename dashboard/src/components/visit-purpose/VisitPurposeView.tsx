@@ -259,7 +259,6 @@ export const VisitPurposeView: React.FC<VisitPurposeViewProps> = ({ onTagVisitor
               <tr>
                 <th className="py-3 px-4">Visitor & Detected Face</th>
                 <th className="py-3 px-3">First Seen</th>
-                <th className="py-3 px-3">Type</th>
                 <th className="py-3 px-3">Current Tag</th>
                 <th className="py-3 px-3">Quick-Tag Actions (1-Click)</th>
                 <th className="py-3 px-3">Assigned Salesperson</th>
@@ -339,15 +338,6 @@ export const VisitPurposeView: React.FC<VisitPurposeViewProps> = ({ onTagVisitor
                       </div>
                     </td>
                     <td className="py-3 px-3 font-mono text-slate-700 font-medium">{vis.firstSeenTime}</td>
-                    <td className="py-3 px-3">
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                          vis.visitorType === 'New' ? 'bg-blue-100 text-blue-800' : 'bg-indigo-100 text-indigo-800'
-                        }`}
-                      >
-                        {vis.visitorType}
-                      </span>
-                    </td>
                     <td className="py-3 px-3">
                       {vis.visitPurpose ? (
                         <span
@@ -448,9 +438,6 @@ export const VisitPurposeView: React.FC<VisitPurposeViewProps> = ({ onTagVisitor
                   <span className="font-mono font-extrabold text-slate-900 text-lg block">{previewVisitor.visitorId}</span>
                   <span className="text-xs text-slate-500">First seen: {previewVisitor.firstSeenTime} ({previewVisitor.durationMinutes} mins ago)</span>
                 </div>
-                <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-blue-100 text-blue-800">
-                  {previewVisitor.visitorType}
-                </span>
               </div>
               {previewVisitor.notes && previewVisitor.notes.includes("Appearance:") && (
                 <div className="p-2.5 rounded-xl bg-purple-50 border border-purple-100 text-xs font-semibold text-purple-800 flex items-center gap-1.5">

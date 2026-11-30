@@ -292,3 +292,70 @@ def test_delete_bounced_visitor():
 
 
 
+
+
+def _drive(tracker, track_id, start_ts, seconds, nearby, step=2.0, pid="VIS-CONT"):
+    t = start_ts
+    for _ in range(int(seconds / step)):
+        t += step
+        tracker.update_visitor_zone(
+            track_id=track_id, current_dept=None, now_ts=t, person_id=pid, is_employee_nearby=nearby
+        )
+    return t
+
+
+def test_waiting_is_continuous_and_resets_when_attended():
+    """8 min unassisted + staff contact + 8 min unassisted must NOT breach a 15 min cutoff."""
+    from local_detector import VisitorZoneTracker
+
+    tracker = VisitorZoneTracker(sync_client=None, sync_interval=1e9, waiting_cutoff_seconds=900.0)
+    t = 1000.0
+    tracker.update_visitor_zone(track_id=1, current_dept=None, now_ts=t, person_id="VIS-CONT", is_employee_nearby=False)
+    t = _drive(tracker, 1, t, 480, nearby=False)
+    assert tracker.get_waiting_info(1)[0] >= 478
+    t = _drive(tracker, 1, t, 20, nearby=True)  # staff contact >= reset grace
+    assert tracker.get_waiting_info(1)[0] == 0
+    t = _drive(tracker, 1, t, 480, nearby=False)
+    w_sec, is_w, is_br, _ = tracker.get_waiting_info(1)
+    assert 478 <= w_sec <= 482
+    assert is_w is True and is_br is False
+
+
+def test_short_staff_flicker_does_not_reset_waiting():
+    """A <10 s staff detection flicker must not restart the streak."""
+    from local_detector import VisitorZoneTracker
+
+    tracker = VisitorZoneTracker(sync_client=None, sync_interval=1e9, waiting_cutoff_seconds=900.0)
+    t = 1000.0
+    tracker.update_visitor_zone(track_id=1, current_dept=None, now_ts=t, person_id="VIS-CONT", is_employee_nearby=False)
+    t = _drive(tracker, 1, t, 300, nearby=False)
+    t = _drive(tracker, 1, t, 4, nearby=True)
+    t = _drive(tracker, 1, t, 100, nearby=False)
+    assert tracker.get_waiting_info(1)[0] >= 395
+
+
+def test_continuous_streak_to_cutoff_breaches_and_breach_is_sticky():
+    from local_detector import VisitorZoneTracker
+
+    tracker = VisitorZoneTracker(sync_client=None, sync_interval=1e9, waiting_cutoff_seconds=900.0)
+    t = 1000.0
+    tracker.update_visitor_zone(track_id=1, current_dept=None, now_ts=t, person_id="VIS-CONT", is_employee_nearby=False)
+    t = _drive(tracker, 1, t, 920, nearby=False)
+    assert tracker.get_waiting_info(1)[2] is True
+    t = _drive(tracker, 1, t, 30, nearby=True)  # later assisted
+    w_sec, _, is_br, _ = tracker.get_waiting_info(1)
+    assert w_sec == 0
+    assert is_br is True  # breach already happened
+
+
+def test_cross_camera_waiting_latest_value_wins():
+    import tempfile, os, time
+    from app.vision.cross_camera_tracker import CrossCameraTracker
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cam = CrossCameraTracker(state_file=os.path.join(tmpdir, "s.json"), session_timeout=900.0, sync_interval=0.0)
+        now = time.time()
+        cam.get_or_register_visitor(person_id="VIS-9", local_track_id=1, local_start_ts=now - 600, camera_channel="101", now_ts=now)
+        cam.update_visitor_waiting("VIS-9", 450.0, False, now)
+        cam.update_visitor_waiting("VIS-9", 0.0, False, now)  # streak reset after assistance
+        assert cam.get_visitor_waiting("VIS-9")[0] == 0.0

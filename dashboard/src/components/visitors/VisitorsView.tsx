@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { useShowroom } from '../../context/ShowroomContext';
-import { VisitorRecord, VisitPurpose, VisitorType, TaggingStatus } from '../../types';
+import { VisitorRecord, VisitPurpose, TaggingStatus } from '../../types';
 import {
   Users,
   Search,
@@ -18,6 +18,9 @@ import {
   Trash2,
   User,
   AlertTriangle,
+  Merge,
+  MoreVertical,
+  Pencil,
 } from 'lucide-react';
 import { PURPOSE_COLORS } from '../../data/seedData';
 
@@ -38,18 +41,45 @@ const PURPOSES: VisitPurpose[] = [
 ];
 
 export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpenQuickAdd }) => {
-  const { visitors, checkoutVisitor, exportVisitorsCSV, clearAllVisitors, metrics, employees } = useShowroom();
+  const { visitors, checkoutVisitor, undoVisitorExit, confirmVisitorExit, mergeVisitors, exportVisitorsCSV, clearAllVisitors, metrics, employees, waitingConfig } = useShowroom();
+  const slaCutoffSec = (waitingConfig?.slaCutoffMinutes || 15) * 60;
+
+  // Row "⋮" menu (fixed-positioned so the scrolling table does not clip it)
+  const [rowMenu, setRowMenu] = useState<{ visitor: VisitorRecord; top: number; right: number } | null>(null);
+  useEffect(() => {
+    if (!rowMenu) return;
+    const close = () => setRowMenu(null);
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
+    window.addEventListener('click', close);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('resize', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [rowMenu]);
+
+  // Admin merge: two records that are really the same person (e.g. no face captured on re-entry)
+  const [mergeSource, setMergeSource] = useState<VisitorRecord | null>(null);
+  const [mergeTargetId, setMergeTargetId] = useState<string>('');
+  const [isMerging, setIsMerging] = useState(false);
+  const [mergeError, setMergeError] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [filterType, setFilterType] = useState<string>('all');
   const [filterPurpose, setFilterPurpose] = useState<string>('all');
   const [filterTagging, setFilterTagging] = useState<string>('all');
   const [filterSalesperson, setFilterSalesperson] = useState<string>('all');
   const [filterWaiting, setFilterWaiting] = useState<string>('all');
+  const [dateFrom, setDateFrom] = useState<string>('');
+  const [dateTo, setDateTo] = useState<string>('');
   const [checkoutNotification, setCheckoutNotification] = useState<string | null>(null);
   const [inspectedVisitor, setInspectedVisitor] = useState<VisitorRecord | null>(null);
   const [inspectedPhotoType, setInspectedPhotoType] = useState<'entry' | 'exit'>('entry');
   const [isClearing, setIsClearing] = useState(false);
+  const [logShowImages, setLogShowImages] = useState(false);
 
   // Resolve match confidence metrics for debugging and entry-exit verification
   const { entryMatchPct, exitMatchPct, exitBreakdown } = useMemo(() => {
@@ -119,8 +149,6 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
 
       if (!matchesSearch) return false;
 
-      // Filter by Type
-      if (filterType !== 'all' && v.visitorType !== filterType) return false;
 
       // Filter by Purpose
       if (filterPurpose !== 'all') {
@@ -134,9 +162,13 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
       // Filter by Salesperson
       if (filterSalesperson !== 'all' && v.assignedSalesperson !== filterSalesperson) return false;
 
+      // Filter by Date range (YYYY-MM-DD compares lexicographically)
+      if (dateFrom && (!v.date || v.date < dateFrom)) return false;
+      if (dateTo && (!v.date || v.date > dateTo)) return false;
+
       // Filter by Waiting status
       if (filterWaiting === 'waiting' && (!v.isWaiting || v.exitTime || v.assignedSalesperson)) return false;
-      if (filterWaiting === 'breached' && (!v.waitingBreach || !v.isWaiting || v.exitTime || v.assignedSalesperson)) return false;
+      if (filterWaiting === 'breached' && !(v.waitingBreach || (v.waitingSeconds || 0) >= slaCutoffSec)) return false;
       if (filterWaiting === 'attended' && (v.isWaiting && !v.exitTime && !v.assignedSalesperson)) return false;
 
       return true;
@@ -144,7 +176,58 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
       // Sort newest arrival first (numeric descending by visitorId e.g. VIS-2026-1047 before VIS-2026-1041)
       return b.visitorId.localeCompare(a.visitorId, undefined, { numeric: true });
     });
-  }, [visitors, searchQuery, filterType, filterPurpose, filterTagging, filterSalesperson, filterWaiting]);
+  }, [visitors, searchQuery, filterPurpose, filterTagging, filterSalesperson, filterWaiting, dateFrom, dateTo]);
+
+  // A review flag only applies to the current exit if it was written after the latest exit score.
+  const needsExitReview = (v: { exitTime: string | null; notes?: string }) => {
+    const n = v.notes || '';
+    return Boolean(v.exitTime) && n.lastIndexOf('Needs Review') > n.lastIndexOf('Exit Match');
+  };
+
+  const handleUndoExit = async (visitorId: string, customId: string) => {
+    const ok = await undoVisitorExit(visitorId);
+    setCheckoutNotification(
+      ok ? `Exit undone: ${customId} is marked as still inside.` : `Could not undo exit for ${customId}.`,
+    );
+    setTimeout(() => setCheckoutNotification(null), 3000);
+  };
+
+  const handleConfirmExit = async (visitorId: string, customId: string) => {
+    const ok = await confirmVisitorExit(visitorId);
+    setCheckoutNotification(
+      ok ? `Exit confirmed for ${customId}.` : `Could not confirm exit for ${customId}.`,
+    );
+    setTimeout(() => setCheckoutNotification(null), 3000);
+  };
+
+  const mergeCandidates = useMemo(() => {
+    if (!mergeSource) return [];
+    return visitors
+      .filter((v) => v.id !== mergeSource.id && v.date === mergeSource.date)
+      .sort((a, b) => b.visitorId.localeCompare(a.visitorId, undefined, { numeric: true }));
+  }, [visitors, mergeSource]);
+
+  const closeMerge = () => {
+    setMergeSource(null);
+    setMergeTargetId('');
+    setMergeError(null);
+  };
+
+  const handleMerge = async () => {
+    if (!mergeSource || !mergeTargetId) return;
+    const target = visitors.find((v) => v.id === mergeTargetId);
+    setIsMerging(true);
+    setMergeError(null);
+    const result = await mergeVisitors(mergeSource.id, mergeTargetId);
+    setIsMerging(false);
+    if (!result.ok) {
+      setMergeError(result.error || 'Merge failed.');
+      return;
+    }
+    setCheckoutNotification(`${mergeSource.visitorId} and ${target?.visitorId ?? 'the selected visitor'} merged into one record.`);
+    setTimeout(() => setCheckoutNotification(null), 4000);
+    closeMerge();
+  };
 
   const handleCheckout = (visitorId: string, customId: string) => {
     checkoutVisitor(visitorId);
@@ -154,6 +237,166 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
 
   return (
     <div className="space-y-6 pb-12">
+      {/* Row actions menu */}
+      {rowMenu && (
+        <div
+          role="menu"
+          style={{ position: 'fixed', top: rowMenu.top, right: rowMenu.right }}
+          className="z-40 w-56 bg-white rounded-xl border border-slate-200 shadow-lg py-1 text-xs"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-wide text-slate-400">
+            Edit entry · {rowMenu.visitor.visitorId}
+          </div>
+          <button
+            role="menuitem"
+            onClick={() => { const v = rowMenu.visitor; setRowMenu(null); onTagVisitor(v); }}
+            className="w-full flex items-center gap-2 px-3 py-2 text-left font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            <Pencil className="w-3.5 h-3.5 text-slate-500" />
+            Edit purpose &amp; staff
+          </button>
+          {needsExitReview(rowMenu.visitor) && (
+            <>
+              <div className="my-1 border-t border-slate-100" />
+              <button
+                role="menuitem"
+                onClick={() => { const v = rowMenu.visitor; setRowMenu(null); handleConfirmExit(v.id, v.visitorId); }}
+                title="The entry and exit photos show the same person. Clears the warning."
+                className="w-full flex items-center gap-2 px-3 py-2 text-left font-semibold text-emerald-700 hover:bg-emerald-50"
+              >
+                <CheckCircle className="w-3.5 h-3.5" />
+                Confirm exit
+              </button>
+              <button
+                role="menuitem"
+                onClick={() => { const v = rowMenu.visitor; setRowMenu(null); handleUndoExit(v.id, v.visitorId); }}
+                title="The exit photo is a different person. Marks this visitor as still inside."
+                className="w-full flex items-center gap-2 px-3 py-2 text-left font-semibold text-amber-700 hover:bg-amber-50"
+              >
+                <AlertTriangle className="w-3.5 h-3.5" />
+                Not them, undo exit
+              </button>
+            </>
+          )}
+          {!rowMenu.visitor.exitTime && (
+            <button
+              role="menuitem"
+              onClick={() => { const v = rowMenu.visitor; setRowMenu(null); handleCheckout(v.id, v.visitorId); }}
+              title="Mark customer exit"
+              className="w-full flex items-center gap-2 px-3 py-2 text-left font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <LogOut className="w-3.5 h-3.5 text-slate-500" />
+              Mark as exited
+            </button>
+          )}
+          <div className="my-1 border-t border-slate-100" />
+          <button
+            role="menuitem"
+            onClick={() => {
+              const v = rowMenu.visitor;
+              setRowMenu(null);
+              setMergeSource(v);
+              setMergeTargetId('');
+              setMergeError(null);
+            }}
+            className="w-full flex items-center gap-2 px-3 py-2 text-left font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            <Merge className="w-3.5 h-3.5 text-slate-500" />
+            <span>
+              Merge with another visitor
+              <span className="block text-[10px] font-normal text-slate-400">Same person logged under two IDs</span>
+            </span>
+          </button>
+        </div>
+      )}
+
+      {/* Merge two records that are the same person */}
+      {mergeSource && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4" onClick={closeMerge}>
+          <div
+            className="w-full max-w-lg bg-white rounded-2xl shadow-xl border border-slate-200 p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                  <Merge className="w-4 h-4 text-blue-600" />
+                  Merge visitors
+                </h3>
+                <p className="text-xs text-slate-500 mt-1">
+                  Pick the record that is the <span className="font-semibold">same person</span> as{' '}
+                  <span className="font-mono font-bold text-slate-800">{mergeSource.visitorId}</span>. The earlier ID
+                  is kept, and both visits appear as separate time logs in one row. The other ID is removed.
+                </p>
+              </div>
+              <button onClick={closeMerge} className="p-1 rounded-lg hover:bg-slate-100 text-slate-500" aria-label="Close">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="max-h-72 overflow-y-auto space-y-1.5 pr-1">
+              {mergeCandidates.length === 0 ? (
+                <p className="text-xs text-slate-500 py-6 text-center">No other visitors on {mergeSource.date}.</p>
+              ) : (
+                mergeCandidates.map((c) => (
+                  <label
+                    key={c.id}
+                    className={`flex items-center gap-3 p-2 rounded-xl border cursor-pointer transition ${
+                      mergeTargetId === c.id ? 'border-blue-500 bg-blue-50' : 'border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="merge-target"
+                      className="accent-blue-600"
+                      checked={mergeTargetId === c.id}
+                      onChange={() => setMergeTargetId(c.id)}
+                    />
+                    {c.avatarUrl ? (
+                      <img src={c.avatarUrl} alt={c.visitorId} className="w-10 h-12 rounded-lg object-cover border border-slate-200 shrink-0" />
+                    ) : (
+                      <div className="w-10 h-12 rounded-lg bg-slate-100 flex items-center justify-center shrink-0">
+                        <User className="w-4 h-4 text-slate-400" />
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <span className="font-mono font-bold text-sm text-slate-900 block">{c.visitorId}</span>
+                      <span className="text-[11px] text-slate-500">
+                        {c.firstSeenTime} → {c.exitTime || 'inside'}
+                      </span>
+                    </div>
+                  </label>
+                ))
+              )}
+            </div>
+
+            {mergeError && (
+              <div className="flex items-start gap-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-xl p-2.5">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-px" />
+                <span>{mergeError}</span>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-3 pt-1">
+              <p className="text-[10px] text-slate-400">This cannot be undone. Check the photos first.</p>
+              <div className="flex gap-2">
+                <button onClick={closeMerge} className="px-3 py-1.5 rounded-xl text-xs font-bold text-slate-700 border border-slate-300 hover:bg-slate-100">
+                  Cancel
+                </button>
+                <button
+                  onClick={handleMerge}
+                  disabled={!mergeTargetId || isMerging}
+                  className="px-3 py-1.5 rounded-xl text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {isMerging ? 'Merging…' : 'Merge into one record'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
@@ -210,7 +453,7 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
       )}
 
       {/* 🚨 CRITICAL UNATTENDED WAITING CUTOFF BREACH ALERT (> 15 MINS) */}
-      {metrics.waitingBreachCount > 0 && (
+      {metrics.activeBreachCount > 0 && (
         <div className="bg-gradient-to-r from-red-600 via-rose-600 to-red-700 text-white rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-lg shadow-red-600/25 border-2 border-red-400 animate-pulse">
           <div className="flex items-start gap-3.5">
             <div className="p-2.5 bg-white/20 text-white rounded-xl shrink-0 mt-0.5 border border-white/30">
@@ -224,7 +467,7 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                 <span className="w-2.5 h-2.5 rounded-full bg-white animate-ping" />
               </div>
               <h2 className="text-base font-extrabold font-['Outfit'] mt-1">
-                {metrics.waitingBreachCount} Visitor{metrics.waitingBreachCount > 1 ? 's' : ''} Left Unattended for &gt; 15 Mins!
+                {metrics.activeBreachCount} Visitor{metrics.activeBreachCount > 1 ? 's' : ''} Left Unattended for &gt; 15 Mins!
               </h2>
               <p className="text-xs text-red-100 mt-0.5">
                 These visitors are outside any department desk and no staff member has approached them.
@@ -235,7 +478,7 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
       )}
 
       {/* KPI Cards Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 sm:gap-4">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-3 gap-3 sm:gap-4">
         <div className="p-4 sm:p-5 bg-white rounded-3xl border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.06)] hover:shadow-md transition group">
           <div className="flex items-center justify-between mb-2">
             <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Total Logged</span>
@@ -245,28 +488,6 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
           </div>
           <p className="text-3xl font-extrabold font-['Outfit'] text-slate-900 mt-1">{metrics.totalVisitors}</p>
           <span className="text-[11px] text-slate-400 mt-0.5 block font-medium">All recorded visits today</span>
-        </div>
-
-        <div className="p-4 sm:p-5 bg-white rounded-3xl border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.06)] hover:shadow-md transition group">
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-[11px] font-bold text-blue-700 uppercase tracking-wider">New Walk-ins</span>
-            <div className="p-2 rounded-xl bg-blue-50 text-blue-600 group-hover:scale-110 transition-transform">
-              <Sparkles className="w-4 h-4" />
-            </div>
-          </div>
-          <p className="text-3xl font-extrabold font-['Outfit'] text-blue-900 mt-1">{metrics.newVisitors}</p>
-          <span className="text-[11px] text-blue-700 mt-0.5 block font-semibold">{metrics.newVisitorPct}% of total footfall</span>
-        </div>
-
-        <div className="p-4 sm:p-5 bg-white rounded-3xl border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.06)] hover:shadow-md transition group">
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-[11px] font-bold text-indigo-700 uppercase tracking-wider">Returning</span>
-            <div className="p-2 rounded-xl bg-indigo-50 text-indigo-600 group-hover:scale-110 transition-transform">
-              <Users className="w-4 h-4" />
-            </div>
-          </div>
-          <p className="text-3xl font-extrabold font-['Outfit'] text-indigo-900 mt-1">{metrics.returningVisitors}</p>
-          <span className="text-[11px] text-indigo-700 mt-0.5 block font-semibold">{metrics.returningVisitorPct}% repeat engagement</span>
         </div>
 
         <div className="p-4 sm:p-5 bg-white rounded-3xl border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.06)] hover:shadow-md transition group">
@@ -295,9 +516,9 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
           </div>
           <div className="flex items-baseline gap-2">
             <p className="text-3xl font-extrabold font-['Outfit'] text-amber-950 mt-1">{metrics.unattendedWaitingCount}</p>
-            {metrics.waitingBreachCount > 0 && (
+            {metrics.activeBreachCount > 0 && (
               <span className="text-[10px] font-black bg-red-100 text-red-700 px-2 py-0.5 rounded-full animate-pulse">
-                {metrics.waitingBreachCount} breach!
+                {metrics.activeBreachCount} breach!
               </span>
             )}
           </div>
@@ -357,6 +578,37 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
 
           {/* Quick Filters */}
           <div className="flex flex-wrap items-center gap-2">
+            {/* Date range */}
+            <div className="flex items-center gap-1.5 px-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-xl shadow-2xs font-semibold text-slate-700">
+              <input
+                type="date"
+                value={dateFrom}
+                max={dateTo || undefined}
+                onChange={(e) => setDateFrom(e.target.value)}
+                aria-label="From date"
+                className="bg-transparent outline-none text-xs"
+              />
+              <span className="text-slate-400">to</span>
+              <input
+                type="date"
+                value={dateTo}
+                min={dateFrom || undefined}
+                onChange={(e) => setDateTo(e.target.value)}
+                aria-label="To date"
+                className="bg-transparent outline-none text-xs"
+              />
+              {(dateFrom || dateTo) && (
+                <button
+                  type="button"
+                  onClick={() => { setDateFrom(''); setDateTo(''); }}
+                  aria-label="Clear date filter"
+                  className="text-slate-400 hover:text-slate-700"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
             {/* Waiting / Service Status */}
             <select
               value={filterWaiting}
@@ -367,17 +619,6 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
               <option value="waiting">⏳ Waiting Unattended ({metrics.unattendedWaitingCount})</option>
               <option value="breached">🚨 SLA Breaches ({metrics.waitingBreachCount})</option>
               <option value="attended">✅ Attended by Staff</option>
-            </select>
-
-            {/* Type */}
-            <select
-              value={filterType}
-              onChange={(e) => setFilterType(e.target.value)}
-              className="px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:border-blue-600 outline-none font-semibold text-slate-700 shadow-2xs"
-            >
-              <option value="all">All Types (New & Ret)</option>
-              <option value="New">New Visitors Only</option>
-              <option value="Returning">Returning Customers Only</option>
             </select>
 
             {/* Purpose */}
@@ -421,7 +662,6 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                 <th className="py-3 px-4">Visitor & Detected Face</th>
                 <th className="py-3 px-3">First Seen</th>
                 <th className="py-3 px-3">Exit Time / Status</th>
-                <th className="py-3 px-3">Type</th>
                 <th className="py-3 px-3">Visit Purpose</th>
                 <th className="py-3 px-3">Assigned Salesperson</th>
                 <th className="py-3 px-3">Duration</th>
@@ -523,7 +763,18 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                       </td>
                       <td className="py-3 px-3 font-mono">
                         {vis.exitTime ? (
-                          <span className="text-slate-700 font-medium">{vis.exitTime}</span>
+                          <>
+                            <span className="text-slate-700 font-medium">{vis.exitTime}</span>
+                            {needsExitReview(vis) && (
+                              <span
+                                title={(vis.notes || '').slice((vis.notes || '').lastIndexOf('Needs Review')).split(' | ')[0]}
+                                className="block mt-0.5 px-2 py-0.5 rounded-full text-[10px] font-bold font-sans bg-amber-100 text-amber-800 border border-amber-300 whitespace-nowrap w-fit"
+                              >
+                                ⚠ Please confirm exit
+                              </span>
+                            )}
+                          </>
+
                         ) : (vis.waitingBreach && vis.isWaiting && !vis.assignedSalesperson) ? (
                           <span className="px-2.5 py-1 rounded-full text-[10px] font-black bg-red-100 text-red-700 border border-red-300 flex items-center gap-1.5 animate-pulse whitespace-nowrap">
                             <span className="w-1.5 h-1.5 rounded-full bg-red-600 animate-ping" />
@@ -547,17 +798,6 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                             Inside ({vis.zoneEntered || 'Showroom'})
                           </span>
                         )}
-                      </td>
-                      <td className="py-3 px-3">
-                        <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                            vis.visitorType === 'New'
-                              ? 'bg-blue-100 text-blue-800'
-                              : 'bg-indigo-100 text-indigo-800'
-                          }`}
-                        >
-                          {vis.visitorType}
-                        </span>
                       </td>
                       <td className="py-3 px-3">
                         {vis.visitPurpose ? (
@@ -618,15 +858,22 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                           >
                             {vis.visitPurpose ? 'Edit' : 'Tag'}
                           </button>
-                          {isCurrentlyInside && (
-                            <button
-                              onClick={() => handleCheckout(vis.id, vis.visitorId)}
-                              title="Mark customer exit"
-                              className="px-2.5 py-1.5 bg-white hover:bg-slate-100 text-slate-700 rounded-xl text-xs font-bold border border-slate-300 shadow-2xs transition active:scale-95"
-                            >
-                              Exit
-                            </button>
-                          )}
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (rowMenu?.visitor.id === vis.id) { setRowMenu(null); return; }
+                              const r = e.currentTarget.getBoundingClientRect();
+                              setRowMenu({ visitor: vis, top: r.bottom + 4, right: window.innerWidth - r.right });
+                            }}
+                            aria-label={`More actions for ${vis.visitorId}`}
+                            aria-haspopup="menu"
+                            className="relative p-1.5 rounded-xl text-slate-500 hover:bg-slate-100 border border-transparent hover:border-slate-200 transition"
+                          >
+                            <MoreVertical className="w-4 h-4" />
+                            {needsExitReview(vis) && (
+                              <span className="absolute top-0.5 right-0.5 w-2 h-2 rounded-full bg-amber-500 ring-2 ring-white" />
+                            )}
+                          </button>
                         </div>
                       </td>
                     </tr>
@@ -771,11 +1018,11 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                   <div className="space-y-0.5">
                     <span className="text-slate-400 text-[10px] uppercase font-bold flex items-center gap-1.5">
                       <Sparkles className={`w-3.5 h-3.5 ${inspectedVisitor.exitAvatarUrl ? 'text-emerald-400' : 'text-cyan-400'}`} />
-                      {inspectedVisitor.exitAvatarUrl ? 'Entry-Exit Verification Match' : 'Entrance Detection & Tracking Confidence'}
+                      {inspectedVisitor.exitAvatarUrl ? 'Entry-Exit Match (automatic estimate)' : 'Entrance Detection & Tracking Confidence'}
                     </span>
                     <p className="text-[11px] text-slate-300 font-medium">
                       {inspectedVisitor.exitAvatarUrl
-                        ? (exitBreakdown ? `Verified via ${exitBreakdown}` : 'Verified via Deep OSNet Re-ID & Multi-Part Clothing Color Correlation')
+                        ? (exitBreakdown ? `Estimated from ${exitBreakdown}. Colour similarity only, please confirm visually.` : 'Estimated from OSNet Re-ID & clothing colour similarity. Please confirm visually.')
                         : (entryMatchPct != null
                           ? 'Re-identified via Biometric Face & OSNet Body Features'
                           : 'First-time visitor: registered on entry line crossing, no prior match to score')}
@@ -788,7 +1035,7 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                       {inspectedVisitor.exitAvatarUrl ? `${exitMatchPct}%` : (entryMatchPct != null ? `${entryMatchPct}%` : 'NEW')}
                     </span>
                     <span className="text-[9px] text-slate-400 block font-mono">
-                      {inspectedVisitor.exitAvatarUrl ? 'VERIFIED MATCH' : (entryMatchPct != null ? 'RE-ID MATCH' : 'REGISTERED')}
+                      {inspectedVisitor.exitAvatarUrl ? (Number(exitMatchPct) >= 85 ? 'STRONG MATCH' : 'LIKELY MATCH, CHECK') : (entryMatchPct != null ? 'RE-ID MATCH' : 'REGISTERED')}
                     </span>
                   </div>
                 </div>
@@ -822,20 +1069,56 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
 
                 {inspectedVisitor.visitLog && inspectedVisitor.visitLog.length > 0 && (
                   <div className="p-3 bg-slate-800/60 rounded-xl border border-slate-700/60 text-xs">
-                    <span className="text-slate-400 text-[10px] uppercase font-bold block mb-2">
-                      Entry / Exit Log ({inspectedVisitor.visitLog.length} {inspectedVisitor.visitLog.length === 1 ? 'visit' : 'visits'})
-                    </span>
-                    <div className="space-y-1.5 font-mono">
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="text-slate-400 text-[10px] uppercase font-bold">
+                        Entry / Exit Log ({inspectedVisitor.visitLog.length} {inspectedVisitor.visitLog.length === 1 ? 'visit' : 'visits'})
+                      </span>
+                      <div className="flex rounded-lg border border-slate-700 overflow-hidden text-[10px] font-bold">
+                        <button
+                          type="button"
+                          onClick={() => setLogShowImages(false)}
+                          className={`px-2 py-0.5 transition ${!logShowImages ? 'bg-blue-600 text-white' : 'bg-slate-900 text-slate-400 hover:text-white'}`}
+                        >
+                          Times
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setLogShowImages(true)}
+                          className={`px-2 py-0.5 transition ${logShowImages ? 'bg-blue-600 text-white' : 'bg-slate-900 text-slate-400 hover:text-white'}`}
+                        >
+                          Images
+                        </button>
+                      </div>
+                    </div>
+                    <div className="space-y-2 font-mono">
                       {inspectedVisitor.visitLog.map((seg, i) => (
-                        <div key={i} className="flex items-center gap-6">
-                          <span className="flex items-center gap-1.5 text-white">
-                            <span className="text-emerald-400 font-bold" title="Entry">↙</span>
-                            {seg.entryTime}
-                          </span>
-                          <span className="flex items-center gap-1.5 text-white">
-                            <span className="text-rose-400 font-bold" title="Exit">↗</span>
-                            {seg.exitTime || <span className="text-emerald-400">Inside</span>}
-                          </span>
+                        <div key={i} className="flex items-start gap-6">
+                          {([
+                            { kind: 'Entry', icon: '↙', color: 'text-emerald-400', time: seg.entryTime, img: seg.entryImage },
+                            { kind: 'Exit', icon: '↗', color: 'text-rose-400', time: seg.exitTime, img: seg.exitImage },
+                          ] as const).map(({ kind, icon, color, time, img }) => (
+                            <div key={kind} className="flex flex-col gap-1">
+                              <span className="flex items-center gap-1.5 text-white">
+                                <span className={`${color} font-bold`} title={kind}>{icon}</span>
+                                {time || <span className="text-emerald-400">Inside</span>}
+                              </span>
+                              {logShowImages && (
+                                img ? (
+                                  <a href={img} target="_blank" rel="noreferrer" title={`${kind} snapshot at ${time}`}>
+                                    <img
+                                      src={img}
+                                      alt={`${kind} ${time}`}
+                                      className="w-20 h-24 object-cover rounded-lg border border-slate-700 hover:border-blue-500 transition"
+                                    />
+                                  </a>
+                                ) : (
+                                  <div className="w-20 h-24 rounded-lg border border-dashed border-slate-700 flex items-center justify-center text-[9px] text-slate-500 text-center font-sans">
+                                    {kind === 'Exit' && !time ? 'Still inside' : 'No photo'}
+                                  </div>
+                                )
+                              )}
+                            </div>
+                          ))}
                         </div>
                       ))}
                     </div>

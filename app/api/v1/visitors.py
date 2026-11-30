@@ -6,6 +6,7 @@ from app.schemas.visitor import (
     VisitorDetectRequest,
     VisitorDetectResponse,
     VisitorListResponse,
+    VisitorMergeRequest,
     VisitorResponse,
     VisitorTagRequest,
     VisitorZoneUpdateRequest,
@@ -45,7 +46,7 @@ def process_face_detection(
     """
     Called when a face is detected:
     - Filters out showroom employees (records attendance instead).
-    - Re-identifies returning visitors across cameras (maintains same ID).
+    - Re-identifies same-day visitors across cameras (maintains same ID).
     - Creates new visitor with face crop thumbnail for brand new walk-ins.
     """
     service = VisitorService(db)
@@ -66,6 +67,52 @@ def tag_visitor(
     """Assign visit purpose intent and staff to a customer record."""
     service = VisitorService(db)
     return service.tag_visitor(person_id=person_id, payload=payload)
+
+
+@router.post(
+    "/{person_id}/undo-exit",
+    response_model=VisitorResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Undo a wrongly recorded exit (visitor is still inside)",
+)
+def undo_visitor_exit(
+    person_id: str,
+    db: Session = Depends(get_db),
+) -> VisitorResponse:
+    """Staff correction for a doubtful exit match: reopens the visit and removes the exit photo."""
+    service = VisitorService(db)
+    return service.undo_exit(person_id=person_id)
+
+
+@router.post(
+    "/{person_id}/confirm-exit",
+    response_model=VisitorResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Confirm that a flagged exit match is the right person",
+)
+def confirm_visitor_exit(
+    person_id: str,
+    db: Session = Depends(get_db),
+) -> VisitorResponse:
+    """Staff confirmation for a doubtful exit match: clears the review flag."""
+    service = VisitorService(db)
+    return service.confirm_exit(person_id=person_id)
+
+
+@router.post(
+    "/{person_id}/merge",
+    response_model=VisitorResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Merge two records that are the same person (admin correction)",
+)
+def merge_visitors(
+    person_id: str,
+    payload: VisitorMergeRequest,
+    db: Session = Depends(get_db),
+) -> VisitorResponse:
+    """The earlier record is kept and absorbs the later one's visit log; the later record is removed."""
+    service = VisitorService(db)
+    return service.merge_visitors(person_id=person_id, merge_with=payload.merge_with)
 
 
 @router.post(

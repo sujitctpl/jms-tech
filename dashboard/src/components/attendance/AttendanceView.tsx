@@ -536,8 +536,28 @@ export const AttendanceView: React.FC = () => {
                         return null;
                       })()}
                     </td>
-                    <td className="py-3 px-3 font-mono font-medium text-slate-700">{rec.checkInTime || '—'}</td>
-                    <td className="py-3 px-3 font-mono font-medium text-slate-700">{rec.checkOutTime || 'On Duty'}</td>
+                    {rec.segments && rec.segments.length > 1 ? (
+                      <td colSpan={2} className="py-3 px-3 font-mono text-xs font-medium text-slate-700">
+                        <div className="space-y-1">
+                          {rec.segments.map((s, i) => {
+                            const isLast = i === rec.segments!.length - 1;
+                            return (
+                              <div key={i} className="grid grid-cols-2 gap-4">
+                                <span className="text-emerald-600">↙ <span className="text-slate-700">{s.checkIn || 'MISSING'}</span></span>
+                                <span className="text-rose-500">
+                                  ↗ <span className="text-slate-700">{s.checkOut || (isLast && s.checkIn ? 'On Duty' : 'MISSING')}</span>
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </td>
+                    ) : (
+                      <>
+                        <td className="py-3 px-3 font-mono font-medium text-slate-700">{rec.checkInTime || '—'}</td>
+                        <td className="py-3 px-3 font-mono font-medium text-slate-700">{rec.checkOutTime || 'On Duty'}</td>
+                      </>
+                    )}
                     <td className="py-3 px-3 font-mono text-slate-700">
                       <div className="font-bold text-slate-900">{rec.workHours ? `${rec.workHours}h` : '0h'}</div>
                       {(() => {

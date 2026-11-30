@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useShowroom } from '../../context/ShowroomContext';
-import { VisitPurpose, VisitorType } from '../../types';
+import { VisitPurpose } from '../../types';
 import { X, UserPlus, Sparkles, CheckCircle2 } from 'lucide-react';
 import { PURPOSE_COLORS } from '../../data/seedData';
 
@@ -23,7 +23,6 @@ const PURPOSES: VisitPurpose[] = [
 export const QuickAddVisitorModal: React.FC<QuickAddVisitorModalProps> = ({ isOpen, onClose }) => {
   const { addNewVisitor, employees } = useShowroom();
 
-  const [visitorType, setVisitorType] = useState<VisitorType>('New');
   const [purpose, setPurpose] = useState<VisitPurpose | ''>('Vehicle Enquiry');
   const [salesperson, setSalesperson] = useState<string>('Rajesh Kumar');
   const [notes, setNotes] = useState<string>('');
@@ -37,7 +36,6 @@ export const QuickAddVisitorModal: React.FC<QuickAddVisitorModalProps> = ({ isOp
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     addNewVisitor({
-      visitorType,
       visitPurpose: purpose ? (purpose as VisitPurpose) : null,
       assignedSalesperson: purpose ? salesperson : null,
       notes: notes || 'Direct walk-in customer logged by front desk',
@@ -79,37 +77,6 @@ export const QuickAddVisitorModal: React.FC<QuickAddVisitorModalProps> = ({ isOp
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="space-y-4">
-            {/* New vs Returning */}
-            <div>
-              <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">
-                Visitor Classification
-              </label>
-              <div className="grid grid-cols-2 gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setVisitorType('New')}
-                  className={`py-2.5 px-3 rounded-xl text-xs font-bold border transition active:scale-95 ${
-                    visitorType === 'New'
-                      ? 'border-blue-600 bg-blue-50/90 text-blue-900 shadow-xs ring-2 ring-blue-500/30'
-                      : 'border-slate-200/80 bg-slate-50/70 text-slate-700 hover:bg-slate-100'
-                  }`}
-                >
-                  New Visitor (First Time)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setVisitorType('Returning')}
-                  className={`py-2.5 px-3 rounded-xl text-xs font-bold border transition active:scale-95 ${
-                    visitorType === 'Returning'
-                      ? 'border-blue-600 bg-blue-50/90 text-blue-900 shadow-xs ring-2 ring-blue-500/30'
-                      : 'border-slate-200/80 bg-slate-50/70 text-slate-700 hover:bg-slate-100'
-                  }`}
-                >
-                  Returning Customer
-                </button>
-              </div>
-            </div>
-
             {/* Purpose */}
             <div>
               <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">

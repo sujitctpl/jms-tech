@@ -70,23 +70,21 @@ export const INITIAL_VISITORS: VisitorRecord[] = [];
 
 // Historical footfall for the day (9 AM to 8 PM) - initialized to 0
 export const TODAY_HOURLY_FOOTFALL = [
-  { hour: '09:00 - 10:00 AM', visitors: 0, newVisitors: 0, returningVisitors: 0, testRides: 0, deliveries: 0 },
-  { hour: '10:00 - 11:00 AM', visitors: 0, newVisitors: 0, returningVisitors: 0, testRides: 0, deliveries: 0 },
-  { hour: '11:00 - 12:00 PM', visitors: 0, newVisitors: 0, returningVisitors: 0, testRides: 0, deliveries: 0 },
-  { hour: '12:00 - 01:00 PM', visitors: 0, newVisitors: 0, returningVisitors: 0, testRides: 0, deliveries: 0 },
-  { hour: '01:00 - 02:00 PM', visitors: 0, newVisitors: 0, returningVisitors: 0, testRides: 0, deliveries: 0 },
-  { hour: '02:00 - 03:00 PM', visitors: 0, newVisitors: 0, returningVisitors: 0, testRides: 0, deliveries: 0 },
-  { hour: '03:00 - 04:00 PM', visitors: 0, newVisitors: 0, returningVisitors: 0, testRides: 0, deliveries: 0 },
-  { hour: '04:00 - 05:00 PM', visitors: 0, newVisitors: 0, returningVisitors: 0, testRides: 0, deliveries: 0 },
-  { hour: '05:00 - 06:00 PM', visitors: 0, newVisitors: 0, returningVisitors: 0, testRides: 0, deliveries: 0 },
-  { hour: '06:00 - 07:00 PM', visitors: 0, newVisitors: 0, returningVisitors: 0, testRides: 0, deliveries: 0 },
-  { hour: '07:00 - 08:00 PM', visitors: 0, newVisitors: 0, returningVisitors: 0, testRides: 0, deliveries: 0 },
+  { hour: '09:00 - 10:00 AM', visitors: 0, testRides: 0, deliveries: 0 },
+  { hour: '10:00 - 11:00 AM', visitors: 0, testRides: 0, deliveries: 0 },
+  { hour: '11:00 - 12:00 PM', visitors: 0, testRides: 0, deliveries: 0 },
+  { hour: '12:00 - 01:00 PM', visitors: 0, testRides: 0, deliveries: 0 },
+  { hour: '01:00 - 02:00 PM', visitors: 0, testRides: 0, deliveries: 0 },
+  { hour: '02:00 - 03:00 PM', visitors: 0, testRides: 0, deliveries: 0 },
+  { hour: '03:00 - 04:00 PM', visitors: 0, testRides: 0, deliveries: 0 },
+  { hour: '04:00 - 05:00 PM', visitors: 0, testRides: 0, deliveries: 0 },
+  { hour: '05:00 - 06:00 PM', visitors: 0, testRides: 0, deliveries: 0 },
+  { hour: '06:00 - 07:00 PM', visitors: 0, testRides: 0, deliveries: 0 },
+  { hour: '07:00 - 08:00 PM', visitors: 0, testRides: 0, deliveries: 0 },
 ];
 
 export const YESTERDAY_METRICS = {
   totalVisitors: 0,
-  newVisitors: 0,
-  returningVisitors: 0,
   avgDuration: 0,
   peakHour: 'N/A',
   peakCount: 0,

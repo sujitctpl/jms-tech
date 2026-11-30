@@ -370,7 +370,11 @@ class BodyEmbedder:
         d1 = cc.describe(crop1)
         d2 = cc.describe(crop2)
         torso_sim = cc.hist_similarity(d1.torso, d2.torso)
-        both_have_legs = d1.legs is not None and d2.legs is not None
+        # Legs only count when pose located both pairs of knees reliably. Otherwise the mask often samples
+        # floor or the gap between the legs, and "dark" matches "dark" for any two people
+        # (VIS-2026-1123 woman vs a man: legs_sim 0.92 from an unreliable mask lifted clothing to 86%).
+        both_have_legs = (d1.legs is not None and d2.legs is not None
+                          and d1.legs_reliable and d2.legs_reliable)
         legs_sim = cc.hist_similarity(d1.legs, d2.legs) if both_have_legs else 0.0
         # Trousers are dark for most visitors, so legs carry less identity than the torso.
         clothing_sim = float(0.65 * torso_sim + 0.35 * legs_sim) if both_have_legs else float(torso_sim)

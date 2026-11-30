@@ -90,6 +90,11 @@ class AttendancePunchResponse(BaseModel):
     message: str
 
 
+class AttendanceSegment(BaseModel):
+    check_in: Optional[datetime] = None
+    check_out: Optional[datetime] = None
+
+
 class DailyAttendanceItem(BaseModel):
     employee_id: str
     name: str
@@ -104,6 +109,7 @@ class DailyAttendanceItem(BaseModel):
     is_early_departure: bool = False
     early_departure_minutes: float = 0.0
     status: str
+    segments: List[AttendanceSegment] = Field(default_factory=list)
 
 
 class DailyAttendanceReportResponse(BaseModel):

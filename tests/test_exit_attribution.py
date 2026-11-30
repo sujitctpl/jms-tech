@@ -100,6 +100,24 @@ def test_edge_supplied_id_with_body_match_is_attached(db_session, svc_with_score
     assert latest_exit_match_pct(svc.repo.get_by_person_id("VIS-T-A").notes) == 79.0
 
 
+def test_second_exit_is_flagged_even_if_first_exit_had_identical_review_text(db_session, svc_with_scores):
+    """VIS-2026-1077: re-entry then a second 79% exit must get its own 'Needs Review', not reuse the old one."""
+    svc, scores = svc_with_scores
+    rec = _visitor(db_session, 1, "VIS-T-A", tracker=10)
+    rec.notes = (
+        "Appearance: Test | Tracker #10 | Exit Match: 78.8% (Re-ID: 70%, Cloth: 91%) | Tracker #20 | "
+        "Needs Review: 79% match is not certain, please confirm | Re-entry #1 (Tracker #30)"
+    )
+    db_session.commit()
+    scores[1] = (0.78, 0.80, 0.79, True)
+
+    res = _exit(svc, person_id="VIS-T-A", tracker="555")
+
+    assert res is not None and res.visitorId == "VIS-T-A"
+    after_latest_score = svc.repo.get_by_person_id("VIS-T-A").notes.rsplit("Exit Match:", 1)[-1]
+    assert "Needs Review" in after_latest_score
+
+
 def test_registration_track_exit_stays_trusted(db_session, svc_with_scores):
     """The same continuous track that registered the visitor keeps working on a back-view exit."""
     svc, scores = svc_with_scores

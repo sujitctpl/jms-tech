@@ -71,7 +71,7 @@ def test_same_day_active_visit_reidentified_not_duplicated(db_session: Session):
     assert resp2.visitor.visitorType == "New"
 
 
-def test_returning_visitor_different_calendar_day(db_session: Session):
+def test_previous_day_match_is_a_fresh_new_visitor(db_session: Session):
     service = VisitorService(db_session)
     emb = generate_embedding(303)
 
@@ -99,8 +99,8 @@ def test_returning_visitor_different_calendar_day(db_session: Session):
     resp_today = service.process_detection(req_today)
 
     assert resp_today.status == "VISITOR_CREATED"
-    assert resp_today.is_new is False  # Returning customer
-    assert resp_today.visitor.visitorType == "Returning"
+    assert resp_today.is_new is True  # Cross-day identity is not tracked
+    assert resp_today.visitor.visitorType == "New"
     assert resp_today.person_id != "VIS-2026-PAST01"  # Minted fresh visit session for today
 
     # Verify the past visit's exit_time was closed gracefully
@@ -108,7 +108,7 @@ def test_returning_visitor_different_calendar_day(db_session: Session):
     assert past_record.exit_time is not None
 
 
-def test_returning_visitor_movement_maintains_today_session(db_session: Session):
+def test_previous_day_match_then_movement_maintains_today_session(db_session: Session):
     service = VisitorService(db_session)
     emb = generate_embedding(404)
 
@@ -126,7 +126,7 @@ def test_returning_visitor_movement_maintains_today_session(db_session: Session)
     db_session.add(past_record)
     db_session.commit()
 
-    # 2. Customer enters today as Returning Visitor
+    # 2. Customer enters today (treated as a new visitor)
     req_entry = VisitorDetectRequest(
         camera_name="Entrance Camera",
         face_image_base64=generate_face_b64(404),
@@ -134,7 +134,7 @@ def test_returning_visitor_movement_maintains_today_session(db_session: Session)
         zone="Entrance",
     )
     resp_entry = service.process_detection(req_entry)
-    assert resp_entry.visitor.visitorType == "Returning"
+    assert resp_entry.visitor.visitorType == "New"
     today_pid = resp_entry.person_id
 
     # 3. Customer walks into Display Area 10 minutes later
@@ -147,7 +147,7 @@ def test_returning_visitor_movement_maintains_today_session(db_session: Session)
     resp_display = service.process_detection(req_display)
     assert resp_display.status == "VISITOR_REIDENTIFIED"
     assert resp_display.person_id == today_pid
-    assert resp_display.visitor.visitorType == "Returning"
+    assert resp_display.visitor.visitorType == "New"
 
 
 def test_same_day_return_after_exit(db_session: Session):

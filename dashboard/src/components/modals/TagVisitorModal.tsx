@@ -301,11 +301,7 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
 
             {/* Metadata Badges */}
             <div className="p-3 bg-slate-50/80 rounded-2xl border border-slate-200/80 text-xs text-slate-600 space-y-2">
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                <div>
-                  <span className="text-slate-400 block text-[10px] uppercase font-bold">Type</span>
-                  <span className="font-bold text-slate-800">{visitor.visitorType} Visitor</span>
-                </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                 <div>
                   <span className="text-slate-400 block text-[10px] uppercase font-bold">Date</span>
                   <span className="font-bold text-slate-800">{formatDate(visitor.date)}</span>

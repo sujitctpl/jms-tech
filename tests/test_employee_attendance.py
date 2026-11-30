@@ -631,3 +631,31 @@ def test_add_more_photos_after_registration_api(client):
 
 
 
+
+
+def test_day_segments_pair_checkins_and_checkouts(db_session):
+    emp_repo = EmployeeRepository(db_session)
+    att_repo = EmployeeAttendanceRepository(db_session)
+    emp = emp_repo.create(employee_id="EMP-SEG1", name="Seg Tester", department="Sales")
+    utc = datetime.timezone.utc
+    day = datetime.date(2026, 10, 29)
+
+    def punch(h, m, kind):
+        att_repo.record_attendance_event(
+            employee_id="EMP-SEG1",
+            event_time=datetime.datetime(2026, 10, 29, h, m, tzinfo=utc),
+            event_type=kind,
+            debounce_seconds=0,
+        )
+
+    punch(10, 8, "CHECK_IN")
+    punch(10, 51, "CHECK_OUT")
+    punch(11, 14, "CHECK_IN")
+    punch(12, 0, "CHECK_IN")   # previous visit never exited -> MISSING
+    punch(13, 37, "CHECK_OUT")
+    punch(17, 0, "CHECK_IN")   # still inside
+
+    segs = att_repo.get_day_segments(emp.id, day)
+    assert [(s["check_in"].hour, s["check_out"].hour if s["check_out"] else None) for s in segs] == [
+        (10, 10), (11, None), (12, 13), (17, None),
+    ]

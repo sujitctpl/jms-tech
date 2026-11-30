@@ -6,6 +6,8 @@ from pydantic import BaseModel, Field
 class VisitLogEntry(BaseModel):
     entryTime: str
     exitTime: Optional[str] = None
+    entryImage: Optional[str] = None
+    exitImage: Optional[str] = None
 
 
 class VisitorResponse(BaseModel):
@@ -48,6 +50,10 @@ class VisitorTagRequest(BaseModel):
     visit_purpose: str = Field(..., description="E.g. Test Ride, Vehicle Enquiry, Booking, Service, etc.")
     assigned_salesperson: Optional[str] = Field(None, description="Assigned staff name")
     notes: Optional[str] = Field(None, description="Notes on the visit")
+
+
+class VisitorMergeRequest(BaseModel):
+    merge_with: str = Field(..., description="Visitor ID of the other record that is the SAME person")
 
 
 class VisitorDetectRequest(BaseModel):

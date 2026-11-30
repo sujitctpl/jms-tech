@@ -47,6 +47,15 @@ class Settings(BaseSettings):
     CLOTHING_POSE_MODEL_PATH: str = "models/yolo11n-pose.pt"
     FACE_SIMILARITY_THRESHOLD: float = 0.65  # Calibrated operating threshold for ArcFace cosine similarity (>= 0.65)
     VISITOR_REID_THRESHOLD: float = 0.65  # Calibrated biometric threshold for cross-camera visitor re-identification
+    # Same-day re-entry by body only (face not visible) onto a visitor who already departed.
+    REENTRY_BODY_REID_MIN: float = 0.74
+    REENTRY_BODY_MARGIN: float = 0.04  # winner must beat every other scored visitor's Re-ID by this much
+    # Body-matched exits scoring below this are flagged "Needs Review" for staff to confirm or undo.
+    # Labelled Main Gate pairs: of the accepted matches, 1 of 9 scoring >= 0.85 was wrong vs 9 of 25 below it.
+    EXIT_CONFIDENT_SCORE: float = 0.85
+    EXIT_RECHECK_BAND_LOW: float = 0.60# Exit matches scoring in [LOW, HIGH) get a stricter second clothing check
+    EXIT_RECHECK_BAND_HIGH: float = 0.75
+    EXIT_RECHECK_TORSO_MIN: float = 0.60  # Min shirt similarity (and same colour tag) for a grey-zone match to pass
     FACE_MATCH_MARGIN: float = 0.030  # Minimum difference between Top-1 and Top-2 distinct candidate matches
     FACE_MIN_SIZE: int = 16  # Minimum face width/height in pixels (calibrated for seated/back-row staff)
     FACE_MIN_CONFIDENCE: float = 0.36  # Minimum face detector confidence to reject ears/hair/monitors

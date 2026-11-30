@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timezone
 from typing import List, Optional, Tuple
 import uuid
@@ -275,6 +276,16 @@ class PersonIdentityRepository:
             r.body_embedding = None
             r.avatar_url = None
             r.exit_avatar_url = None
+            if r.visit_log:  # per-visit snapshot URLs are biometric too
+                try:
+                    segs = json.loads(r.visit_log)
+                    for s in segs:
+                        if isinstance(s, dict):
+                            s.pop("in_img", None)
+                            s.pop("out_img", None)
+                    r.visit_log = json.dumps(segs)
+                except Exception:
+                    pass
             r.is_expired = True
             r.expired_at = ts
             count += 1

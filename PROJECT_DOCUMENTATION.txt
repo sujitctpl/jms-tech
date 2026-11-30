@@ -1,0 +1,486 @@
+================================================================================
+ JMS - SHOWROOM VISITOR INTELLIGENCE
+ Project Documentation (Overview, Dashboard, Functionality)
+================================================================================
+
+Contents
+  1. What the system does
+  2. Architecture (three tiers)
+  3. Visitor lifecycle (entry -> dwell -> wait -> exit)
+  4. Dashboard - how it is built
+  5. Dashboard - screen by screen
+  6. Dashboard - modals and shared UI
+  7. Backend API reference
+  8. Staff / attendance handling
+  9. Data retention and privacy
+ 10. Running the project
+ 11. Configuration files and environment
+ 12. Known gotchas
+ 13. Where to read more
+
+
+--------------------------------------------------------------------------------
+1. WHAT THE SYSTEM DOES
+--------------------------------------------------------------------------------
+JMS counts and tracks customers who walk into a showroom, using CCTV cameras
+and computer vision. It answers questions such as:
+
+  - How many people visited today, and at which hours?
+  - How long did each visitor stay, and in which zones (sales desk, main floor)?
+  - How long did a customer wait before a salesperson attended to them, and was
+    the wait within the service target (SLA)?
+  - Why did the visitor come (test ride, enquiry, booking, service...)?
+  - Which employees are present on the floor (attendance via face recognition)?
+
+Staff are recognised by face and are NOT counted as visitors; they generate
+attendance punches instead.
+
+
+--------------------------------------------------------------------------------
+2. ARCHITECTURE (THREE TIERS)
+--------------------------------------------------------------------------------
+The tiers talk to each other only over HTTP.
+
+  [Camera RTSP] -> EDGE DETECTOR -> HTTP -> FASTAPI BACKEND <- HTTP <- DASHBOARD
+                   local_detector.py        app/                        dashboard/
+
+ 2.1 Edge detector - local_detector.py
+     One process per camera channel (settings come from camera_config.json).
+       - Reads the RTSP stream, detects and tracks people.
+       - Recognises faces and bodies (ArcFace face embeddings, OSNet body
+         embeddings).
+       - Applies the "entry line" rule: a person only becomes a visitor after
+         crossing the line in the configured direction.
+       - Tracks zone dwell time and the waiting timer.
+       - Pushes events to the backend through a background queue.
+     Key classes: VisitorZoneTracker, ZoneManager,
+     SpatialTemporalHandoffTracker (re-links a person for 25 s when the tracker
+     ID changes), ThreadedRTSPReader.
+     It hot-reloads camera_config.json whenever the file changes.
+
+ 2.2 Backend - FastAPI, folder app/
+     Layering: routes (app/api/v1) -> services (app/services) -> repositories
+     -> SQLAlchemy models.
+       - visitor_service.py is the core: creates visitor IDs (VIS-2026-xxxx),
+         filters out staff, re-identifies returning people, tracks zone dwell
+         and waiting, and verifies/matches exits.
+       - app/vision/ holds face_embedder, body_embedder, vector_store
+         (pgvector), employee_recognizer, cross_camera_tracker. Shared by the
+         backend and the edge detector.
+       - retention_service runs a scheduler on startup that deletes old
+         biometric data.
+       - app/workers/video_worker.py is an optional server-side alternative to
+         the edge detector.
+     Database: PostgreSQL with pgvector in production; SQLite for tests and
+     local files (jms.db, showroom.db).
+
+ 2.3 Dashboard - React 19 + Vite, folder dashboard/
+       - src/context/ShowroomContext.tsx holds the application state and calls
+         the FastAPI backend.
+       - dashboard/server/index.ts is a separate Express server for login
+         (admins table, bcrypt-hashed passwords) on port 5000.
+
+ Shared state files
+       - camera_config.json: written by the dashboard (POST
+         /api/v1/cameras/config), watched by every detector process.
+       - .cross_camera_state.json: lets detector processes share global visitor
+         and staff identity.
+
+ Ports: backend 8000, auth server 5000, dashboard 5173.
+
+
+--------------------------------------------------------------------------------
+3. VISITOR LIFECYCLE
+--------------------------------------------------------------------------------
+ ENTRY
+   - A tracked person becomes a visitor only after crossing the entry line in
+     the configured direction AND staying at least 7 seconds.
+   - Before that, nothing is sent to the backend.
+   - The backend mints the visitor ID (VIS-2026-xxxx) and returns it to the
+     edge. Cameras that are not entrance cameras are marked IGNORED_INTERIOR
+     (they track dwell but never create visitors).
+
+ STAFF FILTERING
+   - Faces are matched against enrolled employee embeddings. A match produces
+     an attendance punch rather than a visitor.
+
+ ZONES AND WAITING
+   - Zone dwell (e.g. "Sales Section: 8 mins") is recorded per visitor.
+   - A waiting timer runs while a visitor is on the floor with no salesperson
+     nearby. Once the wait passes the SLA cutoff, the visitor is flagged as a
+     breach.
+
+ EXIT
+   - An exit is a reverse crossing of the entry line on an entrance camera.
+     The edge sends POST /visitors/update-zone with exit_time and an exit
+     image.
+   - People leaving usually get a new tracker ID and show their backs, so the
+     backend matches the exit mostly by body appearance. It looks up the
+     visitor by person_id, then by "Tracker #N" in notes, then searches today's
+     not-yet-departed visitors (face first, then OSNet body + clothing colour).
+   - The match score is saved in notes as "Exit Match: XX%" and appears in the
+     dashboard.
+   - Low-confidence exits are flagged "Needs Review" so a person can confirm
+     or undo them.
+
+ RE-ENTRY
+   - A visitor who leaves and comes back gets another entry/exit pair in the
+     same record (the visit log). A returning visitor is recognised by face.
+
+
+--------------------------------------------------------------------------------
+4. DASHBOARD - HOW IT IS BUILT
+--------------------------------------------------------------------------------
+ Folder: dashboard/src
+   App.tsx                        top-level layout and tab switching
+   context/ShowroomContext.tsx    visitors, employees, departments, derived
+                                  "metrics", settings; talks to FastAPI
+   context/AuthContext            logged-in user (talks to Express :5000)
+   components/layout/             Sidebar.tsx, Navbar.tsx
+   components/dashboard/          OverviewView.tsx
+   components/visitors/           VisitorsView.tsx
+   components/attendance/         AttendanceView.tsx
+   components/peak-hours/         PeakHoursView.tsx
+   components/visit-purpose/      VisitPurposeView.tsx
+   components/reports/            ReportsView.tsx
+   components/settings/           SettingsView.tsx, CameraSettingsSection.tsx
+   components/camera/             LivePreviewView.tsx
+   components/modals/             visitor, employee and CCTV dialogs
+   components/auth/               AuthPage.tsx (login / register)
+   services/cameraService.ts      camera-config API calls
+   config/                        environment (API base URLs)
+   types/index.ts                 shared TypeScript types
+
+ Environment switch (dashboard/.env, see .env.example)
+   VITE_APP_ENV = LOCAL or PROD
+   LOCAL uses http://localhost:8000 (API) and http://localhost:5000 (auth).
+   PROD uses VITE_PROD_API_URL.
+
+ Roles: owner, manager, employee.
+
+ Visitor record (types/index.ts, VisitorRecord) main fields:
+   visitorId, first-seen / last-seen / exit time, visitPurpose,
+   assignedSalesperson, durationMinutes, notes, taggingStatus (Tagged /
+   Untagged), date, estimated gender and age group, zoneEntered, zoneDwell,
+   confidenceScore, exitMatchConfidence, cameraSource, waitingSeconds,
+   isWaiting, waitingBreach, snapshots (entry and exit), visitLog (list of
+   entry/exit pairs).
+
+ Visit purposes: Test Ride, Vehicle Enquiry, Booking, Service, Vehicle
+ Delivery, Spare Parts, General Enquiry, Other.
+
+
+--------------------------------------------------------------------------------
+5. DASHBOARD - SCREEN BY SCREEN
+--------------------------------------------------------------------------------
+ The left sidebar has seven tabs. Some show a live badge.
+
+   Overview | Visitors (count) | Employee Attendance (on duty / total) |
+   Peak Hours | Visit Purpose (untagged count) | Reports & Export | Settings
+
+ The top Navbar shows "Live System Alerts" (for example SLA breaches).
+
+ ---------------------------------------------------------------------------
+ 5.1 OVERVIEW  (OverviewView.tsx)
+ ---------------------------------------------------------------------------
+ Section "A. Visitors Count" - "Real-time Tracking".
+   Date filter: Today, other presets (up to Last 30 Days) and a Custom Range.
+   A link opens the full Visitor Registry.
+
+   Three KPI cards:
+     1. TOTAL VISITORS  - distinct walk-ins detected entering today, with a
+        "vs yesterday" percentage badge.
+     2. IN SHOWROOM NOW - visitors who have entered and not yet exited, plus
+        the number already departed and the average stay in minutes.
+        (This replaced the former "Day-over-Day" card, which duplicated the
+        Total Visitors badge and showed a meaningless +100% when yesterday
+        was 0.)
+        Note: with a date filter other than Today, the counts cover the
+        filtered range, so "inside now" is only truly live for Today.
+     3. AVG WAIT TIME   - average time before a customer is greeted, how many
+        customers are unassisted right now, and the SLA compliance percentage
+        (target: respond within 15 minutes by default).
+
+   Other sections on the page:
+     - Waiting banner: appears when customers are waiting unassisted; escalates
+       when a customer breaches the SLA cutoff. Optional chime on breach.
+     - Hourly distribution chart: visitors per hour, selectable hour slot, with
+       peak-hour statistics (busiest hour, mean, median, spread).
+     - Average time per visitor: Today / previous week / previous month views
+       (average, median, longest, shortest, finished visits).
+     - Waiting & SLA panel: list of visitors in breach, who is unassisted on
+       the floor.
+     - Visit purpose distribution.
+     - Recent visitors table: click a row to open the visitor inspector
+       (snapshots, timeline, zone dwell, exit status).
+
+ ---------------------------------------------------------------------------
+ 5.2 VISITORS  (VisitorsView.tsx)
+ ---------------------------------------------------------------------------
+ The visitor registry - one row per visitor.
+   - Summary tiles including waiting-unassisted count and average wait.
+   - Filters: search, waiting state (waiting / attended), purpose, tagging
+     status, date.
+   - Table columns: photo, ID, entry time, exit time or "Inside Showroom",
+     duration, purpose, salesperson, wait status, camera source.
+   - Row menu actions:
+       * Tag purpose / assign salesperson
+       * Confirm exit or Undo exit (for exits the system matched wrongly)
+       * Merge visitors (when one person was counted as two)
+       * Delete a visitor
+       * Clear all visitors
+   - "Needs Review" marker on exits whose match confidence was low.
+   - Inspector panel: entry photo, exit photo with "XX% Match", zone dwell,
+     visit log (entry/exit pairs for re-entries), notes.
+   - "Log walk-in": manually add a visitor the cameras missed.
+
+ ---------------------------------------------------------------------------
+ 5.3 EMPLOYEE ATTENDANCE  (AttendanceView.tsx)
+ ---------------------------------------------------------------------------
+ "Employee Attendance & Floor Duty".
+   - Lists employees with today's status (on duty or not), check-in/out times
+     from face-recognition punches and department.
+   - Add employee: opens the enrol dialog (name, department, face photos) so
+     the face recogniser can identify them.
+   - Add or replace photos for an existing employee.
+   - Sidebar badge shows on-duty / total employees.
+
+ ---------------------------------------------------------------------------
+ 5.4 PEAK HOURS  (PeakHoursView.tsx)
+ ---------------------------------------------------------------------------
+ "Peak Hours & Footfall Analytics".
+   - Headline peak window (or "No Peak Window Yet").
+   - Morning-shift and afternoon-shift breakdowns.
+   - Peak density and hourly footfall chart, useful for staff scheduling.
+
+ ---------------------------------------------------------------------------
+ 5.5 VISIT PURPOSE  (VisitPurposeView.tsx)
+ ---------------------------------------------------------------------------
+ "Visit Purpose Management & Tagging".
+   - Shows untagged visitors first so staff can quickly record why each person
+     came.
+   - Tag one visitor at a time (opens the Tag dialog) and assign the
+     salesperson who handled them. Assigning a salesperson also stops the
+     waiting timer.
+   - Distribution of purposes across visitors.
+
+ ---------------------------------------------------------------------------
+ 5.6 REPORTS & EXPORT  (ReportsView.tsx)
+ ---------------------------------------------------------------------------
+ "Showroom Analytics & CSV Reports". Choose a report scope (date range) and
+ download CSV files:
+   - Visitor Session Registry
+   - Employee Attendance Report
+   - Executive Footfall Summary (peak hour footfall, average dwell time and
+     trend figures)
+
+ ---------------------------------------------------------------------------
+ 5.7 SETTINGS  (SettingsView.tsx, CameraSettingsSection.tsx)
+ ---------------------------------------------------------------------------
+ "Showroom Settings & Detection". Two main parts:
+
+ Camera Settings / Edit Detection & Zones
+   - Add, test (test-stream), edit and delete camera channels.
+   - Entry line position and direction (which crossing counts as entry).
+   - Detection departments / zones (for example Sales Section), with edit and
+     delete. Option to "Exclude Department Desk Zones".
+   - Changes are saved to camera_config.json; running detectors reload it
+     automatically.
+   - Refresh button re-loads from the database.
+
+ Showroom configuration
+   - Opening and closing time, Sunday open toggle, store-hours handling.
+   - Waiting time and SLA:
+       1. Critical SLA breach cutoff (minutes, default 15) - waiting longer
+          than this raises a critical alert. Synced to the Vision AI as
+          waiting_cutoff_seconds.
+       2. Early attention warning threshold (minutes, default 5) - proactive
+          warning before a breach.
+       3. Staff proximity distance (metres, default 2.2) - how close a
+          salesperson must be to a customer to count as attending.
+       "Reset" restores the defaults (15 m SLA, 5 m warning, 2.2 m).
+   - Sound / chime alert on SLA breach (on/off).
+
+ ---------------------------------------------------------------------------
+ 5.8 LIVE CAMERA PREVIEW  (LivePreviewView.tsx)
+ ---------------------------------------------------------------------------
+ Shows the camera feed with detection boxes and zones overlaid so the entry
+ line and zones can be checked visually.
+
+ ---------------------------------------------------------------------------
+ 5.9 LOGIN  (AuthPage.tsx)
+ ---------------------------------------------------------------------------
+ Login and registration against the Express auth server (port 5000). Passwords
+ are hashed with bcrypt in the admins table.
+
+
+--------------------------------------------------------------------------------
+6. DASHBOARD - MODALS AND SHARED UI
+--------------------------------------------------------------------------------
+   TagVisitorModal         "Tag Showroom Visitor": choose purpose and
+                           salesperson. Shows "Visit Purpose Assigned!" on
+                           success.
+   QuickAddVisitorModal    "Log Showroom Walk-in": add a visitor manually.
+   LiveCctvModal           Pop-up live CCTV view for a visitor or camera.
+   AddEmployeeModal        "Add New Employee": details and face photos.
+   AddEmployeePhotosModal  Upload extra photos for an existing employee.
+   MetricInfoTooltip       The small "i" icon on KPI cards that explains how a
+                           metric is calculated.
+   ErrorBoundary           Prevents one broken screen from crashing the app.
+
+
+--------------------------------------------------------------------------------
+7. BACKEND API REFERENCE (FastAPI, port 8000)
+--------------------------------------------------------------------------------
+ Interactive docs: http://localhost:8000/docs
+
+ Health
+   GET    /health
+
+ Visitors   (prefix /api/v1/visitors)
+   GET    ""                      list visitors
+   POST   /detect                 edge reports a confirmed visitor
+   POST   /update-zone            edge reports zone dwell, waiting, exit
+   POST   /walk-in                manually log a visitor
+   PATCH  /{person_id}/tag        set purpose / salesperson
+   POST   /{person_id}/undo-exit  revert a wrong exit
+   POST   /{person_id}/confirm-exit  accept a flagged exit
+   POST   /{person_id}/merge      merge duplicate visitors
+   POST   /clear                  clear visitors
+   DELETE /{person_id}            delete one visitor
+   DELETE ""                      delete all
+
+ Employees and attendance
+   POST   /api/v1/employees                       create employee
+   GET    /api/v1/employees                       list
+   GET    /api/v1/employees/{id}                  detail
+   PATCH  /api/v1/employees/{id}                  update
+   POST   /api/v1/employees/{id}/face             enrol face (base64)
+   POST   /api/v1/employees/{id}/face/upload      enrol face (file)
+   POST   /api/v1/employees/{id}/photos           add photos
+   POST   /api/v1/attendance/punch                record a punch
+   GET    /api/v1/attendance/daily                daily attendance
+
+ Departments / zones   (prefix /api/v1/departments)
+   GET, POST "", PATCH /{id}, DELETE /{id}
+
+ Cameras
+   POST/GET   /api/v1/cameras                     register / list
+   POST       /api/v1/cameras/config              write camera_config.json
+   GET        /api/v1/cameras/config              read it
+   POST       /api/v1/cameras/test-stream         test an RTSP URL
+   GET/PATCH  /api/v1/cameras/{id}                detail / update
+   DELETE     /api/v1/cameras/channel/{channel_or_id}
+   POST       /api/v1/cameras/{id}/start | /stop
+   GET        /api/v1/cameras/{id}/status | /frame | /stream
+   POST       /api/v1/cameras/{id}/footfall | /heartbeat
+
+ Analytics
+   GET    /api/v1/analytics/footfall
+   GET    /api/v1/analytics/footfall/daily
+
+ Identity / retention
+   POST   /api/v1/identity/cleanup     run retention cleanup now
+   GET    /api/v1/identity/status
+
+ Auth server (Express, port 5000)
+   GET    /api/health
+   POST   /api/auth/login
+   POST   /api/auth/register
+
+
+--------------------------------------------------------------------------------
+8. STAFF / ATTENDANCE HANDLING
+--------------------------------------------------------------------------------
+   - Enrol an employee with face photos; the system stores ArcFace embeddings.
+   - When a detected face matches an employee (threshold
+     FACE_SIMILARITY_THRESHOLD with a margin and a vote window,
+     EMPLOYEE_VOTE_WINDOW, in app/core/config.py) the system records an
+     attendance punch instead of creating a visitor.
+   - Salesperson proximity is used for the waiting timer: a customer near a
+     staff member is treated as attended.
+
+
+--------------------------------------------------------------------------------
+9. DATA RETENTION AND PRIVACY
+--------------------------------------------------------------------------------
+   - Face vectors, body vectors and snapshot images are kept 7 days by default
+     (FACE_RETENTION_DAYS).
+   - When a record expires, the face vector, the body vector and both snapshot
+     URLs are cleared.
+   - A scheduler starts with the FastAPI app; cleanup can also be triggered via
+     POST /api/v1/identity/cleanup.
+
+
+--------------------------------------------------------------------------------
+10. RUNNING THE PROJECT (Windows)
+--------------------------------------------------------------------------------
+ Everything together (ports 8000 / 5000 / 5173):
+     python scripts/run_all.py
+
+ Individually:
+     uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+     cd dashboard && npm run server          (Express auth)
+     cd dashboard && npm run dev             (Vite dashboard)
+
+ Edge detector (one per camera channel):
+     python local_detector.py --channel 101
+       options: --headless, --v2 (RF-DETR), --tracker botsort
+     python scripts/run_multi_camera.py 101 201
+     (Windows helpers: run_all_cameras.bat, run_multi_camera.bat, start_detector.bat)
+
+ Tests:
+     .venv\Scripts\python.exe -m pytest tests -q
+
+ Dashboard checks:
+     cd dashboard && npm run lint
+     cd dashboard && npm run build
+
+ Database migrations (PostgreSQL + pgvector only):
+     alembic upgrade head
+
+
+--------------------------------------------------------------------------------
+11. CONFIGURATION FILES AND ENVIRONMENT
+--------------------------------------------------------------------------------
+   camera_config.json        camera channels, entry line, zones, waiting cutoff.
+                             Example: camera_config.example.json
+   app/core/config.py        thresholds and settings for the backend
+   dashboard/.env            VITE_APP_ENV and API URLs (see .env.example)
+   alembic/                  database migrations
+   static/uploads/visitors/  visitor snapshots
+   models/                   detection and recognition model files
+
+
+--------------------------------------------------------------------------------
+12. KNOWN GOTCHAS
+--------------------------------------------------------------------------------
+   - Schema drift: the app creates missing tables at startup but never adds
+     columns. When adding a model column, also add an Alembic migration.
+   - SQLite returns timezone-naive datetimes and PostgreSQL returns aware ones;
+     use to_ist() in visitor_service.py for date arithmetic.
+   - tests/test_returning_visitor.py writes snapshot files into
+     static/uploads/visitors/ with IDs like VIS-2026-1041, which collide with
+     the numbering of live data.
+   - Visitor IDs must come from VisitorService._mint_person_id(); building them
+     from a row count can overwrite an existing visitor.
+   - Exit matching depends on body appearance; change thresholds in
+     visitor_service.update_visitor_zone and body_embedder.verify_appearance
+     with care and validate them on real snapshots.
+   - README.md and flow.md describe thresholds in detail but have drifted from
+     the code before. Treat the code as the source of truth.
+
+
+--------------------------------------------------------------------------------
+13. WHERE TO READ MORE
+--------------------------------------------------------------------------------
+   README.md                          setup and thresholds
+   flow.md                            detailed flow of detection and exits
+   config.md                          configuration notes
+   benchmark_results.md               model benchmarks
+   CLAUDE.md                          guidance for working in this repo
+   Showroom Visitor Intelligence.pdf  project overview
+
+================================================================================
+ End of document
+================================================================================

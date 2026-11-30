@@ -16,7 +16,6 @@ export const LiveCctvModal: React.FC<LiveCctvModalProps> = ({ isOpen, onClose })
 
   const handleManualTriggerWalkin = () => {
     addNewVisitor({
-      visitorType: Math.random() > 0.5 ? 'New' : 'Returning',
       zoneEntered: 'Display Area',
       notes: 'Live pedestrian bounding box crossed NVR-01 Virtual Detection Line',
     });

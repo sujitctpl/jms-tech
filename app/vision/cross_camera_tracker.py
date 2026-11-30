@@ -204,8 +204,9 @@ class CrossCameraTracker:
         key = f"visitor:{str(person_id).strip()}"
         existing = self._memory_state.get(key)
         if existing:
-            prev_w = float(existing.get("waiting_seconds", 0.0))
-            existing["waiting_seconds"] = max(prev_w, float(waiting_seconds))
+            # Waiting is a continuous streak that can reset, so the latest value wins
+            # (breach stays sticky below).
+            existing["waiting_seconds"] = float(waiting_seconds)
             existing["waiting_breach"] = bool(existing.get("waiting_breach", False) or waiting_breach)
             existing["last_seen_ts"] = float(now_ts)
             self._dirty = True

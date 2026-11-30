@@ -92,6 +92,7 @@ Detailed architectural flows, mathematical models, and sequence diagrams are doc
   - **Direct-Path Vetoes**: A directly addressed visitor (by `person_id` or tracker token) is rejected when a reliable exit face scores $< 0.40$, or when the body clearly contradicts ($\text{ReID} < 0.45$ and clothing $< 0.15$). The visitor is then excluded from the fallback search.
   - **Fallback Search Order**: (1) reliable face $\ge 0.52$ with margin $\ge 0.035$, rejected only if the body clearly contradicts ($\text{ReID} < 0.40$ and clothing $< 0.20$); (2) body search, where `verify_appearance` must pass, time in store must be $\ge 7$ s and the combined score $\ge 0.48$; (3) the weak Re-ID band. If nothing passes, the exit is not attached.
   - **Re-ID Override in Body Search**: Candidates rank by combined score, but an eligible visitor whose Re-ID beats every other eligible one by $\ge 0.08$ wins (clothing histograms are weak on the washed-out doorway camera). An override skips the $0.03$ ambiguity guard. When that guard suppresses a match, the weak band is not tried.
+  - **Grey-Zone Exit Recheck & Undo Exit**: Body exits scoring $0.60 \le 	ext{score} < 0.75$ (`EXIT_RECHECK_BAND_LOW` / `EXIT_RECHECK_BAND_HIGH`) are re-verified with stricter clothing evidence (torso similarity ≥ `EXIT_RECHECK_TORSO_MIN` = 0.60 and matching shirt colour). The exit is still recorded, but a failed recheck adds `Needs Review: …` to notes; the Visitors table shows **⚠ Verify exit match** plus an **Undo exit** button (`POST /api/v1/visitors/{person_id}/undo-exit`) that reopens the visit and removes the exit photo. See `flow.md`.
   - **Exit Debug Logs**: Every entry and exit decision is appended as one JSON line to `logs/exit_debug_edge.jsonl` (edge stages such as `edge_entry_confirmed`, `edge_reverse_crossing`, `edge_exit_resolved`, `edge_send_dropped`) and to `logs/exit_debug_backend.jsonl` (candidate scores, `reid_override`, `ambiguous`, `weak_band`, `resolved_to`). Crops of unresolved exits are saved to `logs/exit_debug/`. Backend logging is disabled when `APP_ENV=testing`.
   - **Edge-Supplied IDs on `/visitors/detect`**: The edge links tracks to visitors at face cosine $0.55$. Before the backend reuses that `person_id` and overwrites the stored entry photo, it checks the new crop against the stored entry photo with `verify_appearance`. On a mismatch, the track is treated as a separate person.
   - **Stale Prior-Day Visit Auto-Closure**: Visitors with unclosed visits from previous calendar days are automatically marked as `"Timed out"` (`is_expired = True`) before matching today's exits, eliminating false departure attachments to legacy records.
@@ -119,7 +120,7 @@ Detailed architectural flows, mathematical models, and sequence diagrams are doc
 - **Dynamic Multi-Camera Handover & Dual-Factor Cross-Camera Re-Identification**:
   - **CrossCameraTracker & Global Identity Synchronization**: Coordinates tracks between entrance cameras (`is_entrance: true`) and interior section cameras (`is_entrance: false`) via `.cross_camera_state.json`.
   - **Dual-Factor Biometric Matching** (`process_detection`): A face first matches an *ongoing* visit from today, at cosine $\ge 0.55$ on interior cameras and $\ge 0.60$ on entrance cameras (entrance only for visitors created in the last 4 h). Otherwise it matches the history at `VISITOR_REID_THRESHOLD` ($0.65$). A same-day history match also needs `verify_appearance` to agree when both crops are full-body. Interior cameras have one more net: a face $\ge 0.65$ seen within the last 2 h. The 15-minute body Re-ID window below then catches tracker flips without a usable face.
-  - **Same-day Re-entry (resume)**: A visitor who exits and re-enters the entrance the same day (face match ≥ `VISITOR_REID_THRESHOLD` plus the clothing check) keeps the **same ID**. The old record is reopened (`exit_time` cleared) and a new `{in, out}` segment is appended to `person_identities.visit_log`. The dashboard shows the entry/exit log, and `durationMinutes` is the sum of the segments, so gaps outside the showroom are not counted. A visitor from a previous calendar day still gets a new ID, linked as "Returning (previously VIS-…)".
+  - **Same-day Re-entry (resume)**: A visitor who exits and re-enters the entrance the same day (face match ≥ `VISITOR_REID_THRESHOLD` plus the clothing check) keeps the **same ID**. The old record is reopened (`exit_time` cleared) and a new `{in, out}` segment is appended to `person_identities.visit_log`. The dashboard shows the entry/exit log, and `durationMinutes` is the sum of the segments, so gaps outside the showroom are not counted. Cross-day identity is intentionally not tracked: a match to a previous calendar day is ignored and the walk-in gets a new ID. Same-day returns (including after > 2 h unseen) resume the same record, and interior cameras never create visitors.
   - **Visit Auto-Closure on Re-detection**: An ongoing visit unseen for more than 2 h is closed at its last-seen time. A same-day visitor seen again at the entrance after more than 90 s away (or 30 min on an interior camera) has the previous segment closed at its last-seen time, then re-entry resumes the same record.
   - **Active 15-Minute Re-ID Window**: Automatically merges tracker ID flips for visitors who entered in the last 15 minutes and are looking down or occluded under overhead cameras (passing `verify_appearance` plus $\text{ReID} \ge 0.65$ and $\text{clothing} \ge 0.28$, or $\text{ReID} \ge 0.74$).
   - **Synchronized Identity Linking Callback (`on_visitor_registered_callback`)**: Automatically updates local tracker IDs, zone manager, and snapshots as soon as the persistent ID is minted by the backend.
@@ -265,7 +266,7 @@ jms/
 │   ├── conftest.py                      # Test DB & client fixtures
 │   ├── test_waiting_timer.py            # Waiting timer, handoff, SLA breach & monotonic bounds
 │   ├── test_cross_camera_tracker.py     # Cross-camera tracking & re-ID
-│   ├── test_returning_visitor.py        # Returning visitor recognition (writes into static/uploads/visitors/)
+│   ├── test_returning_visitor.py        # Same-day visitor re-identification (writes into static/uploads/visitors/)
 │   ├── test_identity_and_retention.py   # Rolling retention & biometric purge
 │   ├── test_entry_exit_fixes.py         # Exit matching, visitor ID minting & body-only retention regressions
 │   ├── test_exit_attribution.py         # Evidence-gated edge exit IDs, Re-ID override, latest exit score
@@ -352,6 +353,11 @@ TRACKER_TYPE="bytetrack.yaml"
 ARCFACE_MODEL_PATH="models/w600k_r50.onnx"
 FACE_SIMILARITY_THRESHOLD=0.65
 VISITOR_REID_THRESHOLD=0.65
+EXIT_CONFIDENT_SCORE=0.85   # body-matched exits scoring below this get "Needs Review" (staff Confirm / Undo)
+REENTRY_BODY_REID_MIN=0.74  # same-day body-only re-entry onto a departed visitor (see REENTRY_BODY_MARGIN / _WINDOW_MIN)
+EXIT_RECHECK_BAND_LOW=0.60
+EXIT_RECHECK_BAND_HIGH=0.75
+EXIT_RECHECK_TORSO_MIN=0.60
 FACE_RETENTION_DAYS=7
 RETENTION_AUTO_CLEANUP_ENABLED=true
 ```
@@ -660,7 +666,7 @@ Tests use an in-memory SQLite database (`tests/conftest.py`), so they don't need
 # Edge sync reconnection & in-order retry
 .venv\Scripts\python.exe -m pytest tests/test_sync_retry.py -q
 
-# Cross-camera tracking, returning visitors, retention, entry line counter
+# Cross-camera tracking, same-day visitor re-ID, retention, entry line counter
 .venv\Scripts\python.exe -m pytest tests/test_cross_camera_tracker.py tests/test_returning_visitor.py tests/test_identity_and_retention.py tests/test_entry_counter.py -q
 ```
 
@@ -718,6 +724,8 @@ All registered endpoints exposed by the FastAPI backend:
 | `POST` | `/api/v1/visitors/detect` | Ingest edge face and body detection with best-shot snapshot, clothing appearance, and 512-D OSNet Re-ID vector |
 | `PATCH` | `/api/v1/visitors/{person_id}/tag` | Tag visitor with visit purpose (Test Ride, Vehicle Enquiry, Booking, etc.), salesperson, and notes |
 | `POST` | `/api/v1/visitors/update-zone` | Update live visitor zone dwell times, departure timestamp, exit portrait crop (`exit_image_base64`), multi-factor departure verification, and department |
+| `POST` | `/api/v1/visitors/{person_id}/confirm-exit` | Staff confirms a flagged exit is the right person: clears the `Needs Review` flag, keeps the exit, appends `Exit confirmed by staff`. Verdicts (confirm and undo) are logged to `logs/exit_review_labels.jsonl` (file names and score only, no images) |
+| `POST` | `/api/v1/visitors/{person_id}/undo-exit` | Undo a wrongly recorded exit: reopens the visit, clears `exit_time`, deletes the exit photo and the review flag |
 | `POST` | `/api/v1/visitors/walk-in` | Manually register a walk-in visitor from showroom reception |
 | `DELETE` | `/api/v1/visitors/{person_id}` | Delete a single bounced or cancelled visitor record and purge its stored portrait snapshot |
 | `POST` | `/api/v1/visitors/clear` | Clear all visitor records and purge stored visitor snapshot images |
