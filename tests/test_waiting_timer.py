@@ -239,8 +239,8 @@ def test_sla_breach_requires_unattended_and_not_in_department():
     assert is_br3 is False  # Only 28s dwell, cannot breach!
 
 
-def test_suppress_premature_exit_under_7s():
-    """Verify record_visitor_exit ignores premature exits if dwell is < 7.0 seconds."""
+def test_short_dwell_confirmed_exit_is_recorded():
+    """A confirmed visitor leaving in < 4s must still be departed (real bounces are cancelled pre-confirmation)."""
     from unittest.mock import MagicMock
     from local_detector import VisitorZoneTracker
 
@@ -253,16 +253,8 @@ def test_suppress_premature_exit_under_7s():
     assert mock_sync.send_visitor_zone_update.call_count == 1
     mock_sync.reset_mock()
 
-    # 4 seconds later (under 7.0s threshold), premature reverse exit fires
-    tracker.record_visitor_exit(track_id=1, now_ts=t0 + 4.0)
-
-    # Exit update MUST be suppressed!
-    mock_sync.send_visitor_zone_update.assert_not_called()
-
-    # If they exit after 10 seconds (>= 7.0s), exit IS recorded
-    tracker.update_visitor_zone(track_id=1, current_dept=None, now_ts=t0 + 10.0, person_id="VIS-TEST", is_employee_nearby=False)
-    mock_sync.reset_mock()
-    tracker.record_visitor_exit(track_id=1, now_ts=t0 + 10.0)
+    # 2.5 seconds later the confirmed visitor exits: it must be recorded, not silently dropped
+    tracker.record_visitor_exit(track_id=1, now_ts=t0 + 2.5)
     mock_sync.send_visitor_zone_update.assert_called_once()
     payload = mock_sync.send_visitor_zone_update.call_args[0][0]
     assert payload.get("exit_time") is not None

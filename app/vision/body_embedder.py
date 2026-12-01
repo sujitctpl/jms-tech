@@ -317,14 +317,19 @@ class BodyEmbedder:
         crop2: Optional[np.ndarray],
         emb1: Optional[np.ndarray] = None,
         emb2: Optional[np.ndarray] = None,
+        extra_crops1: Optional[list] = None,
     ) -> Tuple[float, float, float, bool]:
         """
         Multi-Factor Appearance Verification combining:
           1. Deep OSNet Person Re-ID embedding (512-dim cosine similarity)
-          2. Upper Torso clothing 3D HSV histogram correlation
-          3. Lower Legs/Pants clothing 3D HSV histogram correlation
+          2. Upper torso and lower legs clothing colour (pose-located, Lab histograms)
+          3. Hair / headwear colour (veto on a clear contradiction; small bonus for a distinctive match)
+        `extra_crops1` are further frames of the same person as crop1 (e.g. the exit track). Clothing
+        similarities are the median over all frames and each veto needs a strict majority of frames, so one
+        bad pose estimate or occluded frame cannot decide the outcome alone.
         Returns (reid_sim, clothing_sim, combined_score, is_match).
         """
+        self.last_veto = None  # which veto (if any) rejected this pair; read by the exit debug log
         crop1 = self.unpad_canvas(crop1)
         crop2 = self.unpad_canvas(crop2)
 
@@ -355,6 +360,7 @@ class BodyEmbedder:
                         f_sim = FaceEmbedder.compute_similarity(e1, e2)
                         if f_sim < 0.40:
                             logger.warning("Biometric face conflict in verify_appearance (sim=%.3f < 0.40). Rejecting appearance match.", f_sim)
+                            self.last_veto = f"face_conflict(sim={f_sim:.2f})"
                             return reid_sim, 0.0, float(reid_sim * 0.15), False
             except Exception:
                 pass
@@ -369,37 +375,65 @@ class BodyEmbedder:
 
         d1 = cc.describe(crop1)
         d2 = cc.describe(crop2)
-        torso_sim = cc.hist_similarity(d1.torso, d2.torso)
+        frames = [d1] + [cc.describe(c) for c in (extra_crops1 or [])[:4] if c is not None]
+        usable = [d for d in frames if d.torso is not None] or [d1]
+        torso_sim = float(np.median([cc.hist_similarity(d.torso, d2.torso) for d in usable]))
         # Legs only count when pose located both pairs of knees reliably. Otherwise the mask often samples
         # floor or the gap between the legs, and "dark" matches "dark" for any two people
         # (VIS-2026-1123 woman vs a man: legs_sim 0.92 from an unreliable mask lifted clothing to 86%).
-        both_have_legs = (d1.legs is not None and d2.legs is not None
-                          and d1.legs_reliable and d2.legs_reliable)
-        legs_sim = cc.hist_similarity(d1.legs, d2.legs) if both_have_legs else 0.0
+        leg_frames = [d for d in usable if d.legs is not None and d2.legs is not None
+                      and d.legs_reliable and d2.legs_reliable]
+        both_have_legs = bool(leg_frames)
+        legs_sim = (float(np.median([cc.hist_similarity(d.legs, d2.legs) for d in leg_frames]))
+                    if both_have_legs else 0.0)
         # Trousers are dark for most visitors, so legs carry less identity than the torso.
         clothing_sim = float(0.65 * torso_sim + 0.35 * legs_sim) if both_have_legs else float(torso_sim)
 
+        # Each veto needs a strict majority of the available frames, so a single bad pose estimate or an
+        # occluded frame cannot decide it. (Fallback-geometry frames still vote: on real pairs the central
+        # box caught genuine black-vs-white contradictions that pose-less crops would otherwise let through.)
+        # Head colour needs pose, so only pose frames vote on it.
+        pose_frames = [d for d in usable if d.source == "pose"] if d2.source == "pose" else []
+
         # VETO 1: clearly different upper-garment colours (lighting drift between neighbours is allowed).
-        if not cc.tags_compatible(d1.torso, d2.torso) and reid_sim < 0.82:
+        if reid_sim < 0.82 and cc.majority(not cc.tags_compatible(d.torso, d2.torso) for d in usable):
             logger.info(
-                "Appearance veto: incompatible clothing '%s' vs '%s' (reid=%.3f < 0.82, torso_sim=%.3f).",
-                d1.tag, d2.tag, reid_sim, torso_sim,
+                "Appearance veto: incompatible clothing '%s' vs '%s' (reid=%.3f < 0.82, torso_sim=%.3f, %d frame(s)).",
+                d1.tag, d2.tag, reid_sim, torso_sim, len(usable),
             )
+            self.last_veto = f"incompatible_torso(torso_sim={torso_sim:.2f},{d1.tag}|{d2.tag})"
             return reid_sim, min(clothing_sim, 0.20), float(reid_sim * 0.15), False
 
         # VETO 2: dark trousers vs light trousers/jeans (wall-relative lightness, robust to exposure).
         # Only on reliably located legs (side-on walkers get knees placed between the legs, sampling the
         # floor), and never against strong body + shirt agreement (VIS-2026-1041: reid 0.81, torso ~0.9).
         strong_upper_match = reid_sim >= 0.78 and torso_sim >= 0.85
-        if (both_have_legs and d1.legs_reliable and d2.legs_reliable
-                and reid_sim < 0.85 and not strong_upper_match):
-            l1, l2 = d1.legs.rel_l, d2.legs.rel_l
-            if abs(l1 - l2) >= 0.40 and min(l1, l2) <= 0.35:
+        leg_pose_frames = leg_frames  # legs_reliable already implies pose located both knees
+        if leg_pose_frames and reid_sim < 0.85 and not strong_upper_match:
+            def _legs_contradict(d) -> bool:
+                l1, l2 = d.legs.rel_l, d2.legs.rel_l
+                return abs(l1 - l2) >= 0.40 and min(l1, l2) <= 0.35
+
+            if cc.majority(_legs_contradict(d) for d in leg_pose_frames):
                 logger.info(
                     "Appearance veto: lower-body contradiction (legs rel L %.2f vs %.2f, reid=%.3f < 0.85).",
-                    l1, l2, reid_sim,
+                    leg_pose_frames[0].legs.rel_l, d2.legs.rel_l, reid_sim,
                 )
+                self.last_veto = (f"legs_contradict(rel_l={leg_pose_frames[0].legs.rel_l:.2f}"
+                                  f"|{d2.legs.rel_l:.2f})")
                 return reid_sim, clothing_sim, float(reid_sim * 0.20), False
+
+        # VETO 3: hair / headwear. Fires only on a clear dark-vs-light contradiction between two reliably
+        # located heads (see clothing_color.heads_contradict), and never against strong shirt agreement.
+        if pose_frames and reid_sim < 0.80 and not strong_upper_match and cc.majority(
+                cc.heads_contradict(d, d2) for d in pose_frames):
+            logger.info("Appearance veto: head/hair contradiction (reid=%.3f < 0.80).", reid_sim)
+            self.last_veto = "head_contradiction"
+            return reid_sim, clothing_sim, float(reid_sim * 0.20), False
+
+        # A distinctive (non-dark) head that agrees is mild positive evidence; plain dark hair never is.
+        if any(cc.heads_agree(d, d2) for d in pose_frames):
+            clothing_sim = min(1.0, clothing_sim + 0.05)
 
         # Decision. Validated on Main Gate entry/exit pairs: same-person turnarounds keep reid >= 0.70
         # with torso_sim >= 0.43 even front-vs-back; strangers in the same colour are left to reid.

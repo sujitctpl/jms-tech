@@ -22,7 +22,7 @@ graph TD
             Tracker["Multi-Object Tracker\n• ByteTrack (bytetrack.yaml)\n• BoT-SORT + GMC (botsort.yaml)\n• Fallback Kalman Tracker"]
             Handoff["Spatial-Temporal Handoff Tracker\n• 25s Multi-Cue Coasting Pool\n• Torso HSV Color Correlation\n• Unbroken Waiting Timers"]
             StaffClassifier["Employee vs Visitor Classifier\n• Cosine Similarity (thresh = 0.65)\n• Temporal Voting Buffer (win = 5)"]
-            EntryGate["Entry-Line Gating & Ghost Elimination\n• Confirmed vs Unconfirmed Passersby\n• Neutral Slate (180,180,180) Bboxes\n• 7s Dwell Bounce Filter\n• Interior Ingress Suppression"]
+            EntryGate["Entry-Line Gating & Ghost Elimination\n• Confirmed vs Unconfirmed Passersby\n• Neutral Slate (180,180,180) Bboxes\n• 2.5s Dwell Bounce Filter\n• Interior Ingress Suppression"]
             PhotoPipeline["Visitor Photo & Exit Optimization\n• Multi-Frame Best-Shot Scoring\n• Occlusion-Aware Upgrades (3.5s)\n• CLAHE Backlight & HSV Attire\n• Departure Capture & Turnaround Forwarding"]
             ZoneTracker["Visitor Zone & Dwell Tracker\n• Live Zone Dwell Accumulator\n• Reverse Exit Line Detector\n• 2-Param Waiting SLA Monitor\n• Cross-Camera Waiting Sync"]
             LineZone["Spatial Analytics Engine\n• Directional Entry-Line Crossing\n• Dynamic Department Dwell Timers"]
@@ -145,7 +145,7 @@ In overhead showroom CCTV feeds, visitors frequently turn 180° away from the en
 5. **Garment Colour (`estimate_clothing_appearance` → `clothing_color.describe`)**:
    - **White balance** against bright neutral background pixels; **lightness relative to the wall**: $L_{rel} = L^*_{\text{garment}} / P_{90}(L^*_{\text{background}})$, so the same shirt reads the same lit in the doorway and in shadow.
    - Dominant colour = largest of 3 k-means clusters in CIE Lab. **Patterned** if $\sigma_{L} \ge 19$ and $P_{90}-P_{10} \ge 50$.
-   - Naming (chroma $C = \sqrt{a^2+b^2}$, hue $h$): $C \ge 12$ → Red / Yellow / Green / Blue / Purple by hue; navy if $b \le -6.4$ (dark garments carry a camera blue cast of $b \approx -4$); Pink, Brown / Rust, Cream / Khaki, Green / Olive (sage: $a \le -1.6$) for muted tones; otherwise Black ($L_{rel} < 0.33$), Gray ($< 0.62$), White.
+   - Naming (chroma $C = \sqrt{a^2+b^2}$, hue $h$, from the dominant k-means cluster): $C \ge 12$ → Red ($h<40°$), Brown / Rust ($40° \le h < 60°$, lit rust/tan), Yellow ($60°$–$105°$), Green / Blue / Purple by hue; navy if $b \le -6.4$; Black if the region-median lightness $	ilde L_{rel} < 0.50$ with the camera's dark blue cast (median $b \le -3.5$, $C < 7$: black fabric with sheen); Red / Maroon if $a \ge 9$, $h$ near 0° and $L_{rel} < 0.40$; Pink, Brown / Rust, Cream / Khaki, Green / Olive (sage: $a \le -1.6$) for other muted tones; otherwise by region-median lightness: Black ($	ilde L_{rel} < 0.33$), Gray ($< 0.62$), White. The median is used for neutrals because the dominant cluster can lock onto the lit side of a dark garment.
    - Tags: *Black / Dark Attire*, *Gray Attire*, *White / Light Shirt*, *Cream / Khaki Shirt*, *Brown / Rust Top*, *Red / Maroon Top*, *Pink / Peach Top*, *Yellow / Mustard Top*, *Green / Olive Top*, *Blue / Navy Top*, *Purple / Violet Top*, *Checked / Patterned Shirt*.
    - Measured on 90 hand-labelled Main Gate snapshots: 62% exact / 89% acceptable (vs. 20% / 38% before). The thresholds were fitted on that same set.
 6. **Verification (`verify_appearance`)**:
@@ -342,12 +342,12 @@ $$Q = 0.35 \cdot S_{\text{sharpness}} + 0.25 \cdot S_{\text{resolution}} + 0.20 
 * **Retina Standard**: Snapshots are standardized to $320 \times 320\text{ px}$ with Lanczos4 interpolation (`cv2.INTER_LANCZOS4`) and encoded at JPEG quality 95.
 
 ### 5.4 Attire Classification
-`estimate_torso_appearance` (edge) and `BodyEmbedder.estimate_clothing_appearance` (backend) both call `clothing_color.estimate_tag`. That is the pose-located, wall-relative CIE Lab pipeline in §2.5 (items 4–5), not a fixed HSV box. The tag (e.g. *Blue / Navy Top*, *White / Light Shirt*, *Checked / Patterned Shirt*) is stored in the visitor's notes as `Appearance: <tag>` and shown as a badge in the dashboard. On `/visitors/detect` the backend re-estimates the tag from the portrait when the edge sent a weak one (`Casual Attire`, `Walk-in Visitor`, `Gray Attire`).
+`estimate_torso_appearance` (edge) and `BodyEmbedder.estimate_clothing_appearance` (backend) both call `clothing_color.estimate_tag`. That is the pose-located, wall-relative CIE Lab pipeline in §2.5 (items 4–5), not a fixed HSV box. The tag (e.g. *Blue / Navy Top*, *White / Light Shirt*, *Checked / Patterned Shirt*) is stored in the visitor's notes as `Appearance: <tag>` and shown as a badge in the dashboard. The edge does not tag a single frame: `clothing_color.TagVoter` collects a vote from every new best portrait of the track (up to 8, weighted by torso sample size) and each `/visitors/detect` send carries the current winner. The backend replaces the `Appearance:` part of the notes with that tag while the visit is under 60 s old (`VisitorService.APPEARANCE_REFINE_SECONDS`), then keeps it, so later SLA snapshots from other zones / lighting don't change it. It re-estimates the tag from the portrait only when the edge sent a placeholder (`Casual Attire`, `Walk-in Visitor`).
 
 ### 5.5 Departure Snapshot Capture, Turnaround Forwarding & Dual-Photo Lightbox UX
 When a visitor completes their visit and crosses the entrance line in reverse:
 * **High-Resolution Exit Capture**: The edge engine grabs an un-annotated high-resolution portrait crop of the departing person and dispatches it via `exit_image_base64` in the departure update payload.
-* **Turnaround Track Departure Forwarding**: When a customer turns 180° around towards the exit door, ByteTrack or BoT-SORT may allocate a fresh local tracker ID with local dwell $< 7.0\text{s}$. Instead of discarding the departure, `local_detector.py` forwards the departure crop to the backend appearance engine so active showroom visitors who entered earlier can be matched and departed!
+* **Turnaround Track Departure Forwarding**: When a customer turns 180° around towards the exit door, ByteTrack or BoT-SORT may allocate a fresh local tracker ID with local dwell $< 4.0\text{s}$. Instead of discarding the departure, `local_detector.py` forwards the departure crop to the backend appearance engine so active showroom visitors who entered earlier can be matched and departed!
 * **Reliable Exit Face Biometric Gating**: Departing visitors often walk with head tilted downward or face angled away. Biometric face checks on exit are strictly gated by reliability criteria:
   - In `local_detector.py`: Inter-ocular distance $eye\_d \ge 16.0\text{ px}$ and face crop width $w \ge 42\text{ px}$.
   - In `VisitorService`: Inter-ocular distance $eye\_d \ge 16.0\text{ px}$ and face crop width $w \ge 28\text{ px}$.
@@ -395,7 +395,7 @@ sequenceDiagram
         API-->>UI: Real-Time Dwell Badges: "Sales Section: 4m 12s", "Main Showroom: 1m 30s"
     end
 
-    Note over Cam,Edge: Visitor finishes consultation and walks toward exit door (dwell >= 7s)
+    Note over Cam,Edge: Visitor finishes consultation and walks toward exit door (dwell >= 4s)
     Cam->>Edge: Frame t=940s: Foot crosses entry line in REVERSE (Outbound)
     Edge->>Edge: Reverse Line Crossing Detected! (rev_crossed = True)
     Edge->>Edge: Format Departure Time: "04:45 PM IST" & Grab Exit Portrait Crop
@@ -434,14 +434,14 @@ sequenceDiagram
 * **Server-Side Video Worker Ingress & Egress (`VideoWorker`)**:
   The background ingestion worker (`app/workers/video_worker.py`) handles both events:
   - For showroom employees: clocks `CHECK_OUT` punch via `EmployeeAttendanceRepository.record_attendance_event`.
-  - For visitors: enforces $7.0\text{s}$ minimum dwell window (`track_arrival_times`), extracts JPEG Q95 exit crop, converts to Base64, and calls `VisitorService.update_visitor_zone()` with `VisitorZoneUpdateRequest(exit_time, exit_image_base64)`.
-* **7.0-Second Premature Exit Suppression**:
-  To eliminate tracker noise, doorway turnarounds, or delivery people pacing at the threshold from triggering premature exits, `record_visitor_exit` enforces a minimum physical dwell threshold ($\text{dwell} \ge 7.0\text{ seconds}$). If reverse crossing fires with dwell $< 7.0\text{s}$ for an existing active session, the exit update is suppressed and not dispatched to the backend.
+  - For visitors: enforces $4.0\text{s}$ minimum dwell window (`track_arrival_times`), extracts JPEG Q95 exit crop, converts to Base64, and calls `VisitorService.update_visitor_zone()` with `VisitorZoneUpdateRequest(exit_time, exit_image_base64)`.
+* **4.0-Second Premature Exit Suppression**:
+  To eliminate tracker noise, doorway turnarounds, or delivery people pacing at the threshold from triggering premature exits, `record_visitor_exit` enforces a minimum physical dwell threshold ($\text{dwell} \ge 4.0\text{ seconds}$). If reverse crossing fires with dwell $< 4.0\text{s}$ for an existing active session, the exit update is suppressed and not dispatched to the backend.
 * **Turnaround Forwarding to Backend Appearance Engine**:
-  If a turnaround track was newly assigned on departure ($< 7.0\text{s}$ presence) and was not part of an existing local session, it is forwarded directly to the backend appearance matcher so that an active showroom visitor who entered earlier can be matched and departed!
+  If a turnaround track was newly assigned on departure ($< 4.0\text{s}$ presence) and was not part of an existing local session, it is forwarded directly to the backend appearance matcher so that an active showroom visitor who entered earlier can be matched and departed!
 * **Edge Reverse-Crossing Branches** (main loop, for each `new_exits` track):
   1. **Staff** → `CHECK_OUT` punch (at most once per employee per 300 s).
-  2. **Entry still pending** (< 7 s since crossing) → entry cancelled locally, footfall not counted. No backend delete is sent: the record is only minted after the 7 s confirmation, and a `person_id` on this track belongs to an existing visitor re-identified by face.
+  2. **Entry still pending** (< 2.5 s since crossing) → entry cancelled locally, footfall not counted. No backend delete is sent: the record is only minted after the 2.5 s confirmation, and a `person_id` on this track belongs to an existing visitor re-identified by face.
   3. **Visitor departure** (entrance cameras only) → exit crop taken from the clean frame → `VisitorZoneTracker.record_visitor_exit`.
 * **`record_visitor_exit` (edge)**:
   - Exit face is used only when reliable ($eye\_d \ge 16\text{ px}$ and $w \ge 42\text{ px}$).
@@ -460,7 +460,8 @@ sequenceDiagram
   - Stale unclosed visitor records from prior calendar days are automatically closed (`exit_time = "Timed out"`, `is_expired = True`) to prevent contamination.
   - Only visitors created today who have **not yet departed** (`exit_time IS NULL`) are candidates, so a later stranger's exit can never overwrite an earlier departure.
   - **Face path**: used only when the exit face is reliable ($eye\_d \ge 16\text{ px}$ and $w \ge 28\text{ px}$). Match requires cosine $\ge 0.52$ and a Top-1 vs Top-2 margin $\ge 0.035$ (or a single candidate). The body must not clearly contradict ($\text{reid} < 0.40 \land \text{clothing} < 0.20$ rejects). Blurry or side-profile faces skip this path, because ArcFace scores on them are poorly separated.
-  - **Body path**: `verify_appearance` must pass with combined score $\ge 0.48$ and time in store $\ge 7.0\text{s}$. The highest combined score wins, unless another eligible visitor's Re-ID beats every other eligible one by $\ge 0.08$ (`REID_OVERRIDE_MARGIN`, the **Re-ID override**). Without an override, a runner-up within $0.03$ of the best (two similarly dressed visitors) leaves the exit unattached rather than departing the wrong person. An ambiguous result also skips the weak band.
+  - **Body path**: `verify_appearance` must pass with combined score $\ge 0.48$ and time in store $\ge 4.0\text{s}$. The highest combined score wins, unless another eligible visitor's Re-ID beats every other eligible one by $\ge 0.08$ (`REID_OVERRIDE_MARGIN`, the **Re-ID override**). Without an override, a runner-up within $0.03$ of the best (two similarly dressed visitors) leaves the exit unattached rather than departing the wrong person. An ambiguous result also skips the weak band.
+  - **Multi-frame clothing and head checks**: the edge sends up to 4 extra sharp crops of the exiting person (`exit_extra_images_base64`). Body Re-ID embeddings are pooled across all frames; torso/leg colour similarity is the median over frames; each appearance veto (shirt colour, trousers, head) needs a strict majority of frames. Hair/headwear colour (non-skin pixels in a pose-located head ellipse, at least 400 px and 2 head keypoints) vetoes only a clear dark-vs-light contradiction (lightness gap $\ge 0.45$, darker side $\le 0.30$, Re-ID $< 0.80$, no strong shirt agreement) and adds $+0.05$ to clothing similarity only for a distinctive non-dark match. Plain dark hair is never positive evidence.
   - Any candidate whose reliable face contradicts the exit face ($< 0.40$, or $< 0.38$ on the body path) is vetoed, as is any `exclude_person_id` sent by the edge.
 * **Exact Tracker Lookup**: When the payload has no `person_id`, the backend resolves `tracker_id` against the `Tracker #N` note with an exact token match (`Tracker #4` never matches `Tracker #42`).
 * **Edge Face-Contradiction Exclusion**: If the exit face contradicts the local session ($< 0.40$), the edge drops that visitor (it no longer falls back to the track's own `person_id`) and sends `exclude_person_id` so the backend cannot re-select it.
@@ -567,13 +568,13 @@ Showrooms with glass facades or open frontages often face challenges with transi
    - A person detected in camera view who has not yet crossed the calibrated directional entry line is tagged `is_confirmed_visitor = False`.
    - The HUD renders an unconfirmed person with a neutral slate/silver bounding box `(180, 180, 180)` and simple tracker alias (`Person #ID (Unconfirmed)`).
    - Unconfirmed tracks **never** trigger walk-in visitor creation, do not increment footfall counters, do not accumulate waiting timers, and do not capture photos.
-2. **Directional Virtual Entry-Line Crossing & 7-Second Dwell Threshold**:
-   - When a person crosses the entry line in the configured ingress direction, they are held in a pending state with a **7.0-second minimum dwell window**.
-   - If the person turns around or disappears from view in under 7 seconds, the crossing is discarded as a transient bounce (no footfall count added, no profile minted, no photo saved).
+2. **Directional Virtual Entry-Line Crossing & 2.5-Second Dwell Threshold**:
+   - When a person crosses the entry line in the configured ingress direction, they are held in a pending state with a **2.5-second minimum dwell window**.
+   - If the person turns around or disappears from view in under 2.5 seconds, the crossing is discarded as a transient bounce (no footfall count added, no profile minted, no photo saved).
    - If the person is identified as a showroom employee, an attendance `CHECK_IN` punch is recorded immediately without waiting.
-   - Once a non-staff person sustains showroom presence for $\ge 7.0\text{ seconds}$, they are confirmed as a genuine visitor (`is_confirmed_visitor = True`), footfall increments by +1, best-shot portrait crop is dispatched, and waiting SLA monitoring begins.
+   - Once a non-staff person sustains showroom presence for $\ge 2.5\text{ seconds}$, they are confirmed as a genuine visitor (`is_confirmed_visitor = True`), footfall increments by +1, best-shot portrait crop is dispatched, and waiting SLA monitoring begins.
 3. **Reverse Line Departure & Staff Checkout**:
-   - When an active, confirmed visitor leaves in reverse after staying $\ge 7.0$ seconds, their departure timestamp is recorded and final dwell breakdown is persisted to the database. Reverse crossings under 7 seconds are ignored to eliminate jitter.
+   - When an active, confirmed visitor leaves in reverse after staying $\ge 4.0$ seconds, their departure timestamp is recorded and final dwell breakdown is persisted to the database. Reverse crossings under 4 seconds are ignored to eliminate jitter.
    - When a confirmed showroom employee crosses in reverse, their `CHECK_OUT` attendance punch is logged automatically.
 4. **Interior Camera Ingress Guard (`IGNORED_INTERIOR`)**:
    - In-store floor and display cameras (`is_entrance: false`) suppress minting new walk-ins entirely.
@@ -958,8 +959,8 @@ erDiagram
                                                 ├─► Receptionist UI: 1-click purpose & staff assignment
                                                 │   ├─► HTTP PATCH to /visitors/{person_id}/tag
                                                 │   └─► Dual-Photo Lightbox: Entry vs Exit photo toggle & match % badge
-                                                └─► Egress: Reverse line crossing detection (Exit Door, dwell >= 7s)
-                                                    ├─► Turnaround Track Departure Forwarding (< 7s fresh tracks)
+                                                └─► Egress: Reverse line crossing detection (Exit Door, dwell >= 4s)
+                                                    ├─► Turnaround Track Departure Forwarding (< 4s fresh tracks)
                                                     ├─► Grab high-DPI departure portrait crop (exit_avatar_url)
                                                     ├─► Reliable Face Biometrics (eye_d >= 16px, w >= 42px) & Appearance Check
                                                     ├─► Evidence Gate for Edge IDs & Re-ID Override (margin >= 0.08)

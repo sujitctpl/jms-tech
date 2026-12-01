@@ -92,6 +92,11 @@ class PartColor:
     patterned: bool
     hist: np.ndarray  # normalised soft Lab histogram (L1 = 1)
     pixels: int
+    # Median wall-relative lightness / median white-balanced b* of the whole region. The dominant k-means
+    # cluster can lock onto the lit side of a black shirt (sheen) or the lit half of a grey one, so the
+    # black / grey / white decision uses these. None = same as rel_l / b (hand-built parts in tests).
+    med_l: Optional[float] = None
+    med_b: Optional[float] = None
 
     @property
     def chroma(self) -> float:
@@ -108,6 +113,10 @@ class ClothingDescriptor:
     legs_reliable: bool = False
     # "short" (bare forearms seen), "long" (sleeve fabric on the forearms) or None (not determinable).
     sleeves: Optional[str] = None
+    # Hair / headwear colour (non-skin pixels inside the pose-located head ellipse). Only "reliable" when
+    # the pose model saw >= 2 head keypoints and at least a third of the ellipse was not skin/wall.
+    head: Optional[PartColor] = None
+    head_reliable: bool = False
 
     @property
     def tag(self) -> str:
@@ -193,20 +202,51 @@ _KP_L_ELBOW, _KP_R_ELBOW, _KP_L_WRIST, _KP_R_WRIST = 7, 8, 9, 10
 _ARM_CONF = 0.60
 
 
-def _part_masks(img: np.ndarray) -> Tuple[np.ndarray, Optional[np.ndarray], str, list, list]:
+_HEAD_KP_CONF = 0.50
+# Real exit crops of this camera often hold only ~100-200 hair pixels (rim of the ellipse); two true
+# pairs were vetoed on such slivers. Require a solid sample before a head colour is trusted.
+HEAD_MIN_PIXELS = 400
+
+
+def _head_mask(xy: np.ndarray, cf: np.ndarray, s1: np.ndarray, s2: np.ndarray, shoulder_w: float,
+               shape: Tuple[int, int]) -> Tuple[Optional[np.ndarray], bool]:
+    """Elliptical head region (hair + face) and whether head keypoints, not just the shoulders, placed it.
+    Ears/eyes are often still detected from behind, which is the exit view."""
+    if shoulder_w < 10:
+        return None, False
+    d = np.array([-(s2 - s1)[1], (s2 - s1)[0]], dtype=np.float32)
+    d /= float(np.linalg.norm(d)) + 1e-6
+    if d[1] > 0:  # make it point up the image
+        d = -d
+    kps = [i for i in range(5) if cf[i] > _HEAD_KP_CONF]
+    if kps:
+        centre = np.mean([xy[i] for i in kps], axis=0) + d * 0.10 * shoulder_w  # keypoints sit mid-face, hair is above
+    else:
+        centre = (s1 + s2) * 0.5 + d * 0.70 * shoulder_w
+    axes = (int(max(4, 0.38 * shoulder_w)), int(max(4, 0.48 * shoulder_w)))
+    m = np.zeros(shape, np.uint8)
+    cv2.ellipse(m, (int(centre[0]), int(centre[1])), axes, 0, 0, 360, 1, -1)
+    return m.astype(bool), len(kps) >= 2
+
+
+def _part_masks(img: np.ndarray) -> Tuple[np.ndarray, Optional[np.ndarray], str, list, list, Optional[np.ndarray], bool]:
     """Torso mask, legs mask (None if legs not visible), geometry source, per-leg masks (only when
-    both knees are confidently located) and forearm masks (mid elbow->wrist, outside the torso)."""
+    both knees are confidently located), forearm masks (mid elbow->wrist, outside the torso), and the
+    head mask with a flag saying whether head keypoints (not only the shoulders) located it."""
     h, w = img.shape[:2]
     torso = np.zeros((h, w), np.uint8)
     legs = np.zeros((h, w), np.uint8)
     per_leg: list = []
     forearms: list = []
+    head_m: Optional[np.ndarray] = None
+    head_kp_ok = False
     kp = _POSE.keypoints(img)
     if kp is not None:
         xy, cf = kp
         if cf[_KP_L_SHOULDER] > _KP_CONF and cf[_KP_R_SHOULDER] > _KP_CONF:
             s1, s2 = xy[_KP_L_SHOULDER], xy[_KP_R_SHOULDER]
             shoulder_w = float(np.linalg.norm(s1 - s2))
+            head_m, head_kp_ok = _head_mask(xy, cf, s1, s2, shoulder_w, (h, w))
             hips_ok = cf[_KP_L_HIP] > _KP_CONF * 0.9 and cf[_KP_R_HIP] > _KP_CONF * 0.9
             if hips_ok:
                 h1, h2 = xy[_KP_L_HIP], xy[_KP_R_HIP]
@@ -254,8 +294,10 @@ def _part_masks(img: np.ndarray) -> Tuple[np.ndarray, Optional[np.ndarray], str,
                     forearms.append(fm_b)
             if int(torso.sum()) >= _MIN_PART_PIXELS:
                 legs_mask = legs.astype(bool) & ~torso.astype(bool)
+                if head_m is not None:
+                    head_m = head_m & ~torso.astype(bool)
                 return (torso.astype(bool), (legs_mask if int(legs_mask.sum()) >= _MIN_PART_PIXELS else None),
-                        "pose", per_leg, forearms)
+                        "pose", per_leg, forearms, head_m, head_kp_ok)
 
     # Fallback geometry: central column. A squat crop is a head-and-shoulders bust, chest lower down.
     torso[:] = 0
@@ -269,21 +311,31 @@ def _part_masks(img: np.ndarray) -> Tuple[np.ndarray, Optional[np.ndarray], str,
         legs[:] = 0
         legs[int(h * 0.60):int(h * 0.86), int(w * 0.35):int(w * 0.65)] = 1
         legs_mask = legs.astype(bool)
-    return torso.astype(bool), legs_mask, "fallback", [], []
+    return torso.astype(bool), legs_mask, "fallback", [], [], None, False
 
 
 # ---------------------------------------------------------------------------------------------
 # Colour naming
 # ---------------------------------------------------------------------------------------------
-def _name_color(rel_l: float, a: float, b: float) -> str:
-    """Map a white-balanced Lab colour (with wall-relative lightness) to a garment tag."""
+def _name_color(rel_l: float, a: float, b: float, med_l: Optional[float] = None,
+                med_b: Optional[float] = None) -> str:
+    """Map a white-balanced Lab colour (with wall-relative lightness) to a garment tag.
+    `rel_l`, `a`, `b` describe the dominant colour cluster; `med_l` / `med_b` (region medians) drive the
+    black / grey / white decision when given."""
     chroma = float(np.hypot(a, b))
     hue = float(np.degrees(np.arctan2(b, a)) % 360.0)
+    ml = rel_l if med_l is None else med_l
+    mb = b if med_b is None else med_b
 
     # Strong colour first.
     if chroma >= 12.0:
         if hue >= 335.0 or hue < 40.0:
             return TAG_RED
+        # Rust / tan / orange-brown sits at hue 40-60 and, under the doorway light, reaches chroma 13+
+        # (VIS-2026-1082 rust top: hue 49, chroma 13, read "Yellow" while the same top in shade read Brown).
+        # Real mustard / yellow is hue >= 60 (e.g. hue 81, chroma 26).
+        if hue < 60.0:
+            return TAG_BROWN
         if hue < 105.0:
             return TAG_YELLOW
         if hue < 190.0:
@@ -294,7 +346,14 @@ def _name_color(rel_l: float, a: float, b: float) -> str:
     # Navy: dark garments carry a camera blue cast of b* ~ -4..-5, so require clearly more than that.
     if b <= -6.4 and 220.0 <= hue <= 320.0:
         return TAG_BLUE
+    # Black fabric under the ceiling light shows sheen (median lightness up to ~0.46 of the wall) but keeps
+    # the camera's blue cast on darks (b* <= -3.5); grey / light garments sit at b* ~ -2..+2.
+    if ml < 0.50 and mb <= -3.5 and chroma < 7.0:
+        return TAG_BLACK
     # Muted warm tones.
+    # Maroon: dark and clearly red (a* >= 9) near hue 0. Without this it fell through to Brown or Black.
+    if a >= 9.0 and (hue >= 320.0 or hue < 25.0) and rel_l < 0.40:
+        return TAG_RED
     if chroma >= 7.0 and (hue >= 320.0 or hue < 20.0) and rel_l >= 0.40:
         return TAG_PINK
     if chroma >= 4.5 and hue < 60.0 and rel_l < 0.50:
@@ -306,10 +365,10 @@ def _name_color(rel_l: float, a: float, b: float) -> str:
     # Sage / olive: faint but consistent green (negative a*).
     if a <= -1.6 and chroma >= 2.5 and 100.0 <= hue < 190.0:
         return TAG_GREEN
-    # Achromatic by brightness relative to the wall.
-    if rel_l < 0.33:
+    # Achromatic by brightness relative to the wall (region median, see PartColor.med_l).
+    if ml < 0.33:
         return TAG_BLACK
-    if rel_l < 0.62:
+    if ml < 0.62:
         return TAG_GRAY
     return TAG_WHITE
 
@@ -356,9 +415,11 @@ def _analyse_part(lab: Tuple[np.ndarray, np.ndarray, np.ndarray], mask: np.ndarr
     p10, p90 = np.percentile(L[mask], [10, 90])
     patterned = l_std >= 19.0 and (p90 - p10) >= 50.0
 
-    tag = TAG_PATTERN if patterned else _name_color(rel_l, a, b)
+    med_l = float(np.median(px_l))
+    med_b = float(np.median(px_b))
+    tag = TAG_PATTERN if patterned else _name_color(rel_l, a, b, med_l, med_b)
     return PartColor(tag=tag, rel_l=rel_l, a=a, b=b, patterned=patterned,
-                     hist=_soft_hist(px_l, px_a, px_b), pixels=n)
+                     hist=_soft_hist(px_l, px_a, px_b), pixels=n, med_l=med_l, med_b=med_b)
 
 
 def _unpad(crop: np.ndarray) -> np.ndarray:
@@ -375,7 +436,7 @@ def _compute(crop: np.ndarray) -> ClothingDescriptor:
     img = _unpad(crop)
     if img.ndim != 3 or img.shape[0] < 30 or img.shape[1] < 10:
         return ClothingDescriptor(None, None, "fallback")
-    torso_m, legs_m, source, per_leg, forearms = _part_masks(img)
+    torso_m, legs_m, source, per_leg, forearms, head_m, head_kp_ok = _part_masks(img)
 
     lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32)
     L = lab[..., 0] * (100.0 / 255.0)
@@ -400,7 +461,27 @@ def _compute(crop: np.ndarray) -> ClothingDescriptor:
         rel = [float(np.median(L[m])) / wall_l for m in per_leg]
         legs_reliable = abs(rel[0] - rel[1]) <= 0.25
     sleeves = _sleeve_length(torso, forearms, A, B, wb)
-    return ClothingDescriptor(torso, legs, source, legs_reliable, sleeves)
+    head, head_reliable = _analyse_head((L, A, B), head_m, head_kp_ok, wall_l, wb)
+    return ClothingDescriptor(torso, legs, source, legs_reliable, sleeves, head, head_reliable)
+
+
+def _analyse_head(lab: Tuple[np.ndarray, np.ndarray, np.ndarray], head_m: Optional[np.ndarray], kp_ok: bool,
+                  wall_l: float, wb: Tuple[float, float]) -> Tuple[Optional[PartColor], bool]:
+    """Hair / headwear colour: head ellipse minus skin (warm, as in _sleeve_length) and minus bright neutral
+    wall. A mostly-skin ellipse (face on, or a shaved head) yields no head colour rather than a wrong one."""
+    if head_m is None:
+        return None, False
+    L, A, B = lab
+    total = int(head_m.sum())
+    if total < _MIN_PART_PIXELS:
+        return None, False
+    skin = ((A - wb[0]) >= 5.0) & ((B - wb[1]) >= 4.5)
+    wall = (L / wall_l > 0.95) & (np.hypot(A - wb[0], B - wb[1]) < 6.0)
+    hair_m = head_m & ~skin & ~wall
+    n = int(hair_m.sum())
+    head = _analyse_part(lab, hair_m, wall_l, wb)
+    reliable = head is not None and kp_ok and n >= 0.35 * total and n >= HEAD_MIN_PIXELS
+    return head, bool(reliable)
 
 
 def _sleeve_length(torso: Optional[PartColor], forearms: list, A: np.ndarray, B: np.ndarray,
@@ -460,6 +541,48 @@ def estimate_tag(crop: Optional[np.ndarray]) -> str:
     return describe(crop).tag
 
 
+class TagVoter:
+    """Clothing tag for a whole track instead of one frame.
+
+    A single frame can be misread (hair across the torso on a side-on walker, a small sample far from the
+    camera, a lit vs. shaded doorway), so the same person used to get different tags on different visits.
+    Each new portrait of the track adds a vote weighted by its torso sample size (capped, so one huge crop
+    cannot outvote several good ones); `best()` returns the heaviest tag. Not thread-safe: one per track.
+    """
+
+    MAX_VOTES = 8
+    _WEIGHT_CAP_PX = 3000.0
+    _MIN_WEIGHT = 0.15
+
+    def __init__(self) -> None:
+        self._weights: "OrderedDict[str, float]" = OrderedDict()
+        self.votes = 0
+
+    def add(self, crop: Optional[np.ndarray]) -> Optional[str]:
+        """Analyse one portrait of the track and record its vote. Returns the frame's tag (None if skipped)."""
+        if self.votes >= self.MAX_VOTES:
+            return None
+        d = describe(crop)
+        if d.torso is None:
+            return None
+        self.add_tag(d.tag, d.torso.pixels)
+        return d.tag
+
+    def add_tag(self, tag: str, pixels: int) -> None:
+        if tag == TAG_UNKNOWN or self.votes >= self.MAX_VOTES:
+            return
+        w = max(self._MIN_WEIGHT, min(float(pixels), self._WEIGHT_CAP_PX) / self._WEIGHT_CAP_PX)
+        self._weights[tag] = self._weights.get(tag, 0.0) + w
+        self.votes += 1
+
+    def best(self) -> Optional[str]:
+        """Heaviest tag so far; on a tie the tag voted first wins (stable display). None before any vote."""
+        if not self._weights:
+            return None
+        top = max(self._weights.values())
+        return next(t for t, w in self._weights.items() if w >= top - 1e-9)
+
+
 # ---------------------------------------------------------------------------------------------
 # Matching helpers
 # ---------------------------------------------------------------------------------------------
@@ -484,10 +607,41 @@ def tags_compatible(p: Optional[PartColor], q: Optional[PartColor]) -> bool:
         plain = q if p.patterned else p
         if plain.tag in _ACHROMATIC:
             return True
-        pt = _name_color(p.rel_l, p.a, p.b)
-        qt = _name_color(q.rel_l, q.a, q.b)
+        pt = _name_color(p.rel_l, p.a, p.b, p.med_l, p.med_b)
+        qt = _name_color(q.rel_l, q.a, q.b, q.med_l, q.med_b)
         return pt == qt or qt in _NEIGHBOURS.get(pt, set()) or pt in _NEIGHBOURS.get(qt, set())
     return q.tag in _NEIGHBOURS.get(p.tag, set()) or p.tag in _NEIGHBOURS.get(q.tag, set())
+
+
+# Hair / headwear: dark hair is the norm, so a head colour only *contradicts* when one head is clearly dark
+# and the other clearly not (light cap, grey/white hair). It never counts as positive evidence for dark
+# heads - every black-haired person would "match" - only for distinctive (non-dark) ones.
+HEAD_CONTRA_L_GAP = 0.45
+HEAD_DARK_MAX = 0.30
+HEAD_DISTINCTIVE_MIN = 0.45
+HEAD_AGREE_SIM = 0.75
+
+
+def heads_contradict(d1: ClothingDescriptor, d2: ClothingDescriptor) -> bool:
+    if not (d1.head_reliable and d2.head_reliable and d1.head is not None and d2.head is not None):
+        return False
+    l1, l2 = d1.head.rel_l, d2.head.rel_l
+    return abs(l1 - l2) >= HEAD_CONTRA_L_GAP and min(l1, l2) <= HEAD_DARK_MAX
+
+
+def heads_agree(d1: ClothingDescriptor, d2: ClothingDescriptor) -> bool:
+    """Both heads reliable, distinctive (not plain dark hair) and the same colour."""
+    if not (d1.head_reliable and d2.head_reliable and d1.head is not None and d2.head is not None):
+        return False
+    if min(d1.head.rel_l, d2.head.rel_l) < HEAD_DISTINCTIVE_MIN:
+        return False
+    return hist_similarity(d1.head, d2.head) >= HEAD_AGREE_SIM
+
+
+def majority(flags) -> bool:
+    """True when strictly more than half of the votes are True (empty -> False)."""
+    flags = list(flags)
+    return bool(flags) and sum(1 for f in flags if f) * 2 > len(flags)
 
 
 # Weak-Re-ID band (0.60 <= reid < 0.70): front-in vs side/back-out views of the SAME person land here

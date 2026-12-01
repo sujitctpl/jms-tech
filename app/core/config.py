@@ -53,6 +53,9 @@ class Settings(BaseSettings):
     # Body-matched exits scoring below this are flagged "Needs Review" for staff to confirm or undo.
     # Labelled Main Gate pairs: of the accepted matches, 1 of 9 scoring >= 0.85 was wrong vs 9 of 25 below it.
     EXIT_CONFIDENT_SCORE: float = 0.85
+    # An exiting track cannot have been inside longer than the candidate has been registered. Slack covers
+    # pre-confirmation seconds, clock skew and edge handoff merges before a body match is rejected as implausible.
+    EXIT_DWELL_TOLERANCE_SECONDS: float = 30.0
     EXIT_RECHECK_BAND_LOW: float = 0.60# Exit matches scoring in [LOW, HIGH) get a stricter second clothing check
     EXIT_RECHECK_BAND_HIGH: float = 0.75
     EXIT_RECHECK_TORSO_MIN: float = 0.60  # Min shirt similarity (and same colour tag) for a grey-zone match to pass

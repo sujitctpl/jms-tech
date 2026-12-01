@@ -51,7 +51,7 @@ def svc_with_scores(db_session, monkeypatch):
     monkeypatch.setattr(svc.embedder, "detect_and_crop_face", lambda img: (None, None, None))
     monkeypatch.setattr(svc.body_embedder, "extract_embedding", lambda img: np.ones(512, dtype=np.float32))
 
-    def fake_verify(crop1=None, crop2=None, emb1=None, emb2=None):
+    def fake_verify(crop1=None, crop2=None, emb1=None, emb2=None, extra_crops1=None):
         return scores[int(np.argmax(emb2))]
 
     monkeypatch.setattr(svc.body_embedder, "verify_appearance", fake_verify)
@@ -190,3 +190,73 @@ def test_note_helpers():
     assert registration_tracker("Tracker #auto") is None
     assert latest_exit_match_pct(notes) == 7.0
     assert latest_exit_match_pct("no score") is None
+
+
+def test_direct_face_match_skips_clothing_check(db_session, monkeypatch):
+    """When the direct candidate's face matches (>= 0.52), clothing/body is not checked."""
+    svc = VisitorService(db_session)
+    rec = _visitor(db_session, 1, "VIS-T-FACE-DIRECT", tracker=10)
+    face_vec = _one_hot(3)
+    rec.face_embedding = face_vec
+    db_session.commit()
+
+    monkeypatch.setattr(
+        svc.embedder,
+        "detect_and_crop_face",
+        lambda img: (np.zeros((48, 48, 3), dtype=np.uint8), np.zeros((5, 2)), [(10, 20), (30, 20)]),
+    )
+    monkeypatch.setattr(svc.embedder, "extract_embedding", lambda *a, **kw: face_vec)
+    monkeypatch.setattr(svc.body_embedder, "extract_embedding", lambda img: np.ones(512, dtype=np.float32))
+    verify_called = False
+
+    def fail_if_called(*a, **kw):
+        nonlocal verify_called
+        verify_called = True
+        return (0.10, 0.05, 0.08, False)
+
+    monkeypatch.setattr(svc.body_embedder, "verify_appearance", fail_if_called)
+
+    res = _exit(svc, person_id="VIS-T-FACE-DIRECT", tracker="555")
+
+    assert res is not None and res.visitorId == "VIS-T-FACE-DIRECT"
+    assert verify_called is False
+
+
+def test_fallback_face_match_skips_clothing_check(db_session, monkeypatch):
+    """When fallback face search matches (>= 0.52), clothing/body is not checked."""
+    svc = VisitorService(db_session)
+    rec = _visitor(db_session, 1, "VIS-T-FACE-FALLBACK", tracker=10)
+    face_vec = _one_hot(4)
+    rec.face_embedding = face_vec
+    db_session.commit()
+
+    monkeypatch.setattr(
+        svc.embedder,
+        "detect_and_crop_face",
+        lambda img: (np.zeros((48, 48, 3), dtype=np.uint8), np.zeros((5, 2)), [(10, 20), (30, 20)]),
+    )
+    monkeypatch.setattr(svc.embedder, "extract_embedding", lambda *a, **kw: face_vec)
+    monkeypatch.setattr(svc.body_embedder, "extract_embedding", lambda img: np.ones(512, dtype=np.float32))
+    verify_called = False
+
+    def fail_if_called(*a, **kw):
+        nonlocal verify_called
+        verify_called = True
+        return (0.10, 0.05, 0.08, False)
+
+    monkeypatch.setattr(svc.body_embedder, "verify_appearance", fail_if_called)
+
+    res = _exit(svc, person_id=None, tracker="999")
+
+    assert res is not None and res.visitorId == "VIS-T-FACE-FALLBACK"
+    assert verify_called is False
+
+
+def test_with_appearance_replaces_only_the_tag():
+    f = VisitorService._with_appearance
+    assert f(None, "Gray Attire", "7") == "Appearance: Gray Attire | Tracker #7"
+    assert f("AI Face Detection walk-in (Tracker #7)", "Brown / Rust Top", "7") == "Appearance: Brown / Rust Top | Tracker #7"
+    notes = "Appearance: Black / Dark Attire | Tracker #10 | Exit Match: 78.8% (Re-ID: 70%)"
+    assert f(notes, "Gray Attire", "10") == "Appearance: Gray Attire | Tracker #10 | Exit Match: 78.8% (Re-ID: 70%)"
+    assert f("Appearance: X", "Gray Attire", "1") == "Appearance: Gray Attire"
+    assert f("Merged from VIS-1", "Gray Attire", "1") == "Merged from VIS-1"  # unknown format: untouched

@@ -1,8 +1,10 @@
+import base64
+from collections import deque
 import os
 import threading
 import time
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 import cv2
 from app.core.config import settings
 from app.core.logging import logger, sanitize_url
@@ -137,6 +139,8 @@ class VideoWorker(threading.Thread):
             last_db_sync = time.time()
             frame_counter = 0
             track_arrival_times: Dict[str, float] = {}
+            track_crop_buffers: Dict[str, deque] = {}
+            track_last_crop_ts: Dict[str, float] = {}
 
             while not self.stop_event.is_set():
                 success, frame = stream_reader.read_frame()
@@ -226,11 +230,23 @@ class VideoWorker(threading.Thread):
                 for person in tracked_persons:
                     try:
                         str_tid = str(person.tracker_id)
-                        track_arrival_times.setdefault(str_tid, time.time())
+                        now_track_ts = time.time()
+                        track_arrival_times.setdefault(str_tid, now_track_ts)
                         # Attempt face identity recovery if face region is available
                         px1, py1, px2, py2 = map(int, person.box)
                         h_box = py2 - py1
                         w_box = px2 - px1
+                        if h_box > 40 and w_box > 40 and (now_track_ts - track_last_crop_ts.get(str_tid, 0.0)) >= 0.25:
+                            cx1 = max(0, min(px1, frame.shape[1] - 1))
+                            cy1 = max(0, min(py1, frame.shape[0] - 1))
+                            cx2 = max(0, min(px2, frame.shape[1]))
+                            cy2 = max(0, min(py2, frame.shape[0]))
+                            if cy2 > cy1 and cx2 > cx1:
+                                ok_c, buf_c = cv2.imencode('.jpg', frame[cy1:cy2, cx1:cx2], [cv2.IMWRITE_JPEG_QUALITY, 90])
+                                if ok_c:
+                                    buf = track_crop_buffers.setdefault(str_tid, deque(maxlen=4))
+                                    buf.append(base64.b64encode(buf_c).decode('utf-8'))
+                                    track_last_crop_ts[str_tid] = now_track_ts
                         if h_box > 40 and w_box > 40:
                             fy2 = py1 + int(h_box * 0.28)
                             fx1 = max(0, px1 + int(w_box * 0.15))
@@ -364,11 +380,13 @@ class VideoWorker(threading.Thread):
                             logger.error("Failed to record employee checkout for %s: %s", emp_id, str(ex))
                         continue
 
-                    # 2. Visitor departure: 7.0s minimum dwell verification (premature exit suppression)
+                    # 2. Visitor departure: 4.0s minimum dwell verification ONLY for tracks that
+                    # also crossed the entry line (filters doorway bounces). Tracks picked up inside
+                    # the store after a tracker reset/occlusion may be < 4.0s old when exiting.
                     arr_ts = track_arrival_times.get(tid_str, time.time())
                     dwell_sec = max(0.0, time.time() - arr_ts)
-                    if dwell_sec < 7.0:
-                        logger.info("Suppressed premature exit for track %s: dwell %.1fs < 7.0s", tid_str, dwell_sec)
+                    if tid_str in entry_counter.counted_track_ids and dwell_sec < 4.0:
+                        logger.info("Suppressed premature exit bounce for track %s: dwell %.1fs < 4.0s", tid_str, dwell_sec)
                         continue
 
                     # Extract exit body crop & base64 encode
@@ -383,10 +401,12 @@ class VideoWorker(threading.Thread):
                             exit_crop = frame[ey1:ey2, ex1:ex2]
                             ret_e, buf_e = cv2.imencode('.jpg', exit_crop, [cv2.IMWRITE_JPEG_QUALITY, 95])
                             if ret_e:
-                                import base64
                                 exit_b64 = base64.b64encode(buf_e).decode('utf-8')
                     except Exception as ex:
                         logger.warning("Failed to extract exit crop for %s: %s", tid_str, str(ex))
+
+                    extra_exit_b64: Optional[List[str]] = list(track_crop_buffers.pop(tid_str, ())) or None
+                    track_last_crop_ts.pop(tid_str, None)
 
                     exit_time_str = datetime.now(IST).strftime("%I:%M %p")
                     try:
@@ -395,6 +415,7 @@ class VideoWorker(threading.Thread):
                             tracker_id=tid_str,
                             exit_time=exit_time_str,
                             exit_image_base64=exit_b64,
+                            exit_extra_images_base64=extra_exit_b64,
                         )
                         visitor_service.update_visitor_zone(update_req)
                         logger.info(

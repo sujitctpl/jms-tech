@@ -233,3 +233,31 @@ def test_same_day_reentry_sums_segments_and_logs_second_exit(db_session: Session
     assert resp3.visitLog[1].exitTime is not None
     # Total = first segment (40 min) + a short second one; the idle gap is not counted.
     assert 40 <= resp3.durationMinutes < 50
+
+
+def test_edge_voted_appearance_refines_tag_only_during_arrival(db_session: Session):
+    service = VisitorService(db_session)
+    emb = generate_embedding(303)
+
+    def send(tag):
+        return service.process_detection(VisitorDetectRequest(
+            camera_name="Entrance Camera", face_embedding=emb, zone="Entrance", tracker_id="9077", appearance=tag,
+        ))
+
+    first = send("Black / Dark Attire")  # first frame: hair across the torso
+    assert first.status == "VISITOR_CREATED"
+    rec = db_session.query(PersonIdentity).filter_by(person_id=first.person_id).one()
+    rec.notes += " | Exit Match: 70.0% (Re-ID: 66%)"
+    db_session.commit()
+
+    # Snapshot upgrade a second later carries the track's voted tag: it replaces the first-frame tag.
+    assert send("Gray Attire").status == "VISITOR_REIDENTIFIED"
+    db_session.refresh(rec)
+    assert rec.notes == "Appearance: Gray Attire | Tracker #9077 | Exit Match: 70.0% (Re-ID: 66%)"
+
+    # Much later (e.g. an SLA snapshot in another zone / light): the established tag is kept.
+    rec.created_at = datetime.now(timezone.utc) - timedelta(minutes=10)
+    db_session.commit()
+    assert send("White / Light Shirt").status == "VISITOR_REIDENTIFIED"
+    db_session.refresh(rec)
+    assert rec.notes.startswith("Appearance: Gray Attire | Tracker #9077")

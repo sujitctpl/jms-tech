@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 from typing import Any, List, Optional, Tuple, Union
 import numpy as np
 from sqlalchemy import desc, select
@@ -6,6 +7,14 @@ from app.core.config import settings
 from app.core.logging import logger
 from app.db.models.employee import Employee, EmployeeFace
 from app.db.models.person_identity import PersonIdentity
+
+_IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _ist_today_start_utc() -> datetime:
+    """Return midnight today in IST converted to UTC."""
+    now_ist = datetime.now(_IST)
+    return now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
 
 
 class PgVectorStoreManager:
@@ -27,6 +36,7 @@ class PgVectorStoreManager:
         db: Optional[Session] = None,
         similarity_threshold: Optional[float] = None,
         match_margin: Optional[float] = None,
+        only_today: bool = False,
     ):
         self.db = db
         self.similarity_threshold = (
@@ -39,6 +49,7 @@ class PgVectorStoreManager:
             if match_margin is not None
             else getattr(settings, "FACE_MATCH_MARGIN", 0.035)
         )
+        self.only_today = bool(only_today)
         # In-memory vector store for standalone edge/client detector or mock tests (supports multi-angle gallery)
         self._in_memory_vectors: dict[str, list[np.ndarray]] = {}
 
@@ -115,10 +126,12 @@ class PgVectorStoreManager:
         similarity_threshold: Optional[float] = None,
         db: Optional[Session] = None,
         only_active: bool = False,
+        only_today: Optional[bool] = None,
     ) -> Tuple[Optional[str], float]:
         """
         Queries active or historical visitor identities within the 14-day retention window using cosine similarity.
         If only_active=True, restricts search to visitors currently active (exit_time is None).
+        If only_today=True (or self.only_today=True), restricts search to visitors created today (IST).
         Returns (person_id, similarity) if similarity >= threshold, else (None, best_score).
         """
         session = db or self.db
@@ -127,6 +140,7 @@ class PgVectorStoreManager:
             if similarity_threshold is not None
             else self.similarity_threshold
         )
+        restrict_today = self.only_today if only_today is None else bool(only_today)
         emb_norm = self._ensure_normalized(embedding)
 
         if session is None:
@@ -160,6 +174,8 @@ class PgVectorStoreManager:
             )
             if only_active:
                 query = query.filter(PersonIdentity.exit_time.is_(None))
+            if restrict_today:
+                query = query.filter(PersonIdentity.created_at >= _ist_today_start_utc())
 
             query = query.order_by(dist_expr.asc()).limit(1)
 
@@ -184,6 +200,8 @@ class PgVectorStoreManager:
         )
         if only_active:
             query = query.filter(PersonIdentity.exit_time.is_(None))
+        if restrict_today:
+            query = query.filter(PersonIdentity.created_at >= _ist_today_start_utc())
 
         records = query.all()
 

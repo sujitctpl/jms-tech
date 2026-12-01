@@ -7,7 +7,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 from app.core.logging import logger
 from app.db.models.person_identity import PersonIdentity
-from app.vision.vector_store import PgVectorStoreManager
+from app.vision.vector_store import PgVectorStoreManager, _ist_today_start_utc
 
 
 class PersonIdentityRepository:
@@ -207,19 +207,22 @@ class PersonIdentityRepository:
             self.db.rollback()
             raise
 
-    def get_active_embeddings(self) -> List[Tuple[str, np.ndarray]]:
+    def get_active_embeddings(self, only_today: bool = False) -> List[Tuple[str, np.ndarray]]:
         """
         Retrieves all unexpired identities and their decoded float32 embeddings.
+        When only_today=True, restricts results to identities created today (IST).
         """
-        records = (
+        query = (
             self.db.query(PersonIdentity)
             .filter(
                 PersonIdentity.is_expired.is_(False),
                 PersonIdentity.exit_time.is_(None),
                 PersonIdentity.face_embedding.isnot(None),
             )
-            .all()
         )
+        if only_today:
+            query = query.filter(PersonIdentity.created_at >= _ist_today_start_utc())
+        records = query.all()
 
         results = []
         for r in records:

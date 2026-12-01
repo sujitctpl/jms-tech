@@ -1,5 +1,6 @@
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
@@ -22,7 +23,17 @@ from app.schemas.camera import (
 )
 from app.workers.video_worker import worker_manager
 
+_IST = timezone(timedelta(hours=5, minutes=30))
 _edge_telemetry: Dict[uuid.UUID, Dict[str, Any]] = {}
+
+
+def _ist_day_bounds_utc(dt: datetime) -> tuple[datetime, datetime]:
+    """Return [start, end) UTC bounds for the IST calendar date containing `dt`."""
+    aware = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+    ist_dt = aware.astimezone(_IST)
+    start_ist = ist_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_ist = start_ist + timedelta(days=1)
+    return start_ist.astimezone(timezone.utc), end_ist.astimezone(timezone.utc)
 
 
 class CameraService:
@@ -154,9 +165,22 @@ class CameraService:
         from app.repositories.person_identity_repo import PersonIdentityRepository
         identity_repo = PersonIdentityRepository(self.db)
 
+        occurred_at = footfall_in.occurred_at or datetime.now(timezone.utc)
+        day_start_utc, day_end_utc = _ist_day_bounds_utc(occurred_at)
+
         run_id = footfall_in.processing_run_id
         if not run_id:
             active_run = run_repo.get_active_run(camera.id)
+            if active_run and active_run.started_at:
+                run_started = (
+                    active_run.started_at.replace(tzinfo=timezone.utc)
+                    if active_run.started_at.tzinfo is None
+                    else active_run.started_at
+                )
+                if run_started < day_start_utc:
+                    # Rotate stale prior-day run so today's recycled ByteTrack IDs get fresh VisitorTrack rows.
+                    run_repo.finish_run(active_run.id, status="COMPLETED")
+                    active_run = None
             if not active_run:
                 active_run = run_repo.create(camera.id)
             run_id = active_run.id
@@ -166,18 +190,18 @@ class CameraService:
         if footfall_in.person_id:
             identity = identity_repo.get_by_person_id(footfall_in.person_id)
             # Reliable identity match updates last_seen_at
-            identity_repo.update_last_seen(footfall_in.person_id, footfall_in.occurred_at)
+            identity_repo.update_last_seen(footfall_in.person_id, occurred_at)
 
         vt = track_repo.get_or_create(
             camera_id=camera.id,
             processing_run_id=run_id,
             tracker_id=footfall_in.tracker_id,
-            timestamp=footfall_in.occurred_at,
+            timestamp=occurred_at,
             person_id=footfall_in.person_id,
             person_identity_id=identity.id if identity else None,
         )
 
-        # Duplicate prevention: If this persistent person already entered during this run, suppress duplicate
+        # Duplicate prevention: Only suppress if this persistent person already entered TODAY in this run.
         if footfall_in.person_id:
             existing_person_event = (
                 self.db.query(FootfallEvent)
@@ -185,6 +209,8 @@ class CameraService:
                 .filter(
                     VisitorTrack.processing_run_id == run_id,
                     VisitorTrack.person_id == footfall_in.person_id,
+                    FootfallEvent.occurred_at >= day_start_utc,
+                    FootfallEvent.occurred_at < day_end_utc,
                 )
                 .first()
             )
@@ -207,7 +233,7 @@ class CameraService:
         event = footfall_repo.record_entry(
             camera_id=camera.id,
             visitor_track_id=vt.id,
-            occurred_at=footfall_in.occurred_at,
+            occurred_at=occurred_at,
         )
 
         total_count = footfall_repo.get_total_entries(camera_id=camera.id)

@@ -46,6 +46,35 @@ def to_ist(dt: Optional[datetime]) -> Optional[datetime]:
     return dt.astimezone(IST)
 
 
+_DWELL_PART_RE = re.compile(r"(\d+)\s*(mins?|h|m|s)(?![a-z])")
+
+
+def parse_dwell_seconds(text: Optional[str]) -> float:
+    """Seconds in an edge duration string: '45s', '3m 20s', '2 mins', '1h 05m 20s'."""
+    total = 0.0
+    for num, unit in _DWELL_PART_RE.findall((text or "").lower()):
+        total += int(num) * (3600 if unit == "h" else 60 if unit.startswith("m") else 1)
+    return total
+
+
+def exit_dwell_implausible(zone_dwell: Optional[Dict[str, str]], created_at: Optional[datetime],
+                           now_utc: datetime) -> Optional[str]:
+    """Reason an exiting track cannot be this visitor, or None.
+
+    The exit payload's zone dwell is the exiting TRACK's time inside. A visitor registered 109 s ago
+    cannot be the person who has been inside for 200 s (VIS-2026-1092: different people, scored 81%).
+    """
+    created = to_ist(created_at)
+    if not zone_dwell or created is None:
+        return None
+    dwell = sum(parse_dwell_seconds(v) for v in zone_dwell.values())
+    present = (now_utc.astimezone(IST) - created).total_seconds()
+    tol = float(getattr(settings, "EXIT_DWELL_TOLERANCE_SECONDS", 30.0))
+    if dwell > present + tol:
+        return f"track inside {dwell:.0f}s but visitor registered {present:.0f}s ago"
+    return None
+
+
 EXIT_DEBUG_DIR = os.path.join("logs", "exit_debug")
 
 # Exit attribution for a person_id/tracker supplied by the edge that is NOT the visitor's own registration
@@ -312,6 +341,7 @@ class VisitorService:
         self.db.add(record)
         self.db.commit()
         self.db.refresh(record)
+        self._link_tracker_to_identity(req.tracker_id, req.camera_id, record)
         logger.info(
             "Visitor %s RE-ENTERED (re-entry #%d, similarity %.3f). Resumed same record.",
             record.person_id, n_reentries, similarity,
@@ -371,6 +401,35 @@ class VisitorService:
         logger.info("Body re-entry matched departed visitor %s (reid %.3f, runner-up %.3f).",
                     best[4].person_id, best[0], runner_up)
         return best[4], best[1]
+
+    def _link_tracker_to_identity(
+        self,
+        tracker_id: Optional[str],
+        camera_id: Optional[str],
+        record: PersonIdentity,
+    ) -> None:
+        """Back-link an unattributed today VisitorTrack (created by /footfall before /detect) to `record`."""
+        if not tracker_id or record is None:
+            return
+        today_start_utc = datetime.now(IST).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        q = self.db.query(VisitorTrack).filter(
+            VisitorTrack.tracker_id == str(tracker_id),
+            VisitorTrack.first_seen_at >= today_start_utc,
+            VisitorTrack.person_id.is_(None),
+        )
+        if camera_id:
+            try:
+                q = q.filter(VisitorTrack.camera_id == uuid.UUID(str(camera_id)))
+            except (ValueError, TypeError):
+                pass
+        tracks = q.all()
+        if not tracks:
+            return
+        for vt in tracks:
+            vt.person_id = record.person_id
+            vt.person_identity_id = record.id
+            self.db.add(vt)
+        self.db.commit()
 
     def _to_visitor_response(self, record: PersonIdentity) -> VisitorResponse:
         # Convert created_at and last_seen_at to Indian Standard Time (IST) 12-hour AM/PM format
@@ -872,40 +931,59 @@ class VisitorService:
         if not exit_img_b64 and payload.exit_time and getattr(payload, "face_image_base64", None):
             exit_img_b64 = payload.face_image_base64
 
+        def _decode_b64_crop(raw_b64: Optional[str]) -> Optional[np.ndarray]:
+            if not raw_b64:
+                return None
+            b64_str = raw_b64.split(",", 1)[1] if "," in raw_b64 else raw_b64
+            b64_str = b64_str.strip()
+            missing_padding = len(b64_str) % 4
+            if missing_padding:
+                b64_str += "=" * (4 - missing_padding)
+            crop_bytes = base64.b64decode(b64_str)
+            nparr = np.frombuffer(crop_bytes, np.uint8)
+            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+            return img if img is not None and img.size > 0 else None
+
         exit_crop_img = None
+        extra_exit_crops: List[np.ndarray] = []
         exit_face_emb = None
         exit_body_emb = None
         is_reliable_exit_face = False
         if exit_img_b64:
             try:
-                b64_str = exit_img_b64
-                if "," in b64_str:
-                    b64_str = b64_str.split(",", 1)[1]
-                b64_str = b64_str.strip()
-                missing_padding = len(b64_str) % 4
-                if missing_padding:
-                    b64_str += "=" * (4 - missing_padding)
-                crop_bytes = base64.b64decode(b64_str)
-                nparr = np.frombuffer(crop_bytes, np.uint8)
-                exit_crop_img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-                if exit_crop_img is not None and exit_crop_img.size > 0:
+                exit_crop_img = _decode_b64_crop(exit_img_b64)
+                for extra_b64 in (getattr(payload, "exit_extra_images_base64", None) or [])[:4]:
                     try:
-                        c_face, c_lms, raw_lms = self.embedder.detect_and_crop_face(exit_crop_img)
-                        if c_face is not None and c_face.size > 0 and c_lms is not None:
-                            eye_d = 0.0
-                            if raw_lms is not None and len(raw_lms) >= 2:
-                                pt1 = np.array(raw_lms[0], dtype=np.float32)
-                                pt2 = np.array(raw_lms[1], dtype=np.float32)
-                                eye_d = float(np.linalg.norm(pt1 - pt2))
-                            face_w = c_face.shape[1]
-                            # Both gates are required: a wide-but-blurry or side-profile face
-                            # (tiny eye distance) must not veto or positively match an exit.
-                            is_reliable_exit_face = (face_w >= 28 and eye_d >= 16.0)
-                            exit_face_emb = self.embedder.extract_embedding(
-                                c_face, c_lms, full_image=exit_crop_img, raw_landmarks=raw_lms
-                            )
-                    except Exception as e:
-                        logger.warning("Could not extract exit face embedding: %s", e)
+                        extra_img = _decode_b64_crop(extra_b64)
+                        if extra_img is not None:
+                            extra_exit_crops.append(extra_img)
+                    except Exception:
+                        continue
+                if exit_crop_img is not None:
+                    for face_candidate_img in [exit_crop_img] + list(reversed(extra_exit_crops)):
+                        try:
+                            c_face, c_lms, raw_lms = self.embedder.detect_and_crop_face(face_candidate_img)
+                            if c_face is not None and c_face.size > 0 and c_lms is not None:
+                                eye_d = 0.0
+                                if raw_lms is not None and len(raw_lms) >= 2:
+                                    pt1 = np.array(raw_lms[0], dtype=np.float32)
+                                    pt2 = np.array(raw_lms[1], dtype=np.float32)
+                                    eye_d = float(np.linalg.norm(pt1 - pt2))
+                                face_w = c_face.shape[1]
+                                # Both gates are required: a wide-but-blurry or side-profile face
+                                # (tiny eye distance) must not veto or positively match an exit.
+                                reliable = (face_w >= 28 and eye_d >= 16.0)
+                                emb = self.embedder.extract_embedding(
+                                    c_face, c_lms, full_image=face_candidate_img, raw_landmarks=raw_lms
+                                )
+                                if reliable:
+                                    is_reliable_exit_face = True
+                                    exit_face_emb = emb
+                                    break
+                                if exit_face_emb is None:
+                                    exit_face_emb = emb
+                        except Exception as e:
+                            logger.warning("Could not extract exit face embedding: %s", e)
                     # Extract full-body OSNet Person Re-ID embedding from exit crop
                     exit_body_emb = self.body_embedder.extract_embedding(exit_crop_img)
             except Exception as e:
@@ -929,7 +1007,7 @@ class VisitorService:
             }
 
         # Only a visitor still inside the showroom today may receive an exit. A departed record, or one
-        # from a previous day, picked by person_id would otherwise get its departure time and photo
+        # from a previous day, picked by person_id would otherwise get its departure time and photo``
         # overwritten (observed: yesterday's visitors closed by today's strangers).
         direct_trusted = False
         if record and payload.exit_time:
@@ -963,8 +1041,9 @@ class VisitorService:
                 else:
                     exit_match_note = f"Exit Match: {sim*100:.1f}% (Face Sim: {sim*100:.1f}%)"
 
-        # Verify body appearance & clothing consistency if candidate record has an entry crop / body embedding
-        if record and payload.exit_time and exit_body_emb is not None:
+        # Verify body appearance & clothing consistency only when face was not already verified
+        direct_face_verified = direct_face_sim is not None and direct_face_sim >= DIRECT_EXIT_FACE_EVIDENCE
+        if record and payload.exit_time and exit_body_emb is not None and not direct_face_verified:
             cand_crop = None
             if getattr(record, "avatar_url", None):
                 c_path = record.avatar_url.lstrip("/").split("?")[0]
@@ -981,6 +1060,7 @@ class VisitorService:
                     crop2=cand_crop,
                     emb1=exit_body_emb,
                     emb2=cand_b_emb,
+                    extra_crops1=extra_exit_crops or None,
                 )
                 dbg["direct_body"] = {"reid": round(reid_s, 3), "cloth": round(clothing_s, 3),
                                       "score": round(app_score, 3), "is_match": bool(is_match)}
@@ -1014,6 +1094,17 @@ class VisitorService:
             dbg["direct_rejected"] = "no matching evidence for edge-supplied ID"
             record = None
             exit_match_note = None
+
+        # Timeline check on an exit attributed without the registering track or a face: the exiting track
+        # cannot have been inside longer than this visitor has existed.
+        if record and payload.exit_time and not direct_trusted and not direct_face_verified:
+            why = exit_dwell_implausible(payload.zone_dwell, record.created_at, now_utc)
+            if why:
+                logger.warning("Exit not attached to %s: %s.", record.person_id, why)
+                dbg["direct_rejected"] = f"implausible dwell: {why}"
+                vetoed_pids.add(record.person_id)
+                record = None
+                exit_match_note = None
 
         # Fallback for store exit: if tracker ID was reset on 180-deg turnaround (e.g. #2 became #6)
         if not record and payload.exit_time:
@@ -1079,47 +1170,16 @@ class VisitorService:
                             second_sim = sim
                 if best_match and best_sim >= 0.52:
                     if len(active_cands) == 1 or (best_sim - second_sim >= 0.035):
-                        # Appearance cross-check: ensure body/clothing does not contradict face match
-                        appearance_ok = True
-                        if exit_body_emb is not None:
-                            cand_crop = None
-                            if getattr(best_match, "avatar_url", None):
-                                c_path = best_match.avatar_url.lstrip("/").split("?")[0]
-                                if os.path.isfile(c_path):
-                                    cand_crop = cv2.imread(c_path)
-                            cand_b_emb = None
-                            if cand_crop is not None:
-                                cand_b_emb = self.body_embedder.extract_embedding(cand_crop)
-                            elif best_match:
-                                cand_b_emb = best_match.get_body_embedding_vector()
-                            if cand_b_emb is not None or cand_crop is not None:
-                                reid_s, clothing_s, _, is_m = self.body_embedder.verify_appearance(
-                                    crop1=exit_crop_img,
-                                    crop2=cand_crop,
-                                    emb1=exit_body_emb,
-                                    emb2=cand_b_emb,
-                                )
-                                # Biometric face match takes priority: only reject if clothing is a clear contradiction
-                                if not is_m and (clothing_s < 0.20 and reid_s < 0.40):
-                                    logger.warning(
-                                        "Exit face match (sim=%.3f) rejected due to conflicting body/clothing appearance for %s (reid=%.3f, cloth=%.3f)",
-                                        best_sim,
-                                        best_match.person_id,
-                                        reid_s,
-                                        clothing_s,
-                                    )
-                                    appearance_ok = False
-                        if appearance_ok:
-                            record = best_match
-                            match_note = f"Exit Match: {best_sim*100:.1f}% (Face Sim: {best_sim*100:.1f}%)"
-                            if match_note not in (record.notes or ""):
-                                record.notes = f"{record.notes} | {match_note}" if record.notes else match_note
-                            logger.info(
-                                "Resolved entrance exit event to active showroom visitor %s via biometric face match (sim=%.3f, margin=%.3f).",
-                                record.person_id,
-                                best_sim,
-                                best_sim - second_sim,
-                            )
+                        record = best_match
+                        match_note = f"Exit Match: {best_sim*100:.1f}% (Face Sim: {best_sim*100:.1f}%)"
+                        if match_note not in (record.notes or ""):
+                            record.notes = f"{record.notes} | {match_note}" if record.notes else match_note
+                        logger.info(
+                            "Resolved entrance exit event to active showroom visitor %s via biometric face match (sim=%.3f, margin=%.3f).",
+                            record.person_id,
+                            best_sim,
+                            best_sim - second_sim,
+                        )
 
             # 2. Dual-Factor Appearance Match: OSNet Person Re-ID + Multi-Part 3D Clothing Color Correlation
             # ABSOLUTE VETO: Never evaluate appearance if candidate face contradicts the exiting person's face!
@@ -1167,6 +1227,12 @@ class VisitorService:
                             )
                             continue
 
+                    why_dwell = exit_dwell_implausible(payload.zone_dwell, active_cand.created_at, now_utc)
+                    if why_dwell:
+                        dbg["candidates"].append({"pid": active_cand.person_id, "path": "body",
+                                                  "rejected_dwell": why_dwell})
+                        continue
+
                     cand_b_emb = None
                     if cand_crop is not None:
                         cand_b_emb = self.body_embedder.extract_embedding(cand_crop)
@@ -1179,6 +1245,7 @@ class VisitorService:
                             crop2=cand_crop,
                             emb1=exit_body_emb,
                             emb2=cand_b_emb,
+                            extra_crops1=extra_exit_crops or None,
                         )
 
                         # Genuine exit verification:
@@ -1192,6 +1259,9 @@ class VisitorService:
                             "in_store_s": int(time_in_store),
                             "eligible": bool(is_match and time_in_store >= 7.0 and app_score >= 0.48),
                         })
+                        _veto = getattr(self.body_embedder, "last_veto", None)
+                        if _veto:
+                            dbg["candidates"][-1]["veto"] = _veto
                         all_reids[active_cand.person_id] = float(reid_s)
                         if (not is_match and time_in_store >= 7.0 and cand_crop is not None
                                 and clothing_color.WEAK_REID_MIN <= reid_s < 0.70):
@@ -1467,6 +1537,21 @@ class VisitorService:
         logger.info("Deleted bounced/cancelled visitor record %s and associated footfall events.", person_id)
         return True
 
+    APPEARANCE_REFINE_SECONDS = 60.0
+
+    @staticmethod
+    def _with_appearance(notes: Optional[str], appearance: str, tracker_id: Optional[str]) -> str:
+        """Set the leading "Appearance: <tag>" part of visitor notes, keeping everything after it (tracker
+        tokens, exit-match evidence). The edge refines the tag by voting over the first seconds of the track,
+        so later snapshot upgrades carry a better tag than the first frame did."""
+        head = f"Appearance: {appearance}"
+        if not notes or "AI Face Detection" in notes:
+            return f"{head} | Tracker #{tracker_id or 'auto'}"
+        if notes.startswith("Appearance:"):
+            parts = notes.split(" | ", 1)
+            return head + (" | " + parts[1] if len(parts) > 1 else "")
+        return notes
+
     def _mint_person_id(self) -> str:
         """Returns the next free VIS-2026-xxxx ID.
 
@@ -1543,7 +1628,7 @@ class VisitorService:
             fh, fw = face_img.shape[:2]
             if fh > fw * 1.1:
                 refined_app = BodyEmbedder.estimate_clothing_appearance(face_img)
-                if not getattr(req, "appearance", None) or req.appearance in ("Casual Attire", "Walk-in Visitor", "Gray Attire"):
+                if not getattr(req, "appearance", None) or req.appearance in ("Casual Attire", "Walk-in Visitor"):
                     req.appearance = refined_app
 
         # ---------------------------------------------------------------------
@@ -1619,8 +1704,12 @@ class VisitorService:
                 except Exception as e:
                     logger.error("Failed to update visitor face snapshot: %s", str(e))
             if getattr(req, "appearance", None):
-                if not existing_rec.notes or "AI Face Detection" in existing_rec.notes or "Gray Attire" in existing_rec.notes:
-                    existing_rec.notes = f"Appearance: {req.appearance} | Tracker #{req.tracker_id or 'auto'}"
+                # Accept the edge's voted tag while the arrival snapshots are still being refined (first
+                # seconds of the track). Later sends (SLA snapshots, other cameras / lighting) keep the tag.
+                created_ist = to_ist(existing_rec.created_at)
+                refining = created_ist is None or (to_ist(now_utc) - created_ist).total_seconds() <= self.APPEARANCE_REFINE_SECONDS
+                if refining or not existing_rec.notes or "AI Face Detection" in existing_rec.notes:
+                    existing_rec.notes = self._with_appearance(existing_rec.notes, req.appearance, req.tracker_id)
             cutoff_sec = get_waiting_cutoff_seconds()
             if getattr(req, "waiting_seconds", None) is not None:
                 existing_rec.waiting_seconds = max(int(existing_rec.waiting_seconds or 0), int(req.waiting_seconds))
@@ -1962,6 +2051,7 @@ class VisitorService:
                 self.db.add(record)
                 self.db.commit()
                 self.db.refresh(record)
+                self._link_tracker_to_identity(req.tracker_id, req.camera_id, record)
 
                 logger.info(
                     "Visitor RE-IDENTIFIED (Active): %s across cameras (similarity %.3f). Maintained active visit.",
@@ -2048,6 +2138,7 @@ class VisitorService:
             self.db.commit()
             self.db.refresh(new_record)
 
+        self._link_tracker_to_identity(req.tracker_id, req.camera_id, new_record)
         logger.info(
             "New Customer Registered: %s with face snapshot saved to %s.",
             new_person_id,

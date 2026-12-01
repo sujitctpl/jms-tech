@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from app.core.config import settings
 from app.vision.cross_camera_tracker import CrossCameraTracker
+from app.vision.clothing_color import TagVoter
 
 # Indian Standard Time (UTC+05:30)
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -83,6 +84,15 @@ def mask_credentials(url: Any) -> str:
 
 
 EXIT_DEBUG_LOG = os.path.join("logs", "exit_debug_edge.jsonl")
+# Events the backend never received (it was down past the in-memory retry window) are spilled here and
+# replayed once it is reachable again, so a backend restart cannot lose an entry or an exit.
+SPILL_DIR = os.path.join("logs", "pending_events")
+SPILL_MAX_EVENTS = 500
+# An exit send makes the backend run body re-ID against every active visitor; 2.5s timed out ~half the time.
+EXIT_POST_TIMEOUT_S = 25.0
+# Narrow doorway cameras lose sight of walking visitors in 2-4s; 3.5s filters door
+# bounces and gives employee recognition extra time before confirming walk-ins.
+ENTRY_CONFIRM_SECONDS = 3.5
 
 
 def log_exit_debug(event: dict) -> None:
@@ -133,6 +143,9 @@ class DashboardSyncClient:
         self.total_synced_entries = 0
         self.last_error = ""
         self.last_unreachable = False
+        self._dropped = False
+        self._last_replay_check = 0.0
+        self.spill_path = os.path.join(SPILL_DIR, f"{re.sub(r'[^A-Za-z0-9_-]', '_', str(camera_id))}.jsonl")
 
         self.worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
         self.worker_thread.start()
@@ -313,6 +326,7 @@ class DashboardSyncClient:
                 if ok:
                     print(f"[+] Backend reachable again; {event_type} delivered after {attempts} attempts.")
                 return ok, resp
+        self._dropped = True
         log_exit_debug({"stage": "edge_send_dropped", "event": event_type, "attempts": attempts,
                         "waited_s": round(time.time() - started, 1), "error": self.last_error})
         print(f"[!] Dropped {event_type} after {attempts} attempts: backend unreachable for {self._RETRY_MAX_WAIT_S:.0f}s.")
@@ -322,12 +336,61 @@ class DashboardSyncClient:
         ok, _ = self._send_with_retry(event_type, lambda: self._post_json(endpoint, data, timeout=timeout))
         return ok
 
+    def _spill(self, event_type: str, payload: dict) -> None:
+        """Persist an undeliverable event to disk (bounded) for replay."""
+        try:
+            os.makedirs(SPILL_DIR, exist_ok=True)
+            lines = []
+            if os.path.isfile(self.spill_path):
+                with open(self.spill_path, "r", encoding="utf-8") as f:
+                    lines = f.read().splitlines()
+            lines.append(json.dumps({"event": event_type, "payload": payload}, default=str))
+            with open(self.spill_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines[-SPILL_MAX_EVENTS:]) + "\n")
+            log_exit_debug({"stage": "edge_event_spilled", "event": event_type, "pending": min(len(lines), SPILL_MAX_EVENTS)})
+        except Exception as e:
+            print(f"[!] Could not spill {event_type} to disk: {e}")
+
+    def _replay_spilled(self) -> None:
+        """Re-queue spilled events once the backend answers. Runs only from the (idle) worker thread."""
+        if not os.path.isfile(self.spill_path):
+            return
+        try:
+            with open(self.spill_path, "r", encoding="utf-8") as f:
+                lines = f.read().splitlines()
+            os.remove(self.spill_path)
+        except Exception:
+            return
+        requeued = 0
+        for line in lines:
+            try:
+                item = json.loads(line)
+                self.queue.put_nowait((item["event"], item["payload"]))
+                requeued += 1
+            except queue.Full:
+                self._spill(item["event"], item["payload"])
+            except Exception:
+                continue
+        if requeued:
+            print(f"[+] Backend reachable; replaying {requeued} spilled event(s).")
+            log_exit_debug({"stage": "edge_events_replayed", "count": requeued})
+
     def _worker_loop(self) -> None:
+        self._replay_spilled()
         while not self.stop_event.is_set():
             try:
                 event_type, payload = self.queue.get(timeout=0.5)
             except queue.Empty:
+                now = time.time()
+                if now - self._last_replay_check > 20.0:
+                    self._last_replay_check = now
+                    if os.path.isfile(self.spill_path):
+                        # Probe with a cheap heartbeat; only replay if the backend answers.
+                        ok, _ = self._post_json(f"/api/v1/cameras/{self.camera_id}/heartbeat", {}, timeout=2.0)
+                        if ok or self.is_connected:
+                            self._replay_spilled()
                 continue
+            self._dropped = False
 
             if event_type in ("entry", "section_entry"):
                 endpoint = f"/api/v1/cameras/{self.camera_id}/footfall"
@@ -350,7 +413,8 @@ class DashboardSyncClient:
                             pass
             elif event_type == "visitor_zone_update":
                 endpoint = "/api/v1/visitors/update-zone"
-                ok = self._post(endpoint, payload, event_type=event_type)
+                ok = self._post(endpoint, payload, timeout=EXIT_POST_TIMEOUT_S if payload.get("exit_time") else 2.5,
+                                event_type=event_type)
                 if payload.get("exit_time"):
                     log_exit_debug({
                         "stage": "edge_exit_sent",
@@ -382,6 +446,10 @@ class DashboardSyncClient:
             elif event_type == "heartbeat":
                 endpoint = f"/api/v1/cameras/{self.camera_id}/heartbeat"
                 self._post(endpoint, payload)
+
+            if self._dropped and event_type in self._RETRY_EVENTS:
+                self._spill(event_type, payload)
+                self._dropped = False
 
             self.queue.task_done()
 
@@ -1763,15 +1831,15 @@ class VisitorZoneTracker:
         if session:
             dwell_total = max(0.0, now_ts - session.get("first_seen_ts", now_ts))
             has_assigned_pid = bool(session.get("person_id") or self.track_to_pid.get(track_id))
-            if dwell_total < 7.0:
+            if dwell_total < 4.0:
                 if has_assigned_pid or matched_cand_tid:
-                    # Confirmed local visitor who left in under 7s -> premature bounce exit
-                    print(f"[*] Suppressed premature exit for track #{track_id}: dwell {dwell_total:.1f}s < 7.0s threshold.")
-                    log_exit_debug({"stage": "edge_exit_suppressed", "track": track_id, "reason": "dwell_under_7s",
+                    # Confirmed visitor (already past ENTRY_CONFIRM_SECONDS, so real bounces were cancelled
+                    # earlier). Dropping this exit left the record "inside" forever, so it is logged and
+                    # processed as a normal departure.
+                    log_exit_debug({"stage": "edge_exit_short_dwell", "track": track_id,
                                     "dwell_s": round(dwell_total, 1), "person_id": session.get("person_id")})
-                    return
                 else:
-                    # Unregistered tracklet newly assigned on turnaround (< 7s) without a known visitor ID:
+                    # Unregistered tracklet newly assigned on turnaround (< 4s) without a known visitor ID:
                     # forward to backend appearance engine so active showroom visitors who entered earlier can be matched!
                     print(f"[*] Turnaround track #{track_id} (active {dwell_total:.1f}s) crossed exit line. Forwarding to backend appearance matcher.")
                     session = None
@@ -1784,7 +1852,7 @@ class VisitorZoneTracker:
             "matched_other_session": matched_cand_tid, "contradicted_pid": contradicted_pid,
         })
         if session:
-            # Confirmed genuine departure (stayed >= 7.0s): remove session and sync exit
+            # Confirmed genuine departure (stayed >= 4.0s): remove session and sync exit
             self.sessions.pop(tid_str, None)
             if matched_cand_tid:
                 self.sessions.pop(matched_cand_tid, None)
@@ -2286,6 +2354,31 @@ class ZoneManager:
         cp3 = ZoneManager._cross_product(C, D, A)
         cp4 = ZoneManager._cross_product(C, D, B)
         return (cp1 * cp2 <= 0) and (cp3 * cp4 <= 0)
+
+    def is_outside_entry_line(self, pos: Tuple[float, float]) -> Optional[bool]:
+        """True if `pos` (feet point) is on the outside of the entry line (the side people enter from).
+
+        None when there is no usable entry line or the direction is bidirectional ("both"), i.e. the
+        side cannot be determined. Mirrors the crossing logic in `process()`.
+        """
+        el = self.entry_line
+        if not (el and el.get("enabled", True) and "p1" in el and "p2" in el):
+            return None
+        p1, p2 = tuple(el["p1"]), tuple(el["p2"])
+        direction = el.get("direction", "forward")
+        if direction in ("forward", "backward"):
+            cp = self._cross_product(p1, p2, pos)
+            if abs(cp) < 1e-6:
+                return None
+            return cp > 0 if direction == "forward" else cp < 0
+        if direction in ("top_to_bottom", "bottom_to_top"):
+            if abs(p2[0] - p1[0]) < 1e-6:
+                line_y = (p1[1] + p2[1]) * 0.5
+            else:
+                t = (pos[0] - p1[0]) / (p2[0] - p1[0])
+                line_y = p1[1] + t * (p2[1] - p1[1])
+            return pos[1] < line_y if direction == "top_to_bottom" else pos[1] > line_y
+        return None
 
     def process(
         self, tracked_objects: Dict[int, Tuple[float, float, float, float]]
@@ -3414,10 +3507,17 @@ class SpatialTemporalHandoffTracker:
         now_ts: float,
         frame_shape: Tuple[int, int],
         is_staff: bool = False,
+        other_tracks: Optional[Dict[int, Tuple[float, float, float, float]]] = None,
+        newborn_ids: Optional[Set[int]] = None,
     ) -> Optional[dict]:
         """
         Evaluates whether a new track matches a recently lost track using
         Spatial-Temporal walking speed gating + Upper-Torso HSV histogram correlation.
+
+        Ambiguity guard: `other_tracks` are all currently visible tracks and `newborn_ids` the ones that
+        appeared this frame. A coasting candidate is skipped when another visible track could equally be
+        that person (a competing new track within reach, or an established lookalike within 1 m); a missed
+        handoff only costs a fresh identity, a wrong one swaps two people's IDs.
         """
         self.purge_expired(now_ts)
         if not self.coasting_tracks:
@@ -3474,6 +3574,34 @@ class SpatialTemporalHandoffTracker:
             if (new_hist is not None and old_hist is not None) and color_corr < self.match_corr_thresh:
                 continue
 
+            # Ambiguity guard: is another visible track a plausible continuation of this person too?
+            ambiguous_with = None
+            for other_id, ob in (other_tracks or {}).items():
+                if other_id == new_track_id:
+                    continue
+                o_h = max(15.0, ob[3] - ob[1])
+                if abs(o_h - oh) / max(o_h, oh) > 0.35:
+                    continue
+                o_dist_m = math.hypot((ob[0] + ob[2]) * 0.5 - ocx, ob[3] - o_feet_y) / max(1.0, (o_h + oh) * 0.5 / 1.70)
+                if newborn_ids and other_id in newborn_ids:
+                    if o_dist_m <= max_allowed_dist_m:
+                        ambiguous_with = other_id
+                        break
+                elif o_dist_m <= 1.0:
+                    o_hist = extract_upper_torso_histogram(frame, ob)
+                    if o_hist is None or old_hist is None:
+                        continue
+                    try:
+                        if float(cv2.compareHist(o_hist, old_hist, cv2.HISTCMP_CORREL)) >= self.match_corr_thresh:
+                            ambiguous_with = other_id
+                            break
+                    except Exception:
+                        pass
+            if ambiguous_with is not None:
+                print(f"[*] Handoff skipped: track #{new_track_id} vs coasting #{old_tid} is ambiguous "
+                      f"(track #{ambiguous_with} is an equally plausible match).")
+                continue
+
             # Proximity score (closer in distance and time yields higher score)
             prox_score = max(0.0, 1.0 - (dist_m / max_allowed_dist_m))
             combined_score = 0.65 * max(0.0, color_corr) + 0.35 * prox_score
@@ -3482,12 +3610,133 @@ class SpatialTemporalHandoffTracker:
                 best_match_score = combined_score
                 best_match_tid = old_tid
                 best_match_data = sig
+                best_match_meta = (dt, color_corr, dist_m)
 
         if best_match_data is not None and best_match_score >= 0.52:
             matched = self.coasting_tracks.pop(best_match_tid)
+            matched["handoff_dt"] = best_match_meta[0]
+            matched["handoff_color_corr"] = best_match_meta[1]
+            matched["handoff_dist_m"] = best_match_meta[2]
             return matched
 
         return None
+
+
+def transfer_track_handoff_state(
+    old_id: int,
+    new_id: int,
+    matched_cand: dict,
+    current_box: Tuple[float, float, float, float],
+    now_ts: float,
+    is_entrance: bool,
+    track_start_times: Dict[int, float],
+    track_display_aliases: Dict[int, Any],
+    pending_line_crossings: Dict[int, dict],
+    confirmed_visitor_tracks: Set[int],
+    notified_track_ids: Set[int],
+    track_best_snapshots: Dict[int, Dict[str, Any]],
+    zone_manager: Any,
+    visitor_zone_tracker: Any,
+    identity_manager: Any,
+) -> Optional[str]:
+    """Transfer entry status, timers, snapshots, and safe identity across a ByteTrack ID flip.
+
+    Returns the transferred `person_id` (or None if biometric/flicker verification withheld it).
+    """
+    track_start_times[new_id] = float(matched_cand.get("first_seen_ts", now_ts))
+    track_display_aliases[new_id] = matched_cand.get("display_id", matched_cand["track_id"])
+
+    # Preserve pending/confirmed entry status across ID flips so the new track keeps tracking.
+    if old_id in pending_line_crossings:
+        pending_entry = pending_line_crossings.pop(old_id)
+        pending_entry["box"] = current_box
+        pending_line_crossings[new_id] = pending_entry
+
+    if old_id in confirmed_visitor_tracks:
+        confirmed_visitor_tracks.discard(old_id)
+        confirmed_visitor_tracks.add(new_id)
+
+    if old_id in zone_manager.counted_attendance_ids:
+        zone_manager.counted_attendance_ids.discard(old_id)
+        zone_manager.counted_attendance_ids.add(new_id)
+
+    if old_id in notified_track_ids:
+        notified_track_ids.discard(old_id)
+        notified_track_ids.add(new_id)
+
+    if old_id in track_best_snapshots and new_id not in track_best_snapshots:
+        track_best_snapshots[new_id] = track_best_snapshots.pop(old_id)
+
+    m_pid = matched_cand.get("person_id")
+    if m_pid:
+        transferred = False
+        if not is_entrance:
+            transferred = True
+        else:
+            # On entrance cameras, guard against linking unrelated people crossing paths:
+            # allow either biometric face confirmation or a tight ByteTrack flicker (<2s, <=0.8m, strong torso match).
+            track_emb = None
+            if hasattr(identity_manager, "track_embeddings"):
+                track_emb = identity_manager.track_embeddings.get(str(new_id))
+                if track_emb is None:
+                    track_emb = identity_manager.track_embeddings.get(new_id)
+            if track_emb is not None and getattr(identity_manager, "vector_store", None):
+                v_pid, v_sim = identity_manager.vector_store.find_best_visitor_match(
+                    track_emb, similarity_threshold=0.65
+                )
+                if v_pid == m_pid and v_sim >= 0.65:
+                    transferred = True
+            if not transferred:
+                dt = float(matched_cand.get("handoff_dt", 99.0))
+                corr = float(matched_cand.get("handoff_color_corr", 0.0))
+                dist_m = float(matched_cand.get("handoff_dist_m", 99.0))
+                if dt <= 2.0 and corr >= 0.75 and dist_m <= 0.8:
+                    transferred = True
+
+        if transferred:
+            identity_manager.associate_identity(str(new_id), m_pid)
+            zone_manager.set_identity(new_id, m_pid)
+            visitor_zone_tracker.link_track_pid(new_id, m_pid)
+        else:
+            m_pid = None
+
+    old_tid_str, new_tid_str = str(old_id), str(new_id)
+    if old_tid_str in visitor_zone_tracker.sessions and new_tid_str not in visitor_zone_tracker.sessions:
+        sess = visitor_zone_tracker.sessions.pop(old_tid_str)
+        sess["track_id"] = new_id
+        sess["last_seen_ts"] = now_ts
+        if m_pid:
+            sess["person_id"] = m_pid
+        visitor_zone_tracker.sessions[new_tid_str] = sess
+        if old_tid_str in visitor_zone_tracker.last_sync_times:
+            visitor_zone_tracker.last_sync_times[new_tid_str] = visitor_zone_tracker.last_sync_times.pop(old_tid_str)
+    else:
+        cand_max_dwell = max(0.0, now_ts - track_start_times[new_id])
+        w_inherited = min(float(matched_cand.get("waiting_seconds", 0.0)), cand_max_dwell)
+        br_inherited = bool(
+            matched_cand.get("waiting_breach", False)
+            and cand_max_dwell >= visitor_zone_tracker.waiting_cutoff_seconds
+        )
+        if w_inherited > 0.0 or br_inherited:
+            if new_tid_str not in visitor_zone_tracker.sessions:
+                visitor_zone_tracker.sessions[new_tid_str] = {
+                    "track_id": new_id,
+                    "person_id": m_pid,
+                    "first_seen_ts": track_start_times[new_id],
+                    "last_seen_ts": now_ts,
+                    "current_zone": "Main Showroom",
+                    "zone_dwell": dict(matched_cand.get("zone_dwell", {"Main Showroom": 0.0})),
+                    "last_log_ts": now_ts,
+                    "waiting_seconds": w_inherited,
+                    "is_waiting": True,
+                    "waiting_breach": br_inherited,
+                }
+            else:
+                sess = visitor_zone_tracker.sessions[new_tid_str]
+                sess["waiting_seconds"] = max(sess.get("waiting_seconds", 0.0), w_inherited)
+                sess["waiting_breach"] = sess.get("waiting_breach", False) or br_inherited
+
+    return m_pid
 
 
 # ---------------------------------------------------------------------------
@@ -3781,7 +4030,7 @@ def run_local_detector(
     # Employee recognition keeps sim_thresh (0.32) for high recall against enrolled staff
     # Visitor re-identification uses strict 0.55 so distinct customers are minted separate IDs
     visitor_sim_thresh = 0.55
-    visitor_vector_store = PgVectorStoreManager(db=db_session, similarity_threshold=visitor_sim_thresh)
+    visitor_vector_store = PgVectorStoreManager(db=db_session, similarity_threshold=visitor_sim_thresh, only_today=True)
     employee_vector_store = PgVectorStoreManager(db=db_session, similarity_threshold=sim_thresh)
     identity_manager = IdentityRecoveryManager(
         embedder=face_embedder,
@@ -3803,6 +4052,17 @@ def run_local_detector(
             visitor_zone_tracker.link_track_pid(tid_val, p_id_str)
             if tid_val in track_best_snapshots:
                 track_best_snapshots[tid_val]["person_id"] = p_id_str
+        # Register immediately in cross-camera state so interior cameras track this visitor
+        # even if they already stepped out of the entrance camera's narrow field of view.
+        if p_id_str and not str(p_id_str).startswith("PID_"):
+            start_ts = track_start_times.get(tid_val, time.time()) if tid_val is not None else time.time()
+            cross_cam_tracker.get_or_register_visitor(
+                person_id=p_id_str,
+                local_track_id=tid_val if tid_val is not None else 0,
+                local_start_ts=start_ts,
+                camera_channel=camera_channel,
+                now_ts=time.time(),
+            )
 
     sync_client.on_visitor_registered = on_visitor_registered_callback
     employee_recognizer = EmployeeRecognitionManager(
@@ -3838,7 +4098,7 @@ def run_local_detector(
 
             from app.repositories.person_identity_repo import PersonIdentityRepository
             vis_repo = PersonIdentityRepository(db_session)
-            active_vis = vis_repo.get_active_embeddings()
+            active_vis = vis_repo.get_active_embeddings(only_today=True)
             visitor_vector_store.rebuild_from_records(active_vis)
             print(f"[+] Biometric Pipeline: Loaded {len(active_vis)} active visitor face embeddings into index.")
         except Exception as e:
@@ -4102,62 +4362,46 @@ def run_local_detector(
 
             # Record track timestamps for on-screen live dwell timer & multi-cue spatial-temporal recovery
             now_ts = time.time()
+            newborn_ids = {tid for tid in tracked_objects if tid not in track_start_times}
             for obj_id, (bx1, by1, bx2, by2) in tracked_objects.items():
                 if obj_id not in track_start_times:
                     # Check if this new track matches a recently coasting track via Spatial-Temporal & Torso Color Handoff
                     is_staff_candidate = employee_recognizer.is_track_employee(str(obj_id))
-                    matched_cand = handoff_tracker.find_handoff_match(
+                    # A track that first appears OUTSIDE the entry line is a fresh entrant: it cannot be a
+                    # visitor who is already inside, so it must never inherit their ID/session.
+                    spawned_outside = (
+                        is_entrance
+                        and zone_manager.is_outside_entry_line(((bx1 + bx2) * 0.5, by2)) is True
+                    )
+                    matched_cand = None if spawned_outside else handoff_tracker.find_handoff_match(
                         new_track_id=obj_id,
                         box=(bx1, by1, bx2, by2),
                         frame=frame,
                         now_ts=now_ts,
                         frame_shape=(w, h),
                         is_staff=is_staff_candidate,
+                        other_tracks=tracked_objects,
+                        newborn_ids=newborn_ids,
                     )
                     if matched_cand:
-                        # Seamless Multi-Cue Handoff: Restore original start time, person_id, display_id, and waiting timer!
-                        track_start_times[obj_id] = float(matched_cand.get("first_seen_ts", now_ts))
-                        m_pid = matched_cand.get("person_id")
-                        if m_pid:
-                            # At the entrance/exit camera tripwire, NEVER blindly transfer person_id without biometric verification!
-                            # Handing off person_id across tracks at the entrance door risks linking unrelated visitors entering and exiting.
-                            transferred = False
-                            if hasattr(identity_manager, "track_embeddings"):
-                                track_emb = identity_manager.track_embeddings.get(str(obj_id))
-                                if track_emb is None:
-                                    track_emb = identity_manager.track_embeddings.get(obj_id)
-                                if track_emb is not None and hasattr(identity_manager, "vector_store") and identity_manager.vector_store:
-                                    v_pid, v_sim = identity_manager.vector_store.find_best_visitor_match(track_emb, similarity_threshold=0.65)
-                                    if v_pid == m_pid and v_sim >= 0.65:
-                                        identity_manager.associate_identity(str(obj_id), m_pid)
-                                        zone_manager.set_identity(obj_id, m_pid)
-                                        visitor_zone_tracker.link_track_pid(obj_id, m_pid)
-                                        transferred = True
-                            if not transferred:
-                                m_pid = None
-                        track_display_aliases[obj_id] = matched_cand.get("display_id", matched_cand["track_id"])
-                        cand_max_dwell = max(0.0, now_ts - track_start_times[obj_id])
-                        w_inherited = min(float(matched_cand.get("waiting_seconds", 0.0)), cand_max_dwell)
-                        br_inherited = bool(matched_cand.get("waiting_breach", False) and cand_max_dwell >= visitor_zone_tracker.waiting_cutoff_seconds)
-                        if w_inherited > 0.0 or br_inherited:
-                            tid_str = str(obj_id)
-                            if tid_str not in visitor_zone_tracker.sessions:
-                                visitor_zone_tracker.sessions[tid_str] = {
-                                    "track_id": obj_id,
-                                    "person_id": m_pid,
-                                    "first_seen_ts": track_start_times[obj_id],
-                                    "last_seen_ts": now_ts,
-                                    "current_zone": "Main Showroom",
-                                    "zone_dwell": dict(matched_cand.get("zone_dwell", {"Main Showroom": 0.0})),
-                                    "last_log_ts": now_ts,
-                                    "waiting_seconds": w_inherited,
-                                    "is_waiting": True,
-                                    "waiting_breach": br_inherited,
-                                }
-                            else:
-                                sess = visitor_zone_tracker.sessions[tid_str]
-                                sess["waiting_seconds"] = max(sess.get("waiting_seconds", 0.0), w_inherited)
-                                sess["waiting_breach"] = sess.get("waiting_breach", False) or br_inherited
+                        old_tid = matched_cand["track_id"]
+                        m_pid = transfer_track_handoff_state(
+                            old_id=old_tid,
+                            new_id=obj_id,
+                            matched_cand=matched_cand,
+                            current_box=(bx1, by1, bx2, by2),
+                            now_ts=now_ts,
+                            is_entrance=is_entrance,
+                            track_start_times=track_start_times,
+                            track_display_aliases=track_display_aliases,
+                            pending_line_crossings=pending_line_crossings,
+                            confirmed_visitor_tracks=confirmed_visitor_tracks,
+                            notified_track_ids=notified_track_ids,
+                            track_best_snapshots=track_best_snapshots,
+                            zone_manager=zone_manager,
+                            visitor_zone_tracker=visitor_zone_tracker,
+                            identity_manager=identity_manager,
+                        )
                         disp_name = m_pid or f"#{track_display_aliases[obj_id]}"
                         print(f"[*] Seamless Multi-Cue Handoff: Track #{obj_id} reconnected to active visitor {disp_name} (Timer & Waiting unbroken!)")
                     else:
@@ -4203,11 +4447,14 @@ def run_local_detector(
                             punched_employee_ids[emp_id] = now_ts
                             sync_client.send_employee_punch_event(emp_id, event_type="CHECK_IN", confidence=0.95)
                 else:
-                    # Enqueue for identity resolution & 7.0s minimum dwell confirmation
+                    # Enqueue for identity resolution & minimum dwell confirmation
                     if crossed_id not in pending_line_crossings and crossed_id not in confirmed_visitor_tracks:
+                        c_box = tracked_objects.get(crossed_id)
+                        c_crop = extract_visitor_body_crop(get_clean_frame(), c_box) if c_box is not None else None
                         pending_line_crossings[crossed_id] = {
                             "crossed_ts": now_ts,
-                            "box": tracked_objects.get(crossed_id),
+                            "box": c_box,
+                            "crossing_crop": c_crop,
                         }
 
             for exit_id in new_exits:
@@ -4224,16 +4471,16 @@ def run_local_detector(
                     log_exit_debug({"stage": "edge_reverse_crossing", "track": exit_id, "branch": "staff_checkout", "employee": emp_id})
                     continue
 
-                # Case 2: Exited within 7.0s bounce window -> cancel immediately (entry & exit not logged)
+                # Case 2: Exited within ENTRY_CONFIRM_SECONDS bounce window -> cancel immediately (entry & exit not logged)
                 if exit_id in pending_line_crossings:
                     pending_age = now_ts - pending_line_crossings[exit_id].get("crossed_ts", now_ts)
                     pending_line_crossings.pop(exit_id, None)
                     zone_manager.counted_attendance_ids.discard(exit_id)
-                    # No backend delete here: visitor records are only minted after the 7s confirmation
+                    # No backend delete here: visitor records are only minted after ENTRY_CONFIRM_SECONDS
                     # (detect is gated on confirmed_visitor_tracks), so a pending bounce never owns a record.
                     # Any person_id resolved for this track is an EXISTING visitor re-identified by face,
                     # and deleting it would wipe that visitor's record, tags and photos.
-                    print(f"[*] Track #{exit_id} entered and stepped back out within 7s. Cancelled (entry not logged).")
+                    print(f"[*] Track #{exit_id} entered and stepped back out within {ENTRY_CONFIRM_SECONDS:.1f}s. Cancelled (entry not logged).")
                     log_exit_debug({
                         "stage": "edge_reverse_crossing", "track": exit_id, "branch": "bounce_cancelled_pending_entry",
                         "pending_age_s": round(pending_age, 1),
@@ -4298,7 +4545,7 @@ def run_local_detector(
 
                     from app.repositories.person_identity_repo import PersonIdentityRepository
                     vis_repo = PersonIdentityRepository(db_session)
-                    active_vis = vis_repo.get_active_embeddings()
+                    active_vis = vis_repo.get_active_embeddings(only_today=True)
                     visitor_vector_store.rebuild_from_records(active_vis)
                 except Exception:
                     pass
@@ -4606,15 +4853,24 @@ def run_local_detector(
                                                 "portrait": body_crop,
                                                 "conf": float(matched_face["conf"]),
                                                 "box_aspect": ar_curr,
+                                                # Clothing tag voted over the track's portraits, not taken from one frame.
+                                                "tag_voter": TagVoter(),
                                             }
                                             track_best_snapshots[obj_id] = snap_info
+                                            snap_info["tag_voter"].add(body_crop)
                                         else:
                                             is_box_unoccluded = (snap_info.get("box_aspect", 0.5) < 0.30 and ar_curr >= 0.32 and bw_curr >= 50)
+                                            if "tag_voter" not in snap_info:
+                                                # Snapshot state created by another path: seed with its portrait.
+                                                snap_info["tag_voter"] = TagVoter()
+                                                if snap_info.get("portrait") is not None and snap_info["portrait"].size > 0:
+                                                    snap_info["tag_voter"].add(snap_info["portrait"])
                                             if q_score > snap_info["best_score"] or is_box_unoccluded:
                                                 snap_info["best_score"] = max(snap_info["best_score"], q_score)
                                                 snap_info["portrait"] = body_crop
                                                 snap_info["conf"] = float(matched_face["conf"])
                                                 snap_info["box_aspect"] = ar_curr
+                                                snap_info["tag_voter"].add(body_crop)
 
                                         # Only dispatch photo to backend visitor registry if this person crossed the entry line
                                         if obj_id in confirmed_visitor_tracks:
@@ -4638,7 +4894,10 @@ def run_local_detector(
                                             if ret_enc:
                                                 import base64
                                                 b64_crop = base64.b64encode(buf_enc).decode('utf-8')
-                                                clothing_color = estimate_torso_appearance(snap_info["portrait"], (0, 0, snap_info["portrait"].shape[1], snap_info["portrait"].shape[0])) if (snap_info.get("portrait") is not None and snap_info["portrait"].size > 0) else estimate_torso_appearance(get_clean_frame(), (x1, y1, x2, y2))
+                                                voter = snap_info.get("tag_voter")
+                                                clothing_color = voter.best() if voter is not None else None
+                                                if not clothing_color:
+                                                    clothing_color = estimate_torso_appearance(snap_info["portrait"], (0, 0, snap_info["portrait"].shape[1], snap_info["portrait"].shape[0])) if (snap_info.get("portrait") is not None and snap_info["portrait"].size > 0) else estimate_torso_appearance(get_clean_frame(), (x1, y1, x2, y2))
                                                 cur_sec_match = zone_manager.find_section_for_box((x1, y1, x2, y2))
                                                 cur_sec_zone = cur_sec_match[1] if cur_sec_match else "Main Showroom"
                                                 track_emb = identity_manager.track_embeddings.get(str(obj_id))
@@ -5129,10 +5388,10 @@ def run_local_detector(
                             sync_client.send_employee_punch_event(emp_id, event_type="CHECK_IN", confidence=0.95)
                     continue
 
-                # Check B: Has the person sustained presence for >= 7.0s? (Filtered bounce if exited < 7s)
+                # Check B: Has the person sustained presence for >= ENTRY_CONFIRM_SECONDS? (Filtered bounce if exited sooner)
                 elapsed = now_ts - cdata["crossed_ts"]
-                if elapsed >= 7.0:
-                    # Person crossed entry line and sustained presence for >= 7s -> Confirmed VISITOR!
+                if elapsed >= ENTRY_CONFIRM_SECONDS:
+                    # Person crossed entry line and did not bounce back out -> Confirmed VISITOR!
                     pending_line_crossings.pop(cid, None)
                     pid = identity_manager.get_person_id(cid)
                     log_exit_debug({
@@ -5142,17 +5401,27 @@ def run_local_detector(
                     })
                     zone_manager.record_visitor_entry(cid, pid)
                     confirmed_visitor_tracks.add(cid)
+                    if pid and not str(pid).startswith("PID_"):
+                        cross_cam_tracker.get_or_register_visitor(
+                            person_id=pid,
+                            local_track_id=cid,
+                            local_start_ts=track_start_times.get(cid, cdata.get("crossed_ts", now_ts)),
+                            camera_channel=camera_channel,
+                            now_ts=now_ts,
+                        )
                     pid_desc = f" (PID: {pid})" if pid else " (PID: Unresolved)"
-                    print(f"[--> VISITOR ENTRY DETECTED] Customer #{cid}{pid_desc} sustained presence for >= 7s! Confirmed Footfall: {zone_manager.attendance_total}")
+                    print(f"[--> VISITOR ENTRY DETECTED] Customer #{cid}{pid_desc} sustained presence for >= {ENTRY_CONFIRM_SECONDS:.1f}s! Confirmed Footfall: {zone_manager.attendance_total}")
                     sync_client.send_entry_event(tracker_id=str(cid), confidence=0.94, person_id=pid)
 
                     # Extract best full-body portrait snapshot to send to visitor registry
                     snap_info = track_best_snapshots.get(cid)
                     port_img = snap_info.get("portrait") if snap_info else None
                     if port_img is None:
-                        c_box = tracked_objects.get(cid, cdata.get("box"))
+                        c_box = tracked_objects.get(cid)
                         if c_box is not None:
                             port_img = extract_visitor_body_crop(get_clean_frame(), c_box)
+                        else:
+                            port_img = cdata.get("crossing_crop")
 
                     b64_v = None
                     if port_img is not None and port_img.size > 0:
