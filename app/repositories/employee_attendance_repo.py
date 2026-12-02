@@ -7,6 +7,8 @@ from app.core.logging import logger
 from app.db.models.employee import Employee
 from app.db.models.employee_attendance import EmployeeAttendanceLog, EmployeeDailyAttendance
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
 
 def ensure_tz_aware(dt: Optional[datetime]) -> Optional[datetime]:
     if dt is None:
@@ -38,7 +40,8 @@ class EmployeeAttendanceRepository:
         """
         now = event_time or timestamp or datetime.now(timezone.utc)
         now = ensure_tz_aware(now)
-        today = now.date()
+        now_ist = now.astimezone(IST)
+        today = now_ist.date()
 
         # Resolve employee instance if employee_id string or UUID provided
         emp_obj = None
@@ -59,10 +62,13 @@ class EmployeeAttendanceRepository:
         if not emp_obj:
             raise ValueError(f"Could not resolve employee from identifier: {target}")
 
-        # 1. Debounce check: prevent duplicate logs within debounce_seconds
+        # 1. Debounce check: prevent duplicate logs of the same event_type within debounce_seconds
         recent_logs = (
             self.db.query(EmployeeAttendanceLog)
-            .filter(EmployeeAttendanceLog.employee_id == emp_obj.id)
+            .filter(
+                EmployeeAttendanceLog.employee_id == emp_obj.id,
+                EmployeeAttendanceLog.event_type == event_type,
+            )
             .order_by(desc(EmployeeAttendanceLog.timestamp))
             .limit(10)
             .all()
@@ -104,15 +110,45 @@ class EmployeeAttendanceRepository:
             else 15
         )
 
-        shift_start_dt = datetime.combine(today, shift_start, tzinfo=now.tzinfo)
-        shift_end_dt = datetime.combine(today, shift_end, tzinfo=now.tzinfo)
+        shift_start_dt = datetime.combine(today, shift_start, tzinfo=IST)
+        shift_end_dt = datetime.combine(today, shift_end, tzinfo=IST)
         late_cutoff = shift_start_dt + timedelta(minutes=late_grace)
         early_cutoff = shift_end_dt - timedelta(minutes=early_grace)
 
-        if not daily or daily.first_check_in is None:
+        if event_type == "CHECK_OUT" and (not daily or daily.first_check_in is None):
+            # Checkout recorded without a prior check-in today
+            is_early = now_ist < early_cutoff
+            early_mins = round(max(0.0, (shift_end_dt - now_ist).total_seconds() / 60.0), 1) if is_early else 0.0
+            if not daily:
+                daily = EmployeeDailyAttendance(
+                    employee_id=emp_obj.id,
+                    date=today,
+                    first_check_in=None,
+                    last_check_out=now,
+                    total_work_hours=0.0,
+                    is_late=False,
+                    late_minutes=0.0,
+                    is_early_departure=is_early,
+                    early_departure_minutes=early_mins,
+                    status="PRESENT",
+                )
+            else:
+                daily.last_check_out = now
+                daily.is_early_departure = is_early
+                daily.early_departure_minutes = early_mins
+                if daily.status == "ABSENT":
+                    daily.status = "PRESENT"
+            self.db.add(daily)
+            logger.info(
+                "Recorded checkout (without prior check-in) for employee %s (%s) at %s",
+                emp_obj.employee_id,
+                emp_obj.name,
+                now.isoformat(),
+            )
+        elif not daily or daily.first_check_in is None:
             # First sighting of the day -> Check-In
-            is_late = now > late_cutoff
-            late_mins = max(0.0, (now - shift_start_dt).total_seconds() / 60.0) if is_late else 0.0
+            is_late = now_ist > late_cutoff
+            late_mins = max(0.0, (now_ist - shift_start_dt).total_seconds() / 60.0) if is_late else 0.0
             status = "LATE" if is_late else "PRESENT"
 
             if not daily:
@@ -153,10 +189,10 @@ class EmployeeAttendanceRepository:
                 daily.total_work_hours = round(max(0.0, work_seconds / 3600.0), 2)
 
                 # Check Early Departure
-                if now < early_cutoff:
+                if now_ist < early_cutoff:
                     daily.is_early_departure = True
                     daily.early_departure_minutes = round(
-                        max(0.0, (shift_end_dt - now).total_seconds() / 60.0), 1
+                        max(0.0, (shift_end_dt - now_ist).total_seconds() / 60.0), 1
                     )
                 else:
                     daily.is_early_departure = False
@@ -264,7 +300,7 @@ class EmployeeAttendanceRepository:
         open_seg: Optional[dict] = None
         for lg in logs:
             ts = ensure_tz_aware(lg.timestamp)
-            if ts.date() != target_date:
+            if ts.astimezone(IST).date() != target_date:
                 continue
             if lg.event_type == "CHECK_IN":
                 # Back-to-back check-ins: the earlier visit never recorded an exit.
@@ -317,3 +353,84 @@ class EmployeeAttendanceRepository:
             self.db.commit()
             logger.info("Marked %d employees ABSENT for date %s", absent_count, target_date.isoformat())
         return absent_count
+
+    def override_daily_attendance(
+        self,
+        employee_id: str,
+        target_date: date,
+        status: str,
+        first_check_in: Optional[datetime] = None,
+        last_check_out: Optional[datetime] = None,
+    ) -> EmployeeDailyAttendance:
+        """Manually overrides an employee's daily attendance status and timestamps."""
+        emp_obj = self.db.query(Employee).filter(Employee.employee_id == employee_id).first()
+        if not emp_obj:
+            raise ValueError(f"Employee '{employee_id}' not found.")
+
+        normalized_status = status.strip().upper()
+        daily = (
+            self.db.query(EmployeeDailyAttendance)
+            .filter(
+                EmployeeDailyAttendance.employee_id == emp_obj.id,
+                EmployeeDailyAttendance.date == target_date,
+            )
+            .first()
+        )
+        if not daily:
+            daily = EmployeeDailyAttendance(
+                employee_id=emp_obj.id,
+                date=target_date,
+                status=normalized_status,
+            )
+
+        daily.status = normalized_status
+
+        if normalized_status in ("ABSENT", "ON_LEAVE"):
+            daily.first_check_in = None
+            daily.last_check_out = None
+            daily.total_work_hours = 0.0
+            daily.is_late = False
+            daily.late_minutes = 0.0
+            daily.is_early_departure = False
+            daily.early_departure_minutes = 0.0
+
+            # Clear that day's punch/sighting logs so a subsequent camera check-in starts fresh
+            window_start = datetime.combine(target_date, time.min, tzinfo=timezone.utc) - timedelta(days=1)
+            window_end = window_start + timedelta(days=3)
+            day_logs = (
+                self.db.query(EmployeeAttendanceLog)
+                .filter(
+                    EmployeeAttendanceLog.employee_id == emp_obj.id,
+                    EmployeeAttendanceLog.timestamp >= window_start,
+                    EmployeeAttendanceLog.timestamp < window_end,
+                )
+                .all()
+            )
+            for lg in day_logs:
+                ts = ensure_tz_aware(lg.timestamp)
+                if ts and ts.astimezone(IST).date() == target_date:
+                    self.db.delete(lg)
+        else:
+            if first_check_in is not None:
+                daily.first_check_in = ensure_tz_aware(first_check_in)
+            daily.last_check_out = ensure_tz_aware(last_check_out) if last_check_out is not None else None
+            daily.is_late = normalized_status == "LATE"
+
+            first_in = ensure_tz_aware(daily.first_check_in)
+            if not daily.is_late:
+                daily.late_minutes = 0.0
+            elif first_in:
+                shift_start = emp_obj.shift_start_time or time(9, 30)
+                local_in = first_in.astimezone(IST)
+                shift_start_dt = datetime.combine(target_date, shift_start, tzinfo=IST)
+                daily.late_minutes = round(max(0.0, (local_in - shift_start_dt).total_seconds() / 60.0), 1)
+            last_out = ensure_tz_aware(daily.last_check_out)
+            if first_in and last_out and last_out >= first_in:
+                daily.total_work_hours = round((last_out - first_in).total_seconds() / 3600.0, 2)
+            elif not first_in:
+                daily.total_work_hours = 0.0
+
+        self.db.add(daily)
+        self.db.commit()
+        self.db.refresh(daily)
+        return daily

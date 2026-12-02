@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { AddEmployeeModal } from '../modals/AddEmployeeModal';
 import { AddEmployeePhotosModal } from '../modals/AddEmployeePhotosModal';
+import { formatLateDuration } from '../../utils/formatters';
 
 export const AttendanceView: React.FC = () => {
   const { user } = useAuth();
@@ -100,7 +101,13 @@ export const AttendanceView: React.FC = () => {
   const handleSaveEdit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingRecord) return;
-    markAttendance(editingRecord.id, editStatus, editCheckIn, editCheckOut || undefined);
+    const isCleared = editStatus === 'Absent' || editStatus === 'On Leave';
+    markAttendance(
+      editingRecord.id,
+      editStatus,
+      isCleared ? undefined : editCheckIn,
+      isCleared ? undefined : (editCheckOut || undefined)
+    );
     setEditingRecord(null);
   };
 
@@ -555,11 +562,21 @@ export const AttendanceView: React.FC = () => {
                     ) : (
                       <>
                         <td className="py-3 px-3 font-mono font-medium text-slate-700">{rec.checkInTime || '—'}</td>
-                        <td className="py-3 px-3 font-mono font-medium text-slate-700">{rec.checkOutTime || 'On Duty'}</td>
+                        <td className="py-3 px-3 font-mono font-medium text-slate-700">
+                          {rec.checkOutTime || (rec.status === 'Absent' || rec.status === 'On Leave' || !rec.checkInTime ? '—' : 'On Duty')}
+                        </td>
                       </>
                     )}
                     <td className="py-3 px-3 font-mono text-slate-700">
-                      <div className="font-bold text-slate-900">{rec.workHours ? `${rec.workHours}h` : '0h'}</div>
+                      <div className="font-bold text-slate-900">
+                        {(() => {
+                          if (!rec.workHours || rec.workHours <= 0) return '0h 00m';
+                          const totalMinutes = Math.round(rec.workHours * 60);
+                          const h = Math.floor(totalMinutes / 60);
+                          const m = totalMinutes % 60;
+                          return `${h}h ${String(m).padStart(2, '0')}m`;
+                        })()}
+                      </div>
                       {(() => {
                         const empKey = rec.employeeId?.toUpperCase();
                         const empNameLower = rec.employeeName?.toLowerCase();
@@ -580,30 +597,36 @@ export const AttendanceView: React.FC = () => {
                     </td>
                     <td className="py-3 px-3 text-[11px] text-slate-500">{rec.method}</td>
                     <td className="py-3 px-3">
-                      <span
-                        className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold inline-flex items-center gap-1.5 border shadow-2xs ${
-                          isPresent
-                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                            : isLate
-                            ? 'bg-amber-50 text-amber-800 border-amber-200'
-                            : isOnLeave
-                            ? 'bg-blue-50 text-blue-800 border-blue-200'
-                            : 'bg-rose-50 text-rose-800 border-rose-200'
-                        }`}
-                      >
-                        <span
-                          className={`w-1.5 h-1.5 rounded-full ${
-                            isPresent
-                              ? 'bg-emerald-500'
-                              : isLate
-                              ? 'bg-amber-500'
-                              : isOnLeave
-                              ? 'bg-blue-500'
-                              : 'bg-rose-500'
-                          }`}
-                        />
-                        {rec.status}
-                      </span>
+                      {(() => {
+                        const lateText = isLate ? formatLateDuration(rec.lateMinutes) : null;
+                        return (
+                          <span
+                            title={lateText ? `Late by ${lateText}` : undefined}
+                            className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold inline-flex items-center gap-1.5 border shadow-2xs whitespace-nowrap ${
+                              isPresent
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : isLate
+                                ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                : isOnLeave
+                                ? 'bg-blue-50 text-blue-800 border-blue-200'
+                                : 'bg-rose-50 text-rose-800 border-rose-200'
+                            }`}
+                          >
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full ${
+                                isPresent
+                                  ? 'bg-emerald-500'
+                                  : isLate
+                                  ? 'bg-amber-500'
+                                  : isOnLeave
+                                  ? 'bg-blue-500'
+                                  : 'bg-rose-500'
+                              }`}
+                            />
+                            {lateText ? `Late (${lateText})` : rec.status}
+                          </span>
+                        );
+                      })()}
                     </td>
                     <td className="py-3 px-4 text-right">
                       <div className="flex items-center justify-end gap-1.5">
@@ -675,31 +698,35 @@ export const AttendanceView: React.FC = () => {
                 </select>
               </div>
 
-              <div>
-                <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1">
-                  Check-in Time
-                </label>
-                <input
-                  type="text"
-                  value={editCheckIn}
-                  onChange={(e) => setEditCheckIn(e.target.value)}
-                  placeholder="e.g. 09:22 AM"
-                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:border-blue-600 outline-none"
-                />
-              </div>
+              {editStatus !== 'Absent' && editStatus !== 'On Leave' && (
+                <>
+                  <div>
+                    <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1">
+                      Check-in Time
+                    </label>
+                    <input
+                      type="text"
+                      value={editCheckIn}
+                      onChange={(e) => setEditCheckIn(e.target.value)}
+                      placeholder="e.g. 09:22 AM"
+                      className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:border-blue-600 outline-none"
+                    />
+                  </div>
 
-              <div>
-                <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1">
-                  Check-out Time
-                </label>
-                <input
-                  type="text"
-                  value={editCheckOut}
-                  onChange={(e) => setEditCheckOut(e.target.value)}
-                  placeholder="e.g. 07:30 PM (or leave blank if on duty)"
-                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:border-blue-600 outline-none"
-                />
-              </div>
+                  <div>
+                    <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1">
+                      Check-out Time
+                    </label>
+                    <input
+                      type="text"
+                      value={editCheckOut}
+                      onChange={(e) => setEditCheckOut(e.target.value)}
+                      placeholder="e.g. 07:30 PM (or leave blank if on duty)"
+                      className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:border-blue-600 outline-none"
+                    />
+                  </div>
+                </>
+              )}
 
               <div className="flex gap-2 pt-2">
                 <button

@@ -71,6 +71,9 @@ export interface CameraChannelConfig {
   min_feet_y?: number;
   allow_standalone_faces?: boolean;
   is_active?: boolean;
+  is_entrance?: boolean;
+  is_exit?: boolean;
+  exit_zone?: [number, number, number, number];
   entry_line?: {
     enabled: boolean;
     p1: [number, number];

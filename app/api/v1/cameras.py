@@ -192,6 +192,10 @@ def save_camera_config(
                         cam_dict["min_feet_y"] = source_template["min_feet_y"]
                     if not cam_dict.get("camera_id") and "camera_id" in source_template:
                         cam_dict["camera_id"] = source_template["camera_id"]
+                    if "is_exit" not in cam_dict and "is_exit" in source_template:
+                        cam_dict["is_exit"] = source_template["is_exit"]
+                    if ("exit_zone" not in cam_dict or not cam_dict.get("exit_zone")) and "exit_zone" in source_template:
+                        cam_dict["exit_zone"] = source_template["exit_zone"]
                 
                 # Channel-specific hardcoded fallbacks
                 if ch in CHANNEL_CALIBRATIONS:

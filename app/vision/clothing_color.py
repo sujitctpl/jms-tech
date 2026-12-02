@@ -511,7 +511,7 @@ def _sleeve_length(torso: Optional[PartColor], forearms: list, A: np.ndarray, B:
 # Small LRU so the tag, the matcher and the vetoes don't re-run pose on the same crop.
 _CACHE: "OrderedDict[bytes, ClothingDescriptor]" = OrderedDict()
 _CACHE_LOCK = threading.Lock()
-_CACHE_SIZE = 128
+_CACHE_SIZE = 512  # entry photos of a busy day are re-described on every exit and re-entry check
 
 
 def describe(crop: Optional[np.ndarray]) -> ClothingDescriptor:

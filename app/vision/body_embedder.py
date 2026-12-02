@@ -1,5 +1,8 @@
+import hashlib
 import os
-from typing import Optional, Tuple
+import threading
+from collections import OrderedDict
+from typing import Callable, Optional, Tuple
 import cv2
 import numpy as np
 from app.core.logging import logger
@@ -10,11 +13,87 @@ except ImportError:
     ort = None
 
 
+# Content-addressed LRU for per-crop results (body Re-ID embedding, reliable face embedding).
+# Exit matching and re-entry checks score every candidate's unchanging entry photo on each call;
+# keyed by the pixels, a repeat costs a ~0.5 ms hash instead of a model run, and can never go stale.
+_MEMO: "OrderedDict[tuple, Optional[np.ndarray]]" = OrderedDict()
+_MEMO_LOCK = threading.Lock()
+_MEMO_SIZE = 2048  # ~2 KB per 512-dim vector
+_MISS = object()
+
+
+def _crop_key(img: np.ndarray) -> bytes:
+    return hashlib.blake2b(np.ascontiguousarray(img).tobytes(), digest_size=16,
+                           person=str(img.shape).encode()[:16]).digest()
+
+
+def _memo(kind: str, img: np.ndarray, compute: Callable[[], Optional[np.ndarray]]) -> Optional[np.ndarray]:
+    key = (kind, _crop_key(img))
+    with _MEMO_LOCK:
+        hit = _MEMO.get(key, _MISS)
+        if hit is not _MISS:
+            _MEMO.move_to_end(key)
+            return None if hit is None else hit.copy()
+    value = compute()
+    with _MEMO_LOCK:
+        _MEMO[key] = None if value is None else np.array(value, dtype=np.float32, copy=True)
+        while len(_MEMO) > _MEMO_SIZE:
+            _MEMO.popitem(last=False)
+    return value
+
+
 class BodyEmbedder:
     """
     OSNet (Omni-Scale Network) Person Re-Identification embedding extraction engine
     with Dual-Part (Upper Torso + Lower Legs) 3D Color Histogram Verification.
     """
+
+    # Embedding space identifier. Vectors from different models are both 512-dim but not comparable.
+    model_name: str = "osnet"
+
+    # One embedder is shared by all request threads (see get_shared_body_embedder), so the veto
+    # reason of the latest verify_appearance call is kept per thread.
+    _tls = threading.local()
+
+    @property
+    def last_veto(self) -> Optional[str]:
+        return getattr(self._tls, "last_veto", None)
+
+    @last_veto.setter
+    def last_veto(self, value: Optional[str]) -> None:
+        self._tls.last_veto = value
+
+    def _reliable_face_embedding(self, crop: Optional[np.ndarray]) -> Optional[np.ndarray]:
+        """ArcFace embedding of a near-frontal, large-enough face (eye distance >= 16 px, face width
+        >= 42 px) in a person crop, else None. Used by the face-conflict veto. Cached per crop."""
+        if crop is None or crop.size == 0:
+            return None
+
+        def compute():
+            from app.vision.face_embedder import get_shared_face_embedder
+            fe = get_shared_face_embedder()
+            f, lms, raw = fe.detect_and_crop_face(crop)
+            if f is None or f.size == 0 or not lms:
+                return None
+            if abs(lms[1][0] - lms[0][0]) < 16 or f.shape[1] < 42:
+                return None
+            return fe.extract_embedding(f, lms, full_image=crop, raw_landmarks=raw)
+
+        return _memo("face", crop, compute)
+
+    def face_conflict(self, crop1: Optional[np.ndarray], crop2: Optional[np.ndarray]) -> Optional[float]:
+        """Face similarity when both crops show a reliable face, else None."""
+        try:
+            e1 = self._reliable_face_embedding(crop1)
+            if e1 is None:
+                return None
+            e2 = self._reliable_face_embedding(crop2)
+            if e2 is None:
+                return None
+            from app.vision.face_embedder import FaceEmbedder
+            return float(FaceEmbedder.compute_similarity(e1, e2))
+        except Exception:
+            return None
 
     def __init__(self, model_path: Optional[str] = None):
         default_ain = os.path.join("models", "osnet_ain_x1_0_msmt17.onnx")
@@ -75,8 +154,14 @@ class BodyEmbedder:
     def extract_embedding(self, body_crop: np.ndarray) -> Optional[np.ndarray]:
         """
         Extracts a 512-dim L2-normalized ReID embedding vector from a full-body person image crop.
-        Accepts BGR image (OpenCV format).
+        Accepts BGR image (OpenCV format). Cached by crop content (see _memo).
         """
+        if body_crop is None or not isinstance(body_crop, np.ndarray) or body_crop.size == 0:
+            return None
+        tag = getattr(self, "_cache_tag", None) or f"{self.model_name}:{getattr(self, 'model_path', '')}"
+        return _memo(f"body:{tag}", body_crop, lambda: self._extract_embedding_uncached(body_crop))
+
+    def _extract_embedding_uncached(self, body_crop: np.ndarray) -> Optional[np.ndarray]:
         body_crop = self.unpad_canvas(body_crop)
         if self.session is None or body_crop is None or body_crop.size == 0:
             return None
@@ -343,27 +428,11 @@ class BodyEmbedder:
         # Biometric Face Conflict Veto: only if BOTH crops have a detectable, high-quality near-frontal face
         # (eye distance >= 16px). Extreme profile / back-of-head angles produce false low similarities and must not veto appearance!
         if crop1 is not None and crop2 is not None:
-            try:
-                from app.vision.face_embedder import FaceEmbedder
-                fe = getattr(self, "_cached_face_embedder", None)
-                if fe is None:
-                    fe = FaceEmbedder()
-                    self._cached_face_embedder = fe
-                f1, l1, r1 = fe.detect_and_crop_face(crop1)
-                f2, l2, r2 = fe.detect_and_crop_face(crop2)
-                if f1 is not None and f2 is not None and f1.size > 0 and f2.size > 0 and l1 and l2:
-                    eye_d1 = abs(l1[1][0] - l1[0][0])
-                    eye_d2 = abs(l2[1][0] - l2[0][0])
-                    if eye_d1 >= 16 and eye_d2 >= 16 and f1.shape[1] >= 42 and f2.shape[1] >= 42:
-                        e1 = fe.extract_embedding(f1, l1, full_image=crop1, raw_landmarks=r1)
-                        e2 = fe.extract_embedding(f2, l2, full_image=crop2, raw_landmarks=r2)
-                        f_sim = FaceEmbedder.compute_similarity(e1, e2)
-                        if f_sim < 0.40:
-                            logger.warning("Biometric face conflict in verify_appearance (sim=%.3f < 0.40). Rejecting appearance match.", f_sim)
-                            self.last_veto = f"face_conflict(sim={f_sim:.2f})"
-                            return reid_sim, 0.0, float(reid_sim * 0.15), False
-            except Exception:
-                pass
+            f_sim = self.face_conflict(crop1, crop2)
+            if f_sim is not None and f_sim < 0.40:
+                logger.warning("Biometric face conflict in verify_appearance (sim=%.3f < 0.40). Rejecting appearance match.", f_sim)
+                self.last_veto = f"face_conflict(sim={f_sim:.2f})"
+                return reid_sim, 0.0, float(reid_sim * 0.15), False
 
         if crop1 is None or crop2 is None:
             # Embedding-only comparison: no clothing evidence, never enough on its own.

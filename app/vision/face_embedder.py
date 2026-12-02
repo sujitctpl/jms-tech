@@ -475,3 +475,18 @@ class FaceEmbedder:
             return 0.0
         return float(np.dot(e1.flatten(), e2.flatten()))
 
+
+
+_SHARED_FACE_LOCK = __import__("threading").Lock()
+_SHARED_FACE: Optional[FaceEmbedder] = None
+
+
+def get_shared_face_embedder() -> FaceEmbedder:
+    """Process-wide FaceEmbedder with default settings (loading ArcFace takes ~300 ms).
+    Request-scoped services must use this instead of constructing their own."""
+    global _SHARED_FACE
+    if _SHARED_FACE is None:
+        with _SHARED_FACE_LOCK:
+            if _SHARED_FACE is None:
+                _SHARED_FACE = FaceEmbedder()
+    return _SHARED_FACE

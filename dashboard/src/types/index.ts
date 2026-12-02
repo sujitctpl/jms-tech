@@ -86,6 +86,7 @@ export interface AttendanceRecord {
   /** Every in/out pair for the day; null = not recorded (shown as MISSING for exits). */
   segments?: { checkIn: string | null; checkOut: string | null }[];
   status: AttendanceStatus;
+  lateMinutes?: number;
   workHours: number;
   method: 'Biometric' | 'CCTV AI Check-in' | 'Manual Override';
 }

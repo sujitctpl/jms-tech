@@ -42,6 +42,29 @@ class Settings(BaseSettings):
 
     # Face Embedding & Identity Recovery Settings
     ARCFACE_MODEL_PATH: str = "models/w600k_r50.onnx"
+    # Body Re-ID Model Switch: "osnet" (default) or "vit_b16" (CLIP-ReID GPU)
+    BODY_REID_MODEL_TYPE: str = "osnet"
+    VIT_REID_MODEL_PATH: str = "models/clip_reid_vit_b16.onnx"
+    VIT_REID_NORM_MODE: str = "clip"  # "clip" or "imagenet"
+    # CLIP-ReID scores strangers high on this camera. Main Gate pairs, 2026-12-02 (imagenet norm, best of
+    # clip/imagenet/clipreid): same person 0.823-0.922, different people up to 0.858 (0.78 let two wrong
+    # exits through at 0.82). 0.86 rejects every labelled stranger pair. Recalibrate with
+    # scripts/calibrate_body_reid.py whenever the model, norm mode or camera changes.
+    VIT_REID_MATCH_THRESHOLD: float = 0.86
+    # Exit review band (ViT only): below the threshold, same-person and stranger scores overlap (2026-12-02
+    # 12:31, true match VIS-2026-1043 at reid 0.804 vs a stranger at 0.803), so a band match is recorded only
+    # when clothing agrees strongly AND the candidate clearly leads every other visitor, and is ALWAYS
+    # flagged "Needs Review" for staff to confirm or undo.
+    VIT_REVIEW_REID_MIN: float = 0.78
+    VIT_REVIEW_CLOTH_MIN: float = 0.80
+    VIT_REVIEW_MARGIN: float = 0.06  # lead over every plausible rival's Re-ID
+    # A rival only counts when it is a plausible alternative: no veto and clothing >= this. 12:40 exit of
+    # VIS-2026-1048 (reid 0.815, cloth 0.935) was blocked by a grey-tee visitor at reid 0.78 but cloth 0.43.
+    VIT_REVIEW_RIVAL_CLOTH_MIN: float = 0.60
+    # Exit tie between two open records: if their ENTRY photos match each other at least this well, they are
+    # one person registered twice; the newer visit departs, flagged "possible duplicate" for staff to merge.
+    # 0.86 = no stranger pair reached it in the 2026-12-02 calibration (max 0.858).
+    EXIT_DUPLICATE_REID_MIN: float = 0.86
     # Pose model that locates torso/legs for clothing colour tags and exit appearance matching.
     # Auto-downloaded on first use if missing; without it a fixed torso box is used (less accurate).
     CLOTHING_POSE_MODEL_PATH: str = "models/yolo11n-pose.pt"
@@ -50,6 +73,17 @@ class Settings(BaseSettings):
     # Same-day re-entry by body only (face not visible) onto a visitor who already departed.
     REENTRY_BODY_REID_MIN: float = 0.74
     REENTRY_BODY_MARGIN: float = 0.04  # winner must beat every other scored visitor's Re-ID by this much
+    # Quick return through the door: when the entering person is a full appearance match to a visitor's EXIT
+    # photo taken at most this long ago, rivals that are not appearance matches themselves no longer block
+    # it on the margin (2026-12-02 13:59: VIS-2026-1091 was 1071 back after 20 s, exit photo reid 0.863,
+    # a non-matching stranger 0.826). In that day's data, high-scoring strangers only came 25+ min later.
+    RECENT_REENTRY_WINDOW_S: float = 600.0
+    # Body re-entry onto a record still OPEN (its exit was never seen). Stricter than a departed record:
+    # merging two different people corrupts both visits. Without it, a missed exit makes the next entry a
+    # duplicate ID (2026-12-02: VIS-2026-1041 / 1050; entry photos matched each other at reid 0.90).
+    OPEN_REENTRY_REID_MIN: float = 0.86
+    OPEN_REENTRY_CLOTH_MIN: float = 0.80
+    OPEN_REENTRY_MIN_ABSENCE_S: float = 60.0  # record unseen at least this long (else the person is still inside)
     # Body-matched exits scoring below this are flagged "Needs Review" for staff to confirm or undo.
     # Labelled Main Gate pairs: of the accepted matches, 1 of 9 scoring >= 0.85 was wrong vs 9 of 25 below it.
     EXIT_CONFIDENT_SCORE: float = 0.85

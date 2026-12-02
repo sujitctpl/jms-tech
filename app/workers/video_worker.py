@@ -20,6 +20,30 @@ from app.vision.stream_reader import StreamReader
 from app.vision.tracker import PersonTracker
 
 
+def _resolve_is_exit_camera(
+    camera_id: uuid.UUID,
+    entry_line_config: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Checks whether the given camera is configured as an exit camera in config or camera_config.json."""
+    if isinstance(entry_line_config, dict) and entry_line_config.get("is_exit"):
+        return True
+    config_path = "camera_config.json"
+    if os.path.exists(config_path):
+        try:
+            import json
+            with open(config_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            cams = data.get("cameras", {})
+            if isinstance(cams, dict):
+                cam_id_str = str(camera_id)
+                for cam_cfg in cams.values():
+                    if isinstance(cam_cfg, dict) and str(cam_cfg.get("camera_id", "")) == cam_id_str:
+                        return bool(cam_cfg.get("is_exit", False))
+        except Exception:
+            pass
+    return False
+
+
 class VideoWorker(threading.Thread):
     """
     Background worker thread running video stream ingestion, person tracking,
@@ -78,6 +102,7 @@ class VideoWorker(threading.Thread):
         tracker = PersonTracker()
         entry_counter = EntryLineCounter(self.entry_line_config)
         persistent_tracker = PersistentCameraTracker(ttl_seconds=5.0)
+        is_exit_camera = _resolve_is_exit_camera(self.camera_id, self.entry_line_config)
 
         # Persistent Identity Recovery & pgvector Similarity Search (14-Day Retention)
         from datetime import datetime, timezone
@@ -262,13 +287,21 @@ class VideoWorker(threading.Thread):
                                 )
                                 if emp_match:
                                     emp_id, emp_conf = emp_match
+                                    punch_type = "CHECK_OUT" if is_exit_camera else "CHECK_IN"
                                     try:
                                         emp_attendance_repo.record_attendance_event(
                                             employee_id=emp_id,
                                             camera_id=self.camera_id,
-                                            event_type="CHECK_IN",
+                                            event_type=punch_type,
                                             confidence=emp_conf,
                                         )
+                                        if is_exit_camera:
+                                            logger.info(
+                                                "Staff member %s auto-checked out on exit camera %s (conf=%.2f)",
+                                                emp_id,
+                                                self.camera_id,
+                                                emp_conf,
+                                            )
                                     except Exception as ex:
                                         logger.error("Failed to record employee punch for %s: %s", emp_id, str(ex))
                                 else:

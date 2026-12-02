@@ -224,9 +224,10 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           if (isMounted && data.records && Array.isArray(data.records)) {
             const todayStr = new Date().toISOString().split('T')[0];
             const mapped: AttendanceRecord[] = data.records.map((r: any, idx: number) => {
-              // Employee has checked out only if last_check_out exists and is distinct from first_check_in
-              const isSameAsCheckIn = r.first_check_in && r.last_check_out &&
-                Math.abs(new Date(r.last_check_out).getTime() - new Date(r.first_check_in).getTime()) < 120000;
+              // Employee has checked out if last_check_out exists (and is not identical to first_check_in)
+              const hasSegmentCheckout = Array.isArray(r.segments) && r.segments.some((s: any) => Boolean(s.check_out));
+              const isSameAsCheckIn = r.first_check_in && r.last_check_out && !hasSegmentCheckout &&
+                Math.abs(new Date(r.last_check_out).getTime() - new Date(r.first_check_in).getTime()) < 1000;
               const hasCheckedOut = Boolean(r.last_check_out && !isSameAsCheckIn);
 
               return {
@@ -253,7 +254,17 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                         : null,
                     }))
                   : [],
-                status: r.status === 'PRESENT' ? 'Present' : r.status === 'LATE' ? 'Late' : r.status === 'HALF_DAY' ? 'Present' : 'Absent',
+                status:
+                  r.status === 'PRESENT'
+                    ? 'Present'
+                    : r.status === 'LATE'
+                    ? 'Late'
+                    : r.status === 'HALF_DAY'
+                    ? 'Present'
+                    : r.status === 'ON_LEAVE'
+                    ? 'On Leave'
+                    : 'Absent',
+                lateMinutes: r.late_minutes ?? 0,
                 workHours: r.total_work_hours || 0,
                 method: 'CCTV AI Check-in',
               };
@@ -601,7 +612,8 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setVisitors((prev) =>
       prev.map((v) => {
         if (v.id === visitorId || v.visitorId === visitorId) {
-          const duration = Math.max(v.durationMinutes, Math.floor(Math.random() * 25) + 15);
+          // Keep the real duration; the backend recomputes it from entry/exit times on the next refresh.
+          const duration = v.durationMinutes;
           return {
             ...v,
             lastSeenTime: timeStr,
@@ -742,26 +754,72 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   };
 
-  const markAttendance = (
+  const markAttendance = async (
     recordId: string,
     status: AttendanceRecord['status'],
     checkInTime?: string,
     checkOutTime?: string
   ) => {
+    const target = attendance.find((item) => item.id === recordId);
+    const isCleared = status === 'Absent' || status === 'On Leave';
+
     setAttendance((prev) =>
       prev.map((item) => {
         if (item.id === recordId) {
           return {
             ...item,
             status,
-            checkInTime: checkInTime !== undefined ? checkInTime : item.checkInTime,
-            checkOutTime: checkOutTime !== undefined ? checkOutTime : item.checkOutTime,
+            checkInTime: isCleared ? null : (checkInTime !== undefined ? checkInTime : item.checkInTime),
+            checkOutTime: isCleared ? null : (checkOutTime !== undefined ? checkOutTime : item.checkOutTime),
+            segments: isCleared ? [] : item.segments,
+            workHours: isCleared ? 0 : item.workHours,
             method: 'Manual Override',
           };
         }
         return item;
       })
     );
+
+    if (!target) return;
+
+    const toIsoForDate = (dateStr: string, timeStr?: string): string | null => {
+      if (!timeStr || !timeStr.trim()) return null;
+      const match = timeStr.trim().match(/^(\d{1,2}):(\d{2})(?:\s*(AM|PM))?$/i);
+      if (!match) return null;
+      let hours = parseInt(match[1], 10);
+      const minutes = parseInt(match[2], 10);
+      const meridiem = match[3]?.toUpperCase();
+      if (meridiem === 'PM' && hours < 12) hours += 12;
+      if (meridiem === 'AM' && hours === 12) hours = 0;
+      const [y, m, d] = dateStr.split('-').map((n) => parseInt(n, 10));
+      if (!y || !m || !d) return null;
+      return new Date(y, m - 1, d, hours, minutes, 0).toISOString();
+    };
+
+    const backendStatus =
+      status === 'Present'
+        ? 'PRESENT'
+        : status === 'Late'
+        ? 'LATE'
+        : status === 'On Leave'
+        ? 'ON_LEAVE'
+        : 'ABSENT';
+
+    try {
+      await fetch(`${FASTAPI_BASE_URL}/api/v1/attendance/override`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          employee_id: target.employeeId,
+          date: target.date,
+          status: backendStatus,
+          first_check_in: isCleared ? null : toIsoForDate(target.date, checkInTime),
+          last_check_out: isCleared ? null : toIsoForDate(target.date, checkOutTime),
+        }),
+      });
+    } catch (err) {
+      console.warn('Backend attendance override failed:', err);
+    }
   };
 
   const quickCheckInEmployee = (employeeId: string) => {
@@ -782,7 +840,7 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     );
   };
 
-  const quickCheckOutEmployee = (employeeId: string) => {
+  const quickCheckOutEmployee = async (employeeId: string) => {
     const now = new Date();
     const timeStr = now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true });
     setAttendance((prev) =>
@@ -791,12 +849,26 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           return {
             ...item,
             checkOutTime: timeStr,
-            method: 'Biometric',
+            method: 'Manual Override',
           };
         }
         return item;
       })
     );
+
+    try {
+      await fetch(`${FASTAPI_BASE_URL}/api/v1/attendance/punch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          employee_id: employeeId,
+          event_type: 'CHECK_OUT',
+          confidence: 1.0,
+        }),
+      });
+    } catch (err) {
+      console.warn('Backend quick check-out failed:', err);
+    }
   };
 
   const updateStoreHours = (newHours: Partial<StoreHoursConfig>) => {

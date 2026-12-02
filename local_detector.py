@@ -1968,6 +1968,8 @@ class ZoneManager:
         direction: str = "forward",
         api_url: str = "http://127.0.0.1:8000",
         is_entrance: bool = False,
+        is_exit: bool = False,
+        exit_zone_cfg: Optional[list] = None,
     ):
         self.config_path = config_path
         self.camera_channel = str(camera_channel)
@@ -1975,6 +1977,13 @@ class ZoneManager:
         self.frame_h = frame_height
         self.api_url = str(api_url).rstrip("/")
         self.is_entrance = is_entrance
+        self.is_exit = is_exit
+        self.exit_zone: List[int] = (
+            [int(v) for v in exit_zone_cfg]
+            if (isinstance(exit_zone_cfg, (list, tuple)) and len(exit_zone_cfg) == 4)
+            else [0, 0, 0, 0]
+        )
+        self.exit_zone_flash_timer: int = 0
 
         # Load entry line if explicitly saved by user, or initialize default entry line ONLY for entrance cameras
         self.entry_line = None
@@ -1995,6 +2004,7 @@ class ZoneManager:
             y_pos = int(self.frame_h * line_y_ratio)
             self.entry_line = {
                 "enabled": True,
+                "is_default": True,
                 "p1": [int(self.frame_w * 0.05), y_pos],
                 "p2": [int(self.frame_w * 0.95), y_pos],
                 "direction": direction if direction in ("forward", "backward", "top_to_bottom", "bottom_to_top", "both") else "forward",
@@ -2063,6 +2073,8 @@ class ZoneManager:
             self.btn_sections.append((x1, 8, x2, 46, s))
             curr_x = x2 + 8
 
+        self.btn_exit = (curr_x, 8, curr_x + 95, 46)
+        curr_x += 103
         self.btn_flip = (curr_x, 8, curr_x + 115, 46)
         curr_x += 123
         self.btn_reset = (curr_x, 8, curr_x + 95, 46)
@@ -2112,6 +2124,27 @@ class ZoneManager:
 
         return best_match
 
+    def is_box_in_exit_zone(self, box: Tuple[float, float, float, float]) -> bool:
+        """Returns True if the person's feet, torso center, lower body, or >=20% area is inside the drawn Exit Zone."""
+        bx1, by1, bx2, by2 = self.exit_zone
+        if (bx2 - bx1) <= 15 or (by2 - by1) <= 15:
+            return False
+        x1, y1, x2, y2 = box
+        feet_x = (x1 + x2) * 0.5
+        feet_y = y2
+        cx = (x1 + x2) * 0.5
+        cy = (y1 + y2) * 0.5
+        lower_body_y = y2 - 0.30 * (y2 - y1)
+        person_area = max(1.0, (x2 - x1) * (y2 - y1))
+
+        feet_inside = (bx1 <= feet_x <= bx2) and (by1 <= feet_y <= by2)
+        center_inside = (bx1 <= cx <= bx2) and (by1 <= cy <= by2)
+        lower_inside = (bx1 <= feet_x <= bx2) and (by1 <= lower_body_y <= by2)
+        inter_w = max(0.0, min(x2, bx2) - max(x1, bx1))
+        inter_h = max(0.0, min(y2, by2) - max(y1, by1))
+        overlap_ratio = (inter_w * inter_h) / person_area
+        return feet_inside or center_inside or lower_inside or overlap_ratio >= 0.20
+
     def find_section_for_point(self, pt: Tuple[float, float]) -> Optional[Tuple[str, str]]:
         """
         Returns (section_id, section_name) if the point (x, y) is inside a valid drawn department.
@@ -2155,6 +2188,17 @@ class ZoneManager:
 
             cams = data.get("cameras", {})
             cam_data = cams.get(self.camera_channel, {})
+            if isinstance(cam_data, dict) and "is_exit" in cam_data:
+                new_is_exit = bool(cam_data.get("is_exit", False))
+                if new_is_exit != self.is_exit:
+                    self.is_exit = new_is_exit
+                    print(f"[*] Dynamically reloaded camera role: is_exit={self.is_exit} from {self.config_path}")
+            if isinstance(cam_data, dict) and "exit_zone" in cam_data:
+                ez = cam_data.get("exit_zone")
+                new_ez = [int(v) for v in ez] if (isinstance(ez, (list, tuple)) and len(ez) == 4) else [0, 0, 0, 0]
+                if new_ez != self.exit_zone:
+                    self.exit_zone = new_ez
+                    print(f"[*] Dynamically reloaded employee exit zone: {self.exit_zone} from {self.config_path}")
             sections_cfg = cam_data.get("sections")
             if sections_cfg is not None and isinstance(sections_cfg, list):
                 new_sections = []
@@ -2489,6 +2533,8 @@ class ZoneManager:
         # Decrement flash timers
         if self.line_flash_timer > 0:
             self.line_flash_timer -= 1
+        if self.exit_zone_flash_timer > 0:
+            self.exit_zone_flash_timer -= 1
         if getattr(self, "exit_flash_timer", 0) > 0:
             self.exit_flash_timer -= 1
         for sid in list(self.section_flash_timers.keys()):
@@ -2516,6 +2562,12 @@ class ZoneManager:
                         self.status_timer = 150
                         print(f"[*] Tool selected: [{sec['name']}]")
                         return
+                if self.btn_exit[0] <= x <= self.btn_exit[2]:
+                    self.active_tool = "employee_exit"
+                    self.status_msg = "Selected: [E. DRAW EMPLOYEE EXIT ZONE] - Click & Drag box (employees inside auto-checkout)"
+                    self.status_timer = 150
+                    print("[*] Tool selected: [Employee Exit Zone]")
+                    return
                 if self.btn_flip[0] <= x <= self.btn_flip[2]:
                     self.flip_direction()
                     return
@@ -2546,6 +2598,13 @@ class ZoneManager:
                         self.save_to_config()
                         self._sync_box_to_backend(sec_id, [0, 0, 0, 0])
                         return
+                if self.btn_exit[0] <= x <= self.btn_exit[2]:
+                    self.exit_zone = [0, 0, 0, 0]
+                    self.status_msg = "[*] Cleared Employee Exit Zone"
+                    self.status_timer = 150
+                    print("[*] Cleared Employee Exit Zone")
+                    self.save_to_config()
+                    return
 
         elif event == cv2.EVENT_MOUSEMOVE and self.is_mouse_down:
             self.mouse_current = (x, y)
@@ -2568,6 +2627,15 @@ class ZoneManager:
                     self.status_msg = f"[+] Entry Line saved: ({sx},{sy}) -> ({ex},{ey})!"
                     self.status_timer = 150
                     print(f"[+] Entry Line drawn and saved: [{sx}, {sy}] -> [{ex}, {ey}]")
+                    self.save_to_config()
+            elif self.active_tool == "employee_exit":
+                x1, x2 = min(sx, ex), max(sx, ex)
+                y1, y2 = min(sy, ey), max(sy, ey)
+                if (x2 - x1) > 20 and (y2 - y1) > 20:
+                    self.exit_zone = [int(x1), int(y1), int(x2), int(y2)]
+                    self.status_msg = f"[+] Employee Exit Zone saved: [{x1},{y1},{x2},{y2}]!"
+                    self.status_timer = 150
+                    print(f"[+] Employee Exit Zone drawn and saved: [{x1}, {y1}, {x2}, {y2}]")
                     self.save_to_config()
             else:
                 x1, x2 = min(sx, ex), max(sx, ex)
@@ -2602,6 +2670,7 @@ class ZoneManager:
 
     def clear_all(self):
         self.entry_line = None
+        self.exit_zone = [0, 0, 0, 0]
         for s in self.sections:
             s["box"] = [0, 0, 0, 0]
             self._sync_box_to_backend(s["id"], [0, 0, 0, 0])
@@ -2648,6 +2717,7 @@ class ZoneManager:
             cams = data.setdefault("cameras", {})
             cam_data = cams.setdefault(self.camera_channel, {})
             cam_data["entry_line"] = self.entry_line
+            cam_data["exit_zone"] = list(self.exit_zone)
 
             # Safely merge: keep all existing configured departments, update boxes for self.sections
             existing_sections = cam_data.get("sections", [])
@@ -2716,6 +2786,25 @@ class ZoneManager:
                 cv2.rectangle(frame, (x1, y1), (x1 + tw + 16, y1 + 24), border_color, 1)
                 cv2.putText(frame, badge_text, (x1 + 8, y1 + 17), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1, cv2.LINE_AA)
 
+        # 1b. Render User-Drawn Employee Exit Zone (Auto Checkout)
+        if getattr(self, "show_boxes", True):
+            ex1, ey1, ex2, ey2 = self.exit_zone
+            if (ex2 - ex1) > 15 and (ey2 - ey1) > 15:
+                ex1_c, ey1_c = max(0, ex1), max(0, ey1)
+                ex2_c, ey2_c = min(w, ex2), min(h, ey2)
+                if ex2_c > ex1_c and ey2_c > ey1_c:
+                    eroi = frame[ey1_c:ey2_c, ex1_c:ex2_c]
+                    ecolor_block = np.full_like(eroi, (0, 110, 255), dtype=np.uint8)
+                    cv2.addWeighted(ecolor_block, 0.18, eroi, 0.82, 0, eroi)
+                is_ez_flash = getattr(self, "exit_zone_flash_timer", 0) > 0
+                ez_border = (0, 255, 128) if is_ez_flash else (0, 140, 255)
+                cv2.rectangle(frame, (ex1, ey1), (ex2, ey2), ez_border, 3 if is_ez_flash else 2)
+                ez_badge = "*** EMPLOYEE CHECKOUT ***" if is_ez_flash else "EXIT ZONE (STAFF AUTO-CHECKOUT)"
+                (etw, _), _ = cv2.getTextSize(ez_badge, cv2.FONT_HERSHEY_SIMPLEX, 0.44, 1)
+                cv2.rectangle(frame, (ex1, ey1), (ex1 + etw + 16, ey1 + 24), (15, 23, 42), -1)
+                cv2.rectangle(frame, (ex1, ey1), (ex1 + etw + 16, ey1 + 24), ez_border, 1)
+                cv2.putText(frame, ez_badge, (ex1 + 8, ey1 + 17), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1, cv2.LINE_AA)
+
         # 2. Render User-Drawn Entry Line with Prominent High-Contrast Directional Indicator
         if self.entry_line and self.entry_line.get("enabled", True):
             p1 = tuple(self.entry_line["p1"])
@@ -2767,6 +2856,13 @@ class ZoneManager:
                 if dist > 20:
                     ZoneManager._draw_entry_arrow(frame, (sx, sy), (cx, cy), curr_dir, False)
                 cv2.putText(frame, f"Release to set Entry Line ({dist}px) - Press [D] to flip direction", (cx + 10, cy + 10), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 255), 1, cv2.LINE_AA)
+            elif self.active_tool == "employee_exit":
+                x1, x2 = min(sx, cx), max(sx, cx)
+                y1, y2 = min(sy, cy), max(sy, cy)
+                w_box = x2 - x1
+                h_box = y2 - y1
+                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 140, 255), 2)
+                cv2.putText(frame, f"Release to set Employee Exit Zone ({w_box}x{h_box}px)", (x1 + 8, y1 + 22), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 140, 255), 1, cv2.LINE_AA)
             else:
                 x1, x2 = min(sx, cx), max(sx, cx)
                 y1, y2 = min(sy, cy), max(sy, cy)
@@ -2800,6 +2896,15 @@ class ZoneManager:
             short_name = sec["name"].split()[0][:8]
             b_txt = f"-> [{i+2}] {short_name}" if b_active else f"[{i+2}] {short_name}"
             cv2.putText(frame, b_txt, (bx1 + 8, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.42, sec["color"] if b_active else (180, 195, 215), 1, cv2.LINE_AA)
+
+        # Employee Exit Zone Button (available on every camera)
+        be_active = self.active_tool == "employee_exit"
+        ez_drawn = (self.exit_zone[2] - self.exit_zone[0]) > 15 and (self.exit_zone[3] - self.exit_zone[1]) > 15
+        be_col = (0, 140, 255) if (be_active or ez_drawn) else (70, 85, 105)
+        cv2.rectangle(frame, (self.btn_exit[0], self.btn_exit[1]), (self.btn_exit[2], self.btn_exit[3]), (25, 35, 55), -1)
+        cv2.rectangle(frame, (self.btn_exit[0], self.btn_exit[1]), (self.btn_exit[2], self.btn_exit[3]), be_col, 2 if be_active else 1)
+        be_txt = "-> [E] Exit" if be_active else "[E] Exit"
+        cv2.putText(frame, be_txt, (self.btn_exit[0] + 8, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 165, 255) if be_active else ((0, 140, 255) if ez_drawn else (180, 195, 215)), 1, cv2.LINE_AA)
 
         # Button 5: Flip Entry Line Direction
         curr_dir = self.entry_line.get("direction", "forward") if self.entry_line else "forward"
@@ -3433,6 +3538,8 @@ class SpatialTemporalHandoffTracker:
         is_staff: bool = False,
     ) -> None:
         """Continuously updates spatial position and throttled torso histogram for active tracks."""
+        # If ByteTrack re-acquired the same track_id on its own, it is no longer coasting.
+        self.coasting_tracks.pop(track_id, None)
         x1, y1, x2, y2 = box
         cx = (x1 + x2) * 0.5
         feet_y = y2
@@ -3774,6 +3881,8 @@ def run_local_detector(
     model_type: str = "auto",
     rf_detr_variant: str = "medium",
     is_entrance: bool = False,
+    is_exit: bool = False,
+    exit_zone_cfg: Optional[list] = None,
     camera_name: str = "Showroom Camera",
     waiting_cutoff_seconds: float = 900.0,
 ):
@@ -3782,7 +3891,12 @@ def run_local_detector(
     print("=" * 70)
     print(f"[*] Camera ID      : {camera_id}")
     print(f"[*] Camera Name    : {camera_name}")
-    print(f"[*] Camera Role    : {'[STORE ENTRANCE - Counts Walk-Ins]' if is_entrance else '[INTERIOR ZONE - Dwell Time Only]'}")
+    role_label = (
+        "[EXIT CAMERA - Auto Employee Checkout]"
+        if is_exit
+        else ("[STORE ENTRANCE - Counts Walk-Ins]" if is_entrance else "[INTERIOR ZONE - Dwell Time Only]")
+    )
+    print(f"[*] Camera Role    : {role_label}")
     print(f"[*] Video Source   : {mask_credentials(source)}")
     print(f"[*] Backend API    : {api_url}")
     print(f"[*] Model Type     : {model_type}")
@@ -3980,6 +4094,8 @@ def run_local_detector(
         direction=direction,
         api_url=api_url,
         is_entrance=is_entrance,
+        is_exit=is_exit,
+        exit_zone_cfg=exit_zone_cfg,
     )
     employee_dept_tracker = EmployeeDepartmentTracker(log_interval=10.0, exit_debounce=2.0)
     zone_manager.dept_tracker = employee_dept_tracker
@@ -4076,6 +4192,38 @@ def run_local_detector(
     # Cooldown buffer for employee check-in and check-out punches (punch at most once per 5 mins per staff)
     punched_employee_ids: Dict[str, float] = {}
     checked_out_employee_ids: Dict[str, float] = {}
+
+    def record_staff_face_punch(
+        emp_id: str,
+        emp_conf: float,
+        now_ts: float,
+        write_direct_db: bool = False,
+    ) -> None:
+        """Records CHECK_OUT on an exit camera or CHECK_IN otherwise, with 300s cooldown."""
+        effective_is_exit = bool(getattr(zone_manager, "is_exit", is_exit))
+        event_type = "CHECK_OUT" if effective_is_exit else "CHECK_IN"
+        cooldown_map = checked_out_employee_ids if effective_is_exit else punched_employee_ids
+        last_punch = cooldown_map.get(emp_id, 0.0)
+        if (now_ts - last_punch) <= 300.0:
+            return
+        cooldown_map[emp_id] = now_ts
+        sync_client.send_employee_punch_event(emp_id, event_type=event_type, confidence=emp_conf)
+        if effective_is_exit:
+            emp_label = employee_names.get(emp_id, emp_id)
+            print(f"[<-- STAFF EXIT] Staff member {emp_label} ({emp_id}) auto-checked out on exit camera (conf: {emp_conf:.2f})")
+        if write_direct_db and db_session:
+            try:
+                from app.repositories.employee_attendance_repo import EmployeeAttendanceRepository
+                emp_att_repo = EmployeeAttendanceRepository(db_session)
+                cam_uuid = uuid.UUID(camera_id) if camera_id and len(camera_id) == 36 else None
+                emp_att_repo.record_attendance_event(
+                    employee_id=emp_id,
+                    camera_id=cam_uuid,
+                    event_type=event_type,
+                    confidence=emp_conf,
+                )
+            except Exception:
+                pass
     track_last_recognition_attempt: Dict[str, float] = {}
     announced_staff_tracks: Set[int] = set()
     notified_track_ids: Set[int] = set()
@@ -4442,10 +4590,7 @@ def run_local_detector(
                     confirmed_staff_crossings.add(crossed_id)
                     print(f"[*] Staff member {emp_label} (#{crossed_id}, EMP: {emp_id}) crossed Entry Line! Excluded from visitor footfall.")
                     if emp_id:
-                        last_punch = punched_employee_ids.get(emp_id, 0.0)
-                        if (now_ts - last_punch) > 300.0:
-                            punched_employee_ids[emp_id] = now_ts
-                            sync_client.send_employee_punch_event(emp_id, event_type="CHECK_IN", confidence=0.95)
+                        record_staff_face_punch(emp_id, 0.95, now_ts)
                 else:
                     # Enqueue for identity resolution & minimum dwell confirmation
                     if crossed_id not in pending_line_crossings and crossed_id not in confirmed_visitor_tracks:
@@ -4458,11 +4603,16 @@ def run_local_detector(
                         }
 
             for exit_id in new_exits:
-                # Case 1: Showroom Employee leaving -> Record CHECK_OUT
+                # Case 1: Showroom Employee leaving -> Record CHECK_OUT (only when an explicit entry/exit line is drawn)
                 if employee_recognizer.is_track_employee(str(exit_id)) or exit_id in confirmed_staff_crossings:
+                    has_explicit_line = bool(
+                        zone_manager.entry_line
+                        and zone_manager.entry_line.get("enabled", True)
+                        and not zone_manager.entry_line.get("is_default", False)
+                    )
                     emp_id = employee_recognizer.get_employee_id(str(exit_id))
                     emp_label = employee_names.get(emp_id, emp_id) if emp_id else "Staff"
-                    if emp_id:
+                    if emp_id and has_explicit_line:
                         last_co = checked_out_employee_ids.get(emp_id, 0.0)
                         if (now_ts - last_co) > 300.0:
                             checked_out_employee_ids[emp_id] = now_ts
@@ -4515,6 +4665,35 @@ def run_local_detector(
                 else:
                     print(f"[--> SECTION VISIT] Person #{p_id} entered {s_name}! Total {s_name} Visits: {sec_tot}")
                 sync_client.send_section_entry_event(tracker_id=str(p_id), section_id=s_id, section_name=s_name)
+
+            # Employee-Only Exit Zone Check (works on every camera)
+            if (zone_manager.exit_zone[2] - zone_manager.exit_zone[0]) > 15 and (zone_manager.exit_zone[3] - zone_manager.exit_zone[1]) > 15:
+                for obj_id, ez_box in tracked_objects.items():
+                    if not employee_recognizer.is_track_employee(str(obj_id)):
+                        continue
+                    if zone_manager.is_box_in_exit_zone(ez_box):
+                        emp_id = employee_recognizer.get_employee_id(str(obj_id))
+                        if emp_id:
+                            last_co = checked_out_employee_ids.get(emp_id, 0.0)
+                            if (now_ts - last_co) > 300.0:
+                                checked_out_employee_ids[emp_id] = now_ts
+                                sync_client.send_employee_punch_event(emp_id, event_type="CHECK_OUT", confidence=0.95)
+                                zone_manager.exit_zone_flash_timer = 25
+                                emp_label = employee_names.get(emp_id, emp_id)
+                                print(f"[<-- STAFF EXIT ZONE] Staff member {emp_label} (#{obj_id}, EMP: {emp_id}) clocked CHECK_OUT in Exit Zone.")
+                                if db_session:
+                                    try:
+                                        from app.repositories.employee_attendance_repo import EmployeeAttendanceRepository
+                                        emp_att_repo = EmployeeAttendanceRepository(db_session)
+                                        cam_uuid = uuid.UUID(camera_id) if camera_id and len(camera_id) == 36 else None
+                                        emp_att_repo.record_attendance_event(
+                                            employee_id=emp_id,
+                                            camera_id=cam_uuid,
+                                            event_type="CHECK_OUT",
+                                            confidence=0.95,
+                                        )
+                                    except Exception:
+                                        pass
 
             # Send Telemetry Heartbeat every 2.5 seconds
             now = time.time()
@@ -4796,23 +4975,7 @@ def run_local_detector(
                                     if zone_manager.attendance_total > 0:
                                         zone_manager.attendance_total -= 1
                                     print(f"[*] Track #{obj_id} corrected to Staff {emp_label}. Visitor footfall adjusted.")
-                                last_punch = punched_employee_ids.get(emp_id, 0.0)
-                                if (now_ts - last_punch) > 300.0:
-                                    punched_employee_ids[emp_id] = now_ts
-                                    sync_client.send_employee_punch_event(emp_id, event_type="CHECK_IN", confidence=emp_conf)
-                                    if db_session:
-                                        try:
-                                            from app.repositories.employee_attendance_repo import EmployeeAttendanceRepository
-                                            emp_att_repo = EmployeeAttendanceRepository(db_session)
-                                            cam_uuid = uuid.UUID(camera_id) if camera_id and len(camera_id) == 36 else None
-                                            emp_att_repo.record_attendance_event(
-                                                employee_id=emp_id,
-                                                camera_id=cam_uuid,
-                                                event_type="CHECK_IN",
-                                                confidence=emp_conf,
-                                            )
-                                        except Exception as db_ex:
-                                            pass
+                                record_staff_face_punch(emp_id, emp_conf, now_ts, write_direct_db=True)
                             elif not is_confirmed and not employee_recognizer.is_track_employee(tid):
                                 # 2. Process as customer visitor ONLY if definitively NOT a staff member
                                 match_res = identity_manager.process_track_face(
@@ -5382,10 +5545,7 @@ def run_local_detector(
                     pending_line_crossings.pop(cid, None)
                     print(f"[*] Staff member {emp_label} (#{cid}, EMP: {emp_id}) crossed Entry Line! Excluded from visitor footfall.")
                     if emp_id:
-                        last_punch = punched_employee_ids.get(emp_id, 0.0)
-                        if (now_ts - last_punch) > 300.0:
-                            punched_employee_ids[emp_id] = now_ts
-                            sync_client.send_employee_punch_event(emp_id, event_type="CHECK_IN", confidence=0.95)
+                        record_staff_face_punch(emp_id, 0.95, now_ts)
                     continue
 
                 # Check B: Has the person sustained presence for >= ENTRY_CONFIRM_SECONDS? (Filtered bounce if exited sooner)
@@ -5579,10 +5739,7 @@ def run_local_detector(
                                 "tracker_id": temp_tid,
                             }
                             face["matched"] = True
-                            last_punch = punched_employee_ids.get(s_emp_id, 0.0)
-                            if (now_ts - last_punch) > 300.0:
-                                punched_employee_ids[s_emp_id] = now_ts
-                                sync_client.send_employee_punch_event(s_emp_id, event_type="CHECK_IN", confidence=s_emp_conf)
+                            record_staff_face_punch(s_emp_id, s_emp_conf, now_ts)
                         elif face["conf"] >= 0.65:
                             # Draw visitor face bounding box and landmarks
                             cv2.rectangle(frame, (sbx1, sby1), (sbx2, sby2), (255, 30, 220), 2)
@@ -5683,6 +5840,11 @@ def run_local_detector(
                     zone_manager.status_msg = f"Selected: [{sec_idx+2}. DRAW {s['name'].upper()}] - Click & Drag box over area"
                     zone_manager.status_timer = 150
                     print(f"[*] Tool switched to: [{s['name']}]")
+            elif key in (ord('e'), ord('E')):
+                zone_manager.active_tool = "employee_exit"
+                zone_manager.status_msg = "Selected: [E. DRAW EMPLOYEE EXIT ZONE] - Click & Drag box (employees inside auto-checkout)"
+                zone_manager.status_timer = 150
+                print("[*] Tool switched to: [Employee Exit Zone]")
             elif key in (ord('d'), ord('D')):
                 zone_manager.flip_direction()
             elif key in (ord('b'), ord('B')):
@@ -5985,6 +6147,7 @@ def main():
 
     entry_line_cfg = None
     sections_cfg = None
+    exit_zone_cfg = None
     if selected_cam:
         if not resolved_source:
             resolved_source = selected_cam.get("source")
@@ -5993,6 +6156,7 @@ def main():
         entry_line_cfg = selected_cam.get("entry_line")
         sections_cfg = selected_cam.get("sections")
         exclusion_zones_cfg = selected_cam.get("exclusion_zones")
+        exit_zone_cfg = selected_cam.get("exit_zone")
     else:
         exclusion_zones_cfg = config.get("exclusion_zones")
 
@@ -6011,6 +6175,7 @@ def main():
     resolved_conf = float(selected_cam.get("confidence", args.conf)) if selected_cam and "confidence" in selected_cam else args.conf
     resolved_standalone_faces = bool(selected_cam.get("allow_standalone_faces", args.standalone_faces)) if selected_cam and "allow_standalone_faces" in selected_cam else args.standalone_faces
     resolved_is_entrance = bool(selected_cam.get("is_entrance", resolved_channel == "101")) if selected_cam else (resolved_channel == "101")
+    resolved_is_exit = bool(selected_cam.get("is_exit", False)) if selected_cam else False
     resolved_camera_name = selected_cam.get("name", f"Showroom Camera {resolved_channel}") if selected_cam else f"Showroom Camera {resolved_channel}"
     resolved_cutoff = (
         float(selected_cam.get("waiting_cutoff_seconds", config.get("waiting_cutoff_seconds", 900.0)))
@@ -6050,6 +6215,8 @@ def main():
         model_type=resolved_model_type,
         rf_detr_variant=args.rf_detr_variant,
         is_entrance=resolved_is_entrance,
+        is_exit=resolved_is_exit,
+        exit_zone_cfg=exit_zone_cfg,
         camera_name=resolved_camera_name,
         waiting_cutoff_seconds=resolved_cutoff,
     )

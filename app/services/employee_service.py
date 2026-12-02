@@ -1,5 +1,5 @@
 import base64
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import os
 from typing import Any, List, Optional, Union
 import uuid
@@ -9,9 +9,10 @@ from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 from app.core.logging import logger
 from app.db.models.employee import Employee
-from app.repositories.employee_attendance_repo import EmployeeAttendanceRepository
+from app.repositories.employee_attendance_repo import EmployeeAttendanceRepository, ensure_tz_aware
 from app.repositories.employee_repo import EmployeeRepository
 from app.schemas.employee import (
+    AttendanceOverrideRequest,
     AttendancePunchRequest,
     AttendancePunchResponse,
     DailyAttendanceItem,
@@ -21,7 +22,7 @@ from app.schemas.employee import (
     EmployeeUpdate,
 )
 from app.vision.employee_recognizer import EmployeeRecognitionManager
-from app.vision.face_embedder import FaceEmbedder
+from app.vision.face_embedder import FaceEmbedder, get_shared_face_embedder
 
 # Global singleton employee recognition manager
 global_employee_recognizer = EmployeeRecognitionManager()
@@ -33,7 +34,7 @@ class EmployeeService:
         self.repo = EmployeeRepository(db)
         self.attendance_repo = EmployeeAttendanceRepository(db)
         self.recognizer = recognizer or global_employee_recognizer
-        self.embedder = FaceEmbedder()
+        self.embedder = get_shared_face_embedder()
 
     def register_employee(self, data: EmployeeCreate) -> EmployeeResponse:
         existing = self.repo.get_by_employee_id(data.employee_id)
@@ -371,11 +372,18 @@ class EmployeeService:
                 detail=f"Employee '{punch.employee_id}' is deactivated.",
             )
 
-        ts = punch.timestamp or datetime.now(timezone.utc)
+        ts = ensure_tz_aware(punch.timestamp or datetime.now(timezone.utc))
+        effective_event_type = punch.event_type
+        if effective_event_type == "CHECK_IN":
+            existing_segs = self.attendance_repo.get_day_segments(emp.id, ts.date())
+            if existing_segs and existing_segs[-1]["check_out"] is None:
+                # Already checked in without an exit: treat as PRESENCE to avoid duplicate MISSING segments
+                effective_event_type = "PRESENCE"
+
         log, daily = self.attendance_repo.record_attendance_event(
             employee=emp,
             camera_id=punch.camera_id,
-            event_type=punch.event_type,
+            event_type=effective_event_type,
             timestamp=ts,
             confidence=punch.confidence,
         )
@@ -415,8 +423,18 @@ class EmployeeService:
         absent_cnt = 0
         half_day_cnt = 0
 
+        now_utc = datetime.now(timezone.utc)
+        local_today = datetime.now().date()
+
         for r in rows:
             emp = r.employee
+            work_hours = r.total_work_hours or 0.0
+            if r.date == local_today and r.first_check_in and not r.last_check_out:
+                first_in = ensure_tz_aware(r.first_check_in)
+                if first_in and now_utc >= first_in:
+                    live_hours = round((now_utc - first_in).total_seconds() / 3600.0, 2)
+                    work_hours = max(work_hours, live_hours)
+
             items.append(
                 DailyAttendanceItem(
                     employee_id=emp.employee_id,
@@ -426,13 +444,13 @@ class EmployeeService:
                     date=r.date,
                     first_check_in=r.first_check_in,
                     last_check_out=r.last_check_out,
-                    total_work_hours=r.total_work_hours,
+                    total_work_hours=work_hours,
                     is_late=r.is_late,
                     late_minutes=r.late_minutes,
                     is_early_departure=r.is_early_departure,
                     early_departure_minutes=r.early_departure_minutes,
                     status=r.status,
-                    segments=self.attendance_repo.get_day_segments(r.employee_id, r.date),
+                    segments=[] if r.status in ("ABSENT", "ON_LEAVE") else self.attendance_repo.get_day_segments(r.employee_id, r.date),
                 )
             )
             if r.status == "PRESENT":
@@ -454,6 +472,55 @@ class EmployeeService:
             absent_count=absent_cnt,
             half_day_count=half_day_cnt,
             records=items,
+        )
+
+    def override_attendance(self, payload: AttendanceOverrideRequest) -> DailyAttendanceItem:
+        allowed = {"PRESENT", "LATE", "ABSENT", "ON_LEAVE", "HALF_DAY"}
+        normalized_status = payload.status.strip().upper()
+        if normalized_status not in allowed:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid status '{payload.status}'. Must be one of {sorted(allowed)}.",
+            )
+
+        emp = self.repo.get_by_employee_id(payload.employee_id)
+        if not emp:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Employee '{payload.employee_id}' not found.",
+            )
+
+        target_date = payload.date or datetime.now().date()
+        daily = self.attendance_repo.override_daily_attendance(
+            employee_id=emp.employee_id,
+            target_date=target_date,
+            status=normalized_status,
+            first_check_in=payload.first_check_in,
+            last_check_out=payload.last_check_out,
+        )
+
+        work_hours = daily.total_work_hours or 0.0
+        if target_date == datetime.now().date() and daily.first_check_in and not daily.last_check_out:
+            now_utc = datetime.now(timezone.utc)
+            first_in = ensure_tz_aware(daily.first_check_in)
+            if first_in and now_utc >= first_in:
+                work_hours = max(work_hours, round((now_utc - first_in).total_seconds() / 3600.0, 2))
+
+        return DailyAttendanceItem(
+            employee_id=emp.employee_id,
+            name=emp.name,
+            department=emp.department,
+            designation=emp.designation,
+            date=daily.date,
+            first_check_in=daily.first_check_in,
+            last_check_out=daily.last_check_out,
+            total_work_hours=work_hours,
+            is_late=daily.is_late,
+            late_minutes=daily.late_minutes,
+            is_early_departure=daily.is_early_departure,
+            early_departure_minutes=daily.early_departure_minutes,
+            status=daily.status,
+            segments=[] if daily.status in ("ABSENT", "ON_LEAVE") else self.attendance_repo.get_day_segments(emp.id, daily.date),
         )
 
     def _save_profile_picture(self, employee_id: str, image_bytes: bytes, suffix: Optional[str] = None) -> str:

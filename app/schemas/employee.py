@@ -1,4 +1,4 @@
-from datetime import date, datetime, time
+from datetime import date as DateType, datetime, time
 from typing import List, Optional
 import uuid
 from pydantic import BaseModel, ConfigDict, Field
@@ -100,7 +100,7 @@ class DailyAttendanceItem(BaseModel):
     name: str
     department: str
     designation: str
-    date: date
+    date: DateType
     first_check_in: Optional[datetime] = None
     last_check_out: Optional[datetime] = None
     total_work_hours: float = 0.0
@@ -113,10 +113,18 @@ class DailyAttendanceItem(BaseModel):
 
 
 class DailyAttendanceReportResponse(BaseModel):
-    date: date
+    date: DateType
     total_employees: int
     present_count: int
     late_count: int
     absent_count: int
     half_day_count: int
     records: List[DailyAttendanceItem]
+
+
+class AttendanceOverrideRequest(BaseModel):
+    employee_id: str = Field(..., description="Employee ID (e.g. EMP-101)")
+    date: Optional[DateType] = Field(None, description="Attendance date (defaults to today)")
+    status: str = Field(..., description="PRESENT, LATE, ABSENT, ON_LEAVE, or HALF_DAY")
+    first_check_in: Optional[datetime] = Field(None, description="Optional check-in timestamp")
+    last_check_out: Optional[datetime] = Field(None, description="Optional check-out timestamp")

@@ -659,3 +659,214 @@ def test_day_segments_pair_checkins_and_checkouts(db_session):
     assert [(s["check_in"].hour, s["check_out"].hour if s["check_out"] else None) for s in segs] == [
         (10, 10), (11, None), (12, 13), (17, None),
     ]
+
+
+def test_daily_report_live_work_hours_when_on_duty(db_session):
+    from app.services.employee_service import EmployeeService
+
+    emp_repo = EmployeeRepository(db_session)
+    att_repo = EmployeeAttendanceRepository(db_session)
+    emp_repo.create(employee_id="EMP-LIVE-01", name="Live Tester", department="Sales")
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    check_in_time = now_utc - datetime.timedelta(minutes=3)
+    # Record a check-in 3 minutes ago; DB total_work_hours starts at 0.0
+    att_repo.record_attendance_event(
+        employee_id="EMP-LIVE-01",
+        event_time=check_in_time,
+        event_type="CHECK_IN",
+        debounce_seconds=0,
+    )
+
+    service = EmployeeService(db_session)
+    report = service.get_daily_report(report_date=datetime.datetime.now().date(), auto_mark_absent=False)
+    item = next(i for i in report.records if i.employee_id == "EMP-LIVE-01")
+    # 3 minutes = 0.05 hours
+    assert item.total_work_hours >= 0.05
+
+
+def test_manual_attendance_override_api(client):
+    client.post("/api/v1/employees", json={
+        "employee_id": "EMP-OVR-01",
+        "name": "Override Tester",
+        "department": "Sales",
+    })
+
+    # 1. Punch check-in first
+    res_punch = client.post("/api/v1/attendance/punch", json={
+        "employee_id": "EMP-OVR-01",
+        "event_type": "CHECK_IN",
+        "confidence": 0.96,
+    })
+    assert res_punch.status_code == 200
+
+    # 2. Override to ABSENT -> clears check-in, check-out, work hours, and segments
+    today_str = datetime.datetime.now().date().isoformat()
+    res_absent = client.post("/api/v1/attendance/override", json={
+        "employee_id": "EMP-OVR-01",
+        "date": today_str,
+        "status": "ABSENT",
+    })
+    assert res_absent.status_code == 200
+    data_absent = res_absent.json()
+    assert data_absent["status"] == "ABSENT"
+    assert data_absent["first_check_in"] is None
+    assert data_absent["last_check_out"] is None
+    assert data_absent["total_work_hours"] == 0.0
+    assert data_absent["segments"] == []
+
+    # 3. Verify daily report persists the override
+    res_daily = client.get(f"/api/v1/attendance/daily?attendance_date={today_str}")
+    assert res_daily.status_code == 200
+    matched = [r for r in res_daily.json()["records"] if r["employee_id"] == "EMP-OVR-01"]
+    assert len(matched) == 1
+    assert matched[0]["status"] == "ABSENT"
+    assert matched[0]["first_check_in"] is None
+    assert matched[0]["segments"] == []
+
+    # 3b. Subsequent camera check-in after ABSENT override should start fresh (no old segments)
+    res_punch2 = client.post("/api/v1/attendance/punch", json={
+        "employee_id": "EMP-OVR-01",
+        "event_type": "CHECK_IN",
+        "confidence": 0.96,
+    })
+    assert res_punch2.status_code == 200
+    res_daily_after = client.get(f"/api/v1/attendance/daily?attendance_date={today_str}")
+    assert res_daily_after.status_code == 200
+    matched_after = [r for r in res_daily_after.json()["records"] if r["employee_id"] == "EMP-OVR-01"]
+    assert len(matched_after) == 1
+    assert len(matched_after[0]["segments"]) == 1
+
+    # 4. Override to PRESENT with explicit check-in and check-out
+    res_present = client.post("/api/v1/attendance/override", json={
+        "employee_id": "EMP-OVR-01",
+        "date": today_str,
+        "status": "PRESENT",
+        "first_check_in": f"{today_str}T09:00:00+00:00",
+        "last_check_out": f"{today_str}T17:30:00+00:00",
+    })
+    assert res_present.status_code == 200
+    data_present = res_present.json()
+    assert data_present["status"] == "PRESENT"
+    assert data_present["total_work_hours"] == 8.5
+
+
+def test_repeated_checkin_punch_while_on_duty_does_not_create_missing_segment(client):
+    client.post("/api/v1/employees", json={
+        "employee_id": "EMP-DUP-01",
+        "name": "Duplicate Checkin Tester",
+        "department": "Sales",
+    })
+
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    t1 = datetime.datetime.combine(today, datetime.time(9, 0), tzinfo=datetime.timezone.utc)
+    t2 = datetime.datetime.combine(today, datetime.time(9, 10), tzinfo=datetime.timezone.utc)
+
+    res1 = client.post("/api/v1/attendance/punch", json={
+        "employee_id": "EMP-DUP-01",
+        "event_type": "CHECK_IN",
+        "timestamp": t1.isoformat(),
+        "confidence": 0.96,
+    })
+    assert res1.status_code == 200
+
+    # Second CHECK_IN 10 minutes later with no CHECK_OUT in between
+    res2 = client.post("/api/v1/attendance/punch", json={
+        "employee_id": "EMP-DUP-01",
+        "event_type": "CHECK_IN",
+        "timestamp": t2.isoformat(),
+        "confidence": 0.96,
+    })
+    assert res2.status_code == 200
+
+    res_daily = client.get(f"/api/v1/attendance/daily?attendance_date={today.isoformat()}")
+    assert res_daily.status_code == 200
+    matched = [r for r in res_daily.json()["records"] if r["employee_id"] == "EMP-DUP-01"]
+    assert len(matched) == 1
+    assert len(matched[0]["segments"]) == 1
+    assert matched[0]["segments"][0]["check_out"] is None
+
+
+def test_exit_camera_checkout_not_suppressed_by_recent_checkin(db_session):
+    """Exit camera CHECK_OUT within debounce window of CHECK_IN must still be logged."""
+    emp_repo = EmployeeRepository(db_session)
+    att_repo = EmployeeAttendanceRepository(db_session)
+
+    emp = emp_repo.create(
+        employee_id="EMP-EXIT-01",
+        name="Rohan Verma",
+        department="Sales",
+    )
+
+    t_in = datetime.datetime(2026, 10, 29, 4, 0, 0, tzinfo=datetime.timezone.utc)
+    t_out = t_in + datetime.timedelta(seconds=45)
+
+    log_in, daily_in = att_repo.record_attendance_event(
+        employee_id="EMP-EXIT-01",
+        event_time=t_in,
+        event_type="CHECK_IN",
+        debounce_seconds=180,
+    )
+    assert log_in is not None
+    assert daily_in.first_check_in is not None
+
+    log_out, daily_out = att_repo.record_attendance_event(
+        employee_id="EMP-EXIT-01",
+        event_time=t_out,
+        event_type="CHECK_OUT",
+        debounce_seconds=180,
+    )
+    assert log_out is not None
+    assert log_out.event_type == "CHECK_OUT"
+    assert daily_out.last_check_out is not None
+    logs = att_repo.get_employee_logs(emp.id)
+    assert [l.event_type for l in logs] == ["CHECK_OUT", "CHECK_IN"]
+
+
+def test_exit_camera_checkout_without_prior_checkin(db_session):
+    """Exit camera CHECK_OUT without a prior CHECK_IN today sets last_check_out without faking first_check_in."""
+    emp_repo = EmployeeRepository(db_session)
+    att_repo = EmployeeAttendanceRepository(db_session)
+
+    emp_repo.create(
+        employee_id="EMP-EXIT-02",
+        name="Neha Kapoor",
+        department="Accounts",
+    )
+
+    t_out = datetime.datetime(2026, 10, 29, 13, 0, 0, tzinfo=datetime.timezone.utc)
+    log_out, daily_out = att_repo.record_attendance_event(
+        employee_id="EMP-EXIT-02",
+        event_time=t_out,
+        event_type="CHECK_OUT",
+        debounce_seconds=180,
+    )
+    assert log_out is not None
+    assert log_out.event_type == "CHECK_OUT"
+    assert daily_out.first_check_in is None
+    assert daily_out.last_check_out is not None
+
+
+def test_resolve_is_exit_camera(tmp_path, monkeypatch):
+    """_resolve_is_exit_camera detects exit cameras from entry_line_config or camera_config.json."""
+    import json
+    import uuid
+    from app.workers.video_worker import _resolve_is_exit_camera
+
+    cam_id = uuid.uuid4()
+    assert _resolve_is_exit_camera(cam_id, {"is_exit": True}) is True
+
+    cfg = {
+        "cameras": {
+            "501": {
+                "name": "Exit Gate",
+                "camera_id": str(cam_id),
+                "source": "0",
+                "is_exit": True,
+            }
+        }
+    }
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "camera_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    assert _resolve_is_exit_camera(cam_id, None) is True
+    assert _resolve_is_exit_camera(uuid.uuid4(), None) is False

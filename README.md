@@ -354,7 +354,17 @@ ARCFACE_MODEL_PATH="models/w600k_r50.onnx"
 FACE_SIMILARITY_THRESHOLD=0.65
 VISITOR_REID_THRESHOLD=0.65
 EXIT_CONFIDENT_SCORE=0.85   # body-matched exits scoring below this get "Needs Review" (staff Confirm / Undo)
-REENTRY_BODY_REID_MIN=0.74  # same-day body-only re-entry onto a departed visitor (see REENTRY_BODY_MARGIN / _WINDOW_MIN)
+REENTRY_BODY_REID_MIN=0.74  # same-day body-only re-entry onto a departed visitor; scored on its best photo (entry, latest exit, earlier segments), must lead others by REENTRY_BODY_MARGIN (0.04)
+OPEN_REENTRY_REID_MIN=0.86  # ...also onto a record still open (exit missed); needs clothing >= OPEN_REENTRY_CLOTH_MIN (0.80), unseen >= 60 s
+RECENT_REENTRY_WINDOW_S=600 # matched the visitor's exit photo from <= 10 min ago: non-matching rivals don't block on the margin
+                            # (rows of the same person, photos matching at EXIT_DUPLICATE_REID_MIN 0.86, never block)
+
+# Body Re-ID model (CLIP-ReID ViT-B/16). Recalibrate with scripts/calibrate_body_reid.py after any model/camera change.
+BODY_REID_MODEL_TYPE="vit_b16"
+VIT_REID_NORM_MODE="imagenet"
+VIT_REID_MATCH_THRESHOLD=0.86  # exits auto-match at/above this
+VIT_REVIEW_REID_MIN=0.78       # 0.78-0.86: matched only with clothing >= 0.80 and a 0.06 Re-ID lead, always "Needs Review"
+EXIT_DUPLICATE_REID_MIN=0.86   # exit tie: entry photos this similar = one person registered twice, newer visit departs
 EXIT_RECHECK_BAND_LOW=0.60
 EXIT_RECHECK_BAND_HIGH=0.75
 EXIT_RECHECK_TORSO_MIN=0.60

@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useShowroom } from '../../context/ShowroomContext';
 import { useAuth } from '../../context/AuthContext';
 import type { DateFilterOption } from '../../types';
+import { formatLateDuration } from '../../utils/formatters';
 import {
   Users,
   UserCheck,
@@ -935,22 +936,28 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                           {att.checkInTime || '—'}
                         </td>
                         <td className="py-3 px-2">
-                          <span
-                            className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold inline-flex items-center gap-1.5 border shadow-2xs ${
-                              isPresent
-                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                                : isLate
-                                ? 'bg-amber-50 text-amber-800 border-amber-200'
-                                : 'bg-rose-50 text-rose-800 border-rose-200'
-                            }`}
-                          >
-                            <span
-                              className={`w-1.5 h-1.5 rounded-full ${
-                                isPresent ? 'bg-emerald-500' : isLate ? 'bg-amber-500' : 'bg-rose-500'
-                              }`}
-                            />
-                            {att.status}
-                          </span>
+                          {(() => {
+                            const lateText = isLate ? formatLateDuration(att.lateMinutes) : null;
+                            return (
+                              <span
+                                title={lateText ? `Late by ${lateText}` : undefined}
+                                className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold inline-flex items-center gap-1.5 border shadow-2xs whitespace-nowrap ${
+                                  isPresent
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                    : isLate
+                                    ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                    : 'bg-rose-50 text-rose-800 border-rose-200'
+                                }`}
+                              >
+                                <span
+                                  className={`w-1.5 h-1.5 rounded-full ${
+                                    isPresent ? 'bg-emerald-500' : isLate ? 'bg-amber-500' : 'bg-rose-500'
+                                  }`}
+                                />
+                                {lateText ? `Late (${lateText})` : att.status}
+                              </span>
+                            );
+                          })()}
                         </td>
                         <td className="py-3 px-3.5 text-right">
                           {att.checkInTime && !att.checkOutTime ? (

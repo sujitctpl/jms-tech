@@ -5,8 +5,10 @@ from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Upload
 from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.schemas.employee import (
+    AttendanceOverrideRequest,
     AttendancePunchRequest,
     AttendancePunchResponse,
+    DailyAttendanceItem,
     DailyAttendanceReportResponse,
     EmployeeCreate,
     EmployeeResponse,
@@ -196,3 +198,17 @@ def get_daily_attendance_report(
         department=department,
         auto_mark_absent=auto_mark_absent,
     )
+
+
+@router.post(
+    "/api/v1/attendance/override",
+    response_model=DailyAttendanceItem,
+    status_code=status.HTTP_200_OK,
+    summary="Manually override employee daily attendance status and timestamps",
+)
+def override_daily_attendance(
+    payload: AttendanceOverrideRequest,
+    db: Session = Depends(get_db),
+) -> Any:
+    service = EmployeeService(db)
+    return service.override_attendance(payload)

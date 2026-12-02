@@ -28,8 +28,9 @@ from app.schemas.visitor import (
     WalkInCreateRequest,
 )
 from app.services.employee_service import global_employee_recognizer
-from app.vision.face_embedder import FaceEmbedder
+from app.vision.face_embedder import FaceEmbedder, get_shared_face_embedder
 from app.vision.body_embedder import BodyEmbedder
+from app.vision.vit_body_embedder import get_shared_body_embedder
 from app.vision import clothing_color
 
 # Indian Standard Time (UTC+05:30)
@@ -153,8 +154,8 @@ class VisitorService:
         self.repo = PersonIdentityRepository(db)
         self.emp_repo = EmployeeRepository(db)
         self.attendance_repo = EmployeeAttendanceRepository(db)
-        self.embedder = FaceEmbedder()
-        self.body_embedder = BodyEmbedder()
+        self.embedder = get_shared_face_embedder()
+        self.body_embedder = get_shared_body_embedder()
 
     # ------------------------------------------------------------------
     # Visit log: one {"in", "out"} segment per showroom entry. A same-day re-entry reopens the
@@ -252,6 +253,29 @@ class VisitorService:
             return datetime.fromisoformat(iso).astimezone(IST).strftime("%I:%M:%S %p")
         except Exception:
             return None
+
+    def _duplicate_record_pair(
+        self, rec_a: PersonIdentity, rec_b: PersonIdentity, crops: Dict[str, Optional[np.ndarray]]
+    ) -> Optional[tuple]:
+        """(newer, older, reid) when two open records are the same person registered twice, else None.
+
+        Decided from the two ENTRY photos against each other: a full appearance match (no veto) at
+        Re-ID >= EXIT_DUPLICATE_REID_MIN. Different look-alikes stay ambiguous. 2026-12-02 12:50: one man
+        in a striped tee was VIS-2026-1041 (12:11, exit missed) and VIS-2026-1050 (12:46 re-entry).
+        """
+        crop_a, crop_b = crops.get(rec_a.person_id), crops.get(rec_b.person_id)
+        if crop_a is None or crop_b is None:
+            return None
+        try:
+            reid, _, _, same = self.body_embedder.verify_appearance(crop_a, crop_b)
+        except Exception:
+            return None
+        if not same or reid < float(getattr(settings, "EXIT_DUPLICATE_REID_MIN", 0.86)):
+            return None
+        t_a, t_b = to_ist(rec_a.created_at), to_ist(rec_b.created_at)
+        if t_a is None or t_b is None:
+            return None
+        return (rec_a, rec_b, float(reid)) if t_a >= t_b else (rec_b, rec_a, float(reid))
 
     def _recheck_exit_match(
         self, record: PersonIdentity, exit_crop: Optional[np.ndarray], trusted: bool = False
@@ -356,51 +380,158 @@ class VisitorService:
         )
 
     def _match_departed_by_body(self, crop: np.ndarray, now_utc: datetime) -> Optional[tuple]:
-        """Find the visitor who departed earlier today and looks like `crop`.
+        """Find today's visitor that `crop` (a person entering) is coming back as.
 
-        Returns (record, combined_score) or None when there is no match or it is not clear-cut.
+        Candidates are visitors who departed earlier today, and also today's records still OPEN whose exit
+        was never seen (stricter bar, see OPEN_REENTRY_*): otherwise a missed exit turns the person's next
+        entry into a second ID (2026-12-02: VIS-2026-1041 at 12:11, exit missed, re-minted as 1050 at 12:46).
+
+        Each candidate is scored on its best photo: entry, latest exit, and up to two earlier segment photos.
+        Someone walking back in looks most like their own exit photo from minutes ago.
+        The winner must lead every other visitor by REENTRY_BODY_MARGIN, except rivals that are
+          - the same person already split across rows (photos match each other at EXIT_DUPLICATE_REID_MIN),
+            otherwise one missed re-entry blocks all later ones, and
+          - not an appearance match themselves, when the winner matched its exit photo from within
+            RECENT_REENTRY_WINDOW_S.
+        2026-12-02: one woman became VIS-2026-1071, 1091, 1093 and 1110. 13:59 matched her 20 s old exit photo
+        at 0.863 but a non-matching stranger scored 0.826; at 14:04 and 14:44 her own duplicate rows tied.
+        Returns (record, combined_score, was_open) or None when there is no match or it is not clear-cut.
         """
         reid_min = float(getattr(settings, "REENTRY_BODY_REID_MIN", 0.74))
         margin = float(getattr(settings, "REENTRY_BODY_MARGIN", 0.04))
-        today = datetime.now(IST).date()
+        open_reid_min = float(getattr(settings, "OPEN_REENTRY_REID_MIN", 0.86))
+        open_cloth_min = float(getattr(settings, "OPEN_REENTRY_CLOTH_MIN", 0.80))
+        open_min_absence = float(getattr(settings, "OPEN_REENTRY_MIN_ABSENCE_S", 60.0))
+        recent_window = float(getattr(settings, "RECENT_REENTRY_WINDOW_S", 600.0))
+        dup_reid_min = float(getattr(settings, "EXIT_DUPLICATE_REID_MIN", 0.86))
+        now_ist = datetime.now(IST)
+        today = now_ist.date()
         curr_emb = self.body_embedder.extract_embedding(crop)
         if curr_emb is None:
             return None
+        # Only today's visitors can re-enter; bound the query in SQL instead of loading the whole
+        # retention window (7 days). One hour of slack covers naive/aware timestamp handling on SQLite;
+        # the exact IST-date check below still applies.
+        day_start_utc = now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
         cands = (
             self.db.query(PersonIdentity)
             .filter(
                 PersonIdentity.is_expired.is_(False),
+                PersonIdentity.created_at >= day_start_utc - timedelta(hours=1),
             )
             .all()
         )
-        scored = []  # (reid, score, is_match, departed, record)
+
+        def load(url: Optional[str]) -> Optional[np.ndarray]:
+            if not url:
+                return None
+            path = url.lstrip("/").split("?")[0]
+            img = cv2.imread(path) if os.path.isfile(path) else None
+            return img if img is not None and img.size > 0 else None
+
+        def seconds_since_exit(cand: PersonIdentity, segs: List[dict]) -> Optional[float]:
+            out_dt = None
+            if segs and segs[-1].get("out"):
+                try:
+                    out_dt = datetime.fromisoformat(segs[-1]["out"]).astimezone(IST)
+                except Exception:
+                    out_dt = None
+            out_dt = out_dt or to_ist(cand.last_seen_at)
+            return (now_ist - out_dt).total_seconds() if out_dt else None
+
+        scored = []
         for cand in cands:
             created = to_ist(cand.created_at)
             if created is None or created.date() != today:
                 continue
-            cand_crop = None
-            if getattr(cand, "avatar_url", None):
-                c_path = cand.avatar_url.lstrip("/").split("?")[0]
-                if os.path.isfile(c_path):
-                    cand_crop = cv2.imread(c_path)
-            cand_emb = cand.get_body_embedding_vector()
-            if cand_crop is None and cand_emb is None:
+            departed = cand.exit_time is not None
+            segs = self._load_visit_log(cand)
+            latest_exit = getattr(cand, "exit_avatar_url", None) or (
+                segs[-1].get("out_img") if departed and segs else None)
+            earlier = []  # earlier segment photos, most recent first
+            for s in reversed(segs):
+                for k in ("out_img", "in_img"):
+                    u = s.get(k)
+                    if u and u not in earlier and u not in (latest_exit, cand.avatar_url):
+                        earlier.append(u)
+            refs = []  # (crop, emb, is_latest_exit)
+            entry_crop = load(getattr(cand, "avatar_url", None))
+            # Prefer the entry photo: a stored vector may come from another Re-ID model (edge OSNet).
+            entry_emb = None if entry_crop is not None else cand.get_body_embedding_vector()
+            if entry_crop is not None or entry_emb is not None:
+                refs.append((entry_crop, entry_emb, False))
+            exit_crop = load(latest_exit)
+            if exit_crop is not None:
+                refs.append((exit_crop, None, True))
+            for u in earlier[:2]:
+                c = load(u)
+                if c is not None:
+                    refs.append((c, None, False))
+            if not refs:
                 continue
-            reid_s, _, score, is_m = self.body_embedder.verify_appearance(
-                crop1=crop, crop2=cand_crop, emb1=curr_emb, emb2=cand_emb)
-            scored.append((float(reid_s), float(score), bool(is_m), cand.exit_time is not None, cand))
-        eligible = [s for s in scored if s[3] and s[2] and s[0] >= reid_min]
+            since_exit = seconds_since_exit(cand, segs) if departed else None
+            best = None  # (reid, cloth, score, is_match)
+            recent_exit = False
+            for r_crop, r_emb, is_latest_exit in refs:
+                res = tuple(self.body_embedder.verify_appearance(crop1=crop, crop2=r_crop, emb1=curr_emb, emb2=r_emb))
+                res = (float(res[0]), float(res[1]), float(res[2]), bool(res[3]))
+                if best is None or res[0] > best[0]:
+                    best = res
+                if is_latest_exit and res[3] and since_exit is not None and 0 <= since_exit <= recent_window:
+                    recent_exit = True
+            scored.append({
+                "rec": cand, "reid": best[0], "cloth": best[1], "score": best[2], "match": best[3],
+                "departed": departed, "recent_exit": recent_exit,
+                "crops": [r[0] for r in refs if r[0] is not None],
+            })
+
+        def eligible_ok(s) -> bool:
+            if s["departed"]:
+                return (s["match"] and s["reid"] >= reid_min) or s["recent_exit"]
+            # An open record is only "returning" when its person has been out of sight for a while (a record
+            # seen moments ago is someone still inside) and the body match clears the auto-match bar.
+            last = to_ist(s["rec"].last_seen_at) or to_ist(s["rec"].created_at)
+            absent = (now_ist - last).total_seconds() if last else 0.0
+            return (s["match"] and absent >= open_min_absence
+                    and s["reid"] >= open_reid_min and s["cloth"] >= open_cloth_min)
+
+        def same_person(a, b) -> bool:
+            """Two rows of one person: any of their photos match each other at the duplicate bar."""
+            for ca in a["crops"]:
+                for cb in b["crops"]:
+                    try:
+                        reid, _, _, same = self.body_embedder.verify_appearance(ca, cb)
+                    except Exception:
+                        continue
+                    if same and reid >= dup_reid_min:
+                        return True
+            return False
+
+        eligible = [s for s in scored if eligible_ok(s)]
         if not eligible:
             return None
-        best = max(eligible, key=lambda s: s[0])
-        runner_up = max([s[0] for s in scored if s[4] is not best[4]] + [0.0])
-        if best[0] - runner_up < margin:
-            logger.info("Body re-entry for %s suppressed: reid %.3f vs runner-up %.3f (margin < %.2f).",
-                        best[4].person_id, best[0], runner_up, margin)
+        best = max(eligible, key=lambda s: s["reid"])
+        runner_up, dup_ids = 0.0, []
+        for s in scored:
+            if s is best:
+                continue
+            if best["reid"] - s["reid"] >= margin:
+                runner_up = max(runner_up, s["reid"])
+                continue
+            if best["recent_exit"] and not s["match"]:
+                continue  # fresh exit-photo match vs a rival that is not even an appearance match
+            if same_person(best, s):
+                dup_ids.append(s["rec"].person_id)
+                continue
+            logger.info("Body re-entry for %s suppressed: reid %.3f vs %s at %.3f (margin < %.2f).",
+                        best["rec"].person_id, best["reid"], s["rec"].person_id, s["reid"], margin)
             return None
-        logger.info("Body re-entry matched departed visitor %s (reid %.3f, runner-up %.3f).",
-                    best[4].person_id, best[0], runner_up)
-        return best[4], best[1]
+        was_open = not best["departed"]
+        logger.info("Body re-entry matched %s visitor %s (reid %.3f, cloth %.3f, runner-up %.3f%s%s).",
+                    "OPEN (exit missed)" if was_open else "departed", best["rec"].person_id, best["reid"],
+                    best["cloth"], runner_up, ", via recent exit photo" if best["recent_exit"] else "",
+                    f", same person as {', '.join(dup_ids)}" if dup_ids else "")
+        return best["rec"], best["score"], was_open
 
     def _link_tracker_to_identity(
         self,
@@ -658,7 +789,9 @@ class VisitorService:
             tagging_status=tagging_status,
             visit_purpose=visit_purpose,
         )
-        all_records = self.repo.list_visitors(tagging_status=None, visit_purpose=None)
+        # The dashboard polls without filters every 2.5 s: then both queries are identical, so reuse it.
+        unfiltered = all((not f) or f.lower() == "all" for f in (tagging_status, visit_purpose))
+        all_records = records if unfiltered else self.repo.list_visitors(tagging_status=None, visit_purpose=None)
 
         tagged = sum(1 for r in all_records if r.tagging_status == "Tagged" or r.visit_purpose)
         untagged = sum(1 for r in all_records if (r.tagging_status == "Untagged" or not r.tagging_status) and not r.visit_purpose)
@@ -991,6 +1124,7 @@ class VisitorService:
 
         vetoed_pids = {excluded_pid} if excluded_pid else set()
         exit_match_note = None
+        forced_review_reason: Optional[str] = None  # set by the ViT review band: always ask staff
         dbg: Optional[dict] = None
         if payload.exit_time:
             dbg = {
@@ -1192,6 +1326,11 @@ class VisitorService:
                 eligible = []  # (combined score, reid, clothing, candidate) passing is_match/dwell/score
                 all_reids = {}  # person_id -> reid, every candidate scored (for the weak-band margin)
                 weak_band = []  # (reid, clothing, candidate, why) with 0.60 <= reid < 0.70 and clothing backing
+                # ViT review band: (reid, clothing, candidate) just under the match threshold, no veto
+                review_cfg = getattr(self.body_embedder, "review_band", None)
+                review_band = []
+                rival_reids = {}  # person_id -> reid of plausible alternatives (no veto, clothing not contradicting)
+                cand_crops = {}  # person_id -> entry photo, for the duplicate-record check in the ambiguity guard
                 for active_cand in active_cands:
                     if active_cand.person_id in vetoed_pids:
                         continue
@@ -1240,6 +1379,7 @@ class VisitorService:
                         cand_b_emb = active_cand.get_body_embedding_vector()
 
                     if cand_b_emb is not None or cand_crop is not None:
+                        cand_crops[active_cand.person_id] = cand_crop
                         reid_s, clothing_s, app_score, is_match = self.body_embedder.verify_appearance(
                             crop1=exit_crop_img,
                             crop2=cand_crop,
@@ -1263,13 +1403,21 @@ class VisitorService:
                         if _veto:
                             dbg["candidates"][-1]["veto"] = _veto
                         all_reids[active_cand.person_id] = float(reid_s)
-                        if (not is_match and time_in_store >= 7.0 and cand_crop is not None
+                        if (getattr(self.body_embedder, "allow_weak_band", True)
+                                and not is_match and time_in_store >= 7.0 and cand_crop is not None
                                 and clothing_color.WEAK_REID_MIN <= reid_s < 0.70):
                             ok_w, why_w = clothing_color.weak_reid_support(
                                 clothing_color.describe(exit_crop_img), clothing_color.describe(cand_crop))
                             dbg["candidates"][-1]["weak_band"] = why_w if ok_w else f"rejected: {why_w}"
                             if ok_w:
                                 weak_band.append((float(reid_s), float(clothing_s), active_cand, why_w))
+                        if review_cfg and not _veto and clothing_s >= review_cfg.get("rival_cloth_min", 0.0):
+                            rival_reids[active_cand.person_id] = float(reid_s)
+                        if (review_cfg and not is_match and not _veto and time_in_store >= 7.0
+                                and review_cfg["reid_min"] <= reid_s < review_cfg["reid_max"]
+                                and clothing_s >= review_cfg["cloth_min"]):
+                            review_band.append((float(reid_s), float(clothing_s), active_cand))
+                            dbg["candidates"][-1]["review_band"] = True
                         if is_match and time_in_store >= 7.0 and app_score >= 0.48:
                             eligible.append((float(app_score), float(reid_s), float(clothing_s), active_cand))
 
@@ -1297,6 +1445,25 @@ class VisitorService:
                 # A Re-ID override already proved a clear separation, so it skips this score-based guard.
                 if (best_body_match and not reid_override and second_body_sim > 0.0
                         and (best_body_sim - second_body_sim) < 0.03):
+                    runner = max((e for e in eligible if e[3] is not best_body_match), key=lambda e: e[0])
+                    dup = self._duplicate_record_pair(best_body_match, runner[3], cand_crops)
+                    if dup is not None:
+                        # One person registered twice (a missed exit, then a re-entry minted a new ID): both
+                        # records match the exit equally because they are the same person. Depart the newer
+                        # visit and ask staff to merge the stale one.
+                        newer, older, pair_reid = dup
+                        if newer is not best_body_match:
+                            best_body_sim, best_reid_score, best_color_sim, best_body_match = runner
+                        forced_review_reason = f"possible duplicate of {older.person_id}, please merge"
+                        dbg["duplicate_pair"] = {"departed": newer.person_id, "stale": older.person_id,
+                                                 "entry_photos_reid": round(pair_reid, 3)}
+                        logger.info(
+                            "Exit tie between %s and %s resolved as one person registered twice (entry photos "
+                            "reid %.3f): departed newer %s, flagged for merge.",
+                            newer.person_id, older.person_id, pair_reid, newer.person_id,
+                        )
+                if (best_body_match and not reid_override and second_body_sim > 0.0
+                        and (best_body_sim - second_body_sim) < 0.03 and "duplicate_pair" not in dbg):
                     logger.warning(
                         "Ambiguous body exit match for tracker %s: best %s=%.3f vs runner-up=%.3f (margin < 0.03). Suppressed.",
                         payload.tracker_id,
@@ -1326,6 +1493,31 @@ class VisitorService:
                         logger.info(
                             "Exit resolved via weak Re-ID band: %s reid=%.3f (runner-up %.3f, margin %.3f), %s.",
                             w_cand.person_id, w_reid, runner_up, w_margin, w_why,
+                        )
+
+                # ViT review band: just under the match threshold, same-person and stranger scores overlap.
+                # Record the exit only for a clear Re-ID leader with strongly agreeing clothing, and always
+                # flag it for staff. Competition is every other plausible visitor (no veto, clothing not
+                # contradicting); 0.50 (typical stranger Re-ID) when there is none.
+                if not best_body_match and review_band and "ambiguous" not in dbg:
+                    r_reid, r_cloth, r_cand = max(review_band, key=lambda t: t[0])
+                    runner_up = max([r for pid, r in rival_reids.items() if pid != r_cand.person_id] + [0.50])
+                    r_margin = r_reid - runner_up
+                    dbg["review_band"] = {"best": r_cand.person_id, "reid": round(r_reid, 3), "cloth": round(r_cloth, 3),
+                                          "runner_up_reid": round(runner_up, 3), "margin": round(r_margin, 3),
+                                          "accepted": r_margin >= review_cfg["margin"]}
+                    if r_margin >= review_cfg["margin"]:
+                        best_body_match = r_cand
+                        best_reid_score = r_reid
+                        best_color_sim = r_cloth
+                        best_body_sim = float(0.60 * r_reid + 0.40 * r_cloth)
+                        forced_review_reason = (
+                            f"{best_body_sim*100:.0f}% match (Re-ID {r_reid*100:.0f}% below the "
+                            f"{review_cfg['reid_max']*100:.0f}% auto-match bar), please confirm"
+                        )
+                        logger.info(
+                            "Exit resolved via ViT review band: %s reid=%.3f cloth=%.3f (runner-up %.3f, margin %.3f). Flagged for review.",
+                            r_cand.person_id, r_reid, r_cloth, runner_up, r_margin,
                         )
 
                 if best_body_match:
@@ -1377,7 +1569,7 @@ class VisitorService:
                 record.notes = f"{record.notes} | {exit_match_note}" if record.notes else exit_match_note
             # Grey-zone recheck: a doubtful body match is re-verified with stricter clothing evidence.
             # The exit is still recorded, but a failed recheck is flagged so staff can confirm or undo it.
-            review_reason = self._recheck_exit_match(record, exit_crop_img, trusted=direct_trusted)
+            review_reason = forced_review_reason or self._recheck_exit_match(record, exit_crop_img, trusted=direct_trusted)
             if review_reason:
                 review_note = f"Needs Review: {review_reason}"
                 # Dedupe only against flags written for THIS exit (after the latest score). A flag with identical
@@ -1882,7 +2074,7 @@ class VisitorService:
                                 c_path = history_cand.avatar_url.lstrip("/").split("?")[0]
                                 if os.path.isfile(c_path):
                                     cand_crop = cv2.imread(c_path)
-                            cand_b_emb = history_cand.get_body_embedding_vector()
+                            cand_b_emb = None if cand_crop is not None else history_cand.get_body_embedding_vector()
                             is_body1 = bool(face_img is not None and face_img.shape[0] >= 160 and face_img.shape[1] >= 80)
                             is_body2 = bool(cand_crop is not None and cand_crop.shape[0] >= 160 and cand_crop.shape[1] >= 80)
                             if is_body1 and is_body2:
@@ -1944,12 +2136,13 @@ class VisitorService:
             curr_body_emb = self.body_embedder.extract_embedding(face_img)
             if curr_body_emb is not None:
                 for cand in recent_active:
-                    cand_b_emb = cand.get_body_embedding_vector()
                     cand_crop = None
                     if getattr(cand, "avatar_url", None):
                         c_path = cand.avatar_url.lstrip("/").split("?")[0]
                         if os.path.isfile(c_path):
                             cand_crop = cv2.imread(c_path)
+                    # Prefer the entry photo: a stored vector may come from another Re-ID model (edge OSNet).
+                    cand_b_emb = None if cand_crop is not None else cand.get_body_embedding_vector()
                     if cand_b_emb is not None or cand_crop is not None:
                         r_sim, c_sim, app_score, is_m = self.body_embedder.verify_appearance(
                             crop1=face_img,
@@ -1978,7 +2171,17 @@ class VisitorService:
                 and face_img is not None and face_img.shape[0] >= 160 and face_img.shape[1] >= 80):
             reentry = self._match_departed_by_body(face_img, now_utc)
             if reentry is not None:
-                rec, score = reentry
+                rec, score, was_open = reentry
+                if was_open:
+                    # Exit was never seen: end the previous visit when the person was last seen, then
+                    # resume the same record (_reopen_visit closes the open segment at last_seen_at).
+                    last_seen_ist = to_ist(rec.last_seen_at) or to_ist(rec.created_at)
+                    if last_seen_ist:
+                        rec.exit_time = last_seen_ist.strftime("%I:%M %p")
+                    note = "Exit not seen, closed at re-entry"
+                    if note not in (rec.notes or "") and len(f"{rec.notes} | {note}") <= 480:
+                        rec.notes = f"{rec.notes} | {note}" if rec.notes else note
+                    rec.is_waiting = False
                 return self._reopen_visit(rec, req, now_utc, score, face_img)
 
         # Extended recency safety net: Match visitors active in the showroom today (within 2 hours)
@@ -2093,9 +2296,11 @@ class VisitorService:
         if getattr(req, "appearance", None):
             note_text = f"Appearance: {req.appearance} | Tracker #{req.tracker_id or 'auto'}"
 
-        # Extract full-body OSNet Person Re-ID embedding from the arrival body snapshot
+        # Body Re-ID embedding from the arrival snapshot. The edge always sends OSNet vectors, which are
+        # meaningless to compare with CLIP-ReID ones (same 512 dims, different space): use them only
+        # when the backend embedder is OSNet too, otherwise re-extract with the backend's model.
         body_embedding = None
-        if getattr(req, "body_embedding", None):
+        if getattr(req, "body_embedding", None) and getattr(self.body_embedder, "model_name", "osnet") == "osnet":
             body_embedding = np.array(req.body_embedding, dtype=np.float32)
         elif face_img is not None and face_img.size > 0:
             body_embedding = self.body_embedder.extract_embedding(face_img)
