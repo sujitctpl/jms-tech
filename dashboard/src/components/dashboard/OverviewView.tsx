@@ -566,7 +566,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                             {visits}
                           </div>
                           <div className="text-[11px] text-slate-400 mt-0.5 flex items-center gap-1.5">
-                            <span>Cumulative Visits</span>
+                            <span>Unique Visitors</span>
                             <span className="text-slate-600">•</span>
                             <span className={`${theme.active} font-semibold`}>{active} active now</span>
                           </div>

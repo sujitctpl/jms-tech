@@ -650,15 +650,67 @@ def test_day_segments_pair_checkins_and_checkouts(db_session):
 
     punch(10, 8, "CHECK_IN")
     punch(10, 51, "CHECK_OUT")
-    punch(11, 14, "CHECK_IN")
-    punch(12, 0, "CHECK_IN")   # previous visit never exited -> MISSING
+    punch(11, 14, "CHECK_IN")  # re-entry after a real exit -> new segment
+    punch(12, 0, "CHECK_IN")   # already inside: only a sighting, no new segment / MISSING exit
     punch(13, 37, "CHECK_OUT")
     punch(17, 0, "CHECK_IN")   # still inside
 
     segs = att_repo.get_day_segments(emp.id, day)
     assert [(s["check_in"].hour, s["check_out"].hour if s["check_out"] else None) for s in segs] == [
-        (10, 10), (11, None), (12, 13), (17, None),
+        (10, 10), (11, 13), (17, None),
     ]
+
+
+def test_sightings_never_create_entry_or_missing_exit(db_session):
+    """Attendance starts only at the entry-line crossing; later sightings are PRESENCE."""
+    from app.db.models.employee_attendance import EmployeeAttendanceLog
+
+    emp_repo = EmployeeRepository(db_session)
+    att_repo = EmployeeAttendanceRepository(db_session)
+    emp = emp_repo.create(employee_id="EMP-SIGHT", name="Sight Tester", department="Sales")
+    utc = datetime.timezone.utc
+    day = datetime.date(2026, 10, 30)
+
+    def punch(h, m, kind):
+        return att_repo.record_attendance_event(
+            employee_id="EMP-SIGHT",
+            event_time=datetime.datetime(2026, 10, 30, h, m, tzinfo=utc),
+            event_type=kind,
+            debounce_seconds=0,
+        )
+
+    # Seen on an interior camera before crossing the entry line: flagged for review, no check-in.
+    log, daily = punch(3, 50, "PRESENCE")
+    assert log is not None and daily.status == "ENTRY_NOT_CAPTURED" and daily.first_check_in is None
+    assert att_repo.get_day_segments(emp.id, day) == []
+
+    # Entry-line crossing -> the one check-in (clears the review flag automatically).
+    _, daily = punch(4, 0, "CHECK_IN")
+    assert daily.first_check_in is not None and daily.status in ("PRESENT", "LATE")
+
+    # Repeated sightings / repeat CHECK_INs all day: no new segment, no MISSING exit.
+    for h in (5, 6, 7):
+        log, _ = punch(h, 0, "CHECK_IN")
+        assert log.event_type == "PRESENCE"
+        punch(h, 30, "PRESENCE")
+    segs = att_repo.get_day_segments(emp.id, day)
+    assert len(segs) == 1 and segs[0]["check_out"] is None
+
+    # Exit, then the exit camera keeps seeing them: only the first CHECK_OUT counts.
+    punch(12, 0, "CHECK_OUT")
+    log, daily = punch(12, 10, "CHECK_OUT")
+    assert log.event_type == "PRESENCE"
+    segs = att_repo.get_day_segments(emp.id, day)
+    assert len(segs) == 1 and segs[0]["check_out"].hour == 12 and segs[0]["check_out"].minute == 0
+    assert daily.last_check_out.minute == 0
+
+    kinds = [
+        lg.event_type
+        for lg in db_session.query(EmployeeAttendanceLog)
+        .filter(EmployeeAttendanceLog.employee_id == emp.id)
+        .order_by(EmployeeAttendanceLog.timestamp)
+    ]
+    assert kinds.count("CHECK_IN") == 1 and kinds.count("CHECK_OUT") == 1
 
 
 def test_daily_report_live_work_hours_when_on_duty(db_session):
@@ -870,3 +922,381 @@ def test_resolve_is_exit_camera(tmp_path, monkeypatch):
     (tmp_path / "camera_config.json").write_text(json.dumps(cfg), encoding="utf-8")
     assert _resolve_is_exit_camera(cam_id, None) is True
     assert _resolve_is_exit_camera(uuid.uuid4(), None) is False
+
+
+def test_attendance_punch_saves_checkin_and_checkout_images(db_session, client, tmp_path, monkeypatch):
+    """CHECK_IN and CHECK_OUT punches with snapshot_base64 persist images and return URLs in daily report."""
+    import base64
+    import numpy as np
+    import cv2
+
+    monkeypatch.chdir(tmp_path)
+
+    emp_repo = EmployeeRepository(db_session)
+    emp_repo.create(
+        employee_id="EMP-SNAP-01",
+        name="Snapshot Tester",
+        department="Sales",
+    )
+
+    img = np.zeros((40, 40, 3), dtype=np.uint8)
+    ok, buf = cv2.imencode(".jpg", img)
+    assert ok
+    b64_img = base64.b64encode(buf.tobytes()).decode("ascii")
+
+    res_in = client.post(
+        "/api/v1/attendance/punch",
+        json={
+            "employee_id": "EMP-SNAP-01",
+            "event_type": "CHECK_IN",
+            "confidence": 0.94,
+            "snapshot_base64": b64_img,
+        },
+    )
+    assert res_in.status_code == 200
+    data_in = res_in.json()
+    assert data_in["check_in_image_url"] is not None
+    assert data_in["check_in_image_url"].startswith("/static/uploads/employee_attendance/")
+    assert (tmp_path / data_in["check_in_image_url"].lstrip("/")).exists()
+
+    res_out = client.post(
+        "/api/v1/attendance/punch",
+        json={
+            "employee_id": "EMP-SNAP-01",
+            "event_type": "CHECK_OUT",
+            "confidence": 0.95,
+            "snapshot_base64": b64_img,
+        },
+    )
+    assert res_out.status_code == 200
+    data_out = res_out.json()
+    assert data_out["check_out_image_url"] is not None
+    assert data_out["check_out_image_url"].startswith("/static/uploads/employee_attendance/")
+    assert (tmp_path / data_out["check_out_image_url"].lstrip("/")).exists()
+
+    rep = client.get("/api/v1/attendance/daily")
+    assert rep.status_code == 200
+    rec = next(r for r in rep.json()["records"] if r["employee_id"] == "EMP-SNAP-01")
+    assert rec["check_in_image_url"] == data_in["check_in_image_url"]
+    assert rec["check_out_image_url"] == data_out["check_out_image_url"]
+    assert len(rec["segments"]) == 1
+    assert rec["segments"][0]["check_in_image_url"] == data_in["check_in_image_url"]
+    assert rec["segments"][0]["check_out_image_url"] == data_out["check_out_image_url"]
+
+
+def test_staff_snapshot_uses_body_box_that_contains_the_face():
+    """A wide desk-person box that greedily claimed a neighbour's face must not be used for the photo."""
+    import numpy as np
+    from local_detector import resolve_staff_body_box, crop_person_box
+
+    frame_shape = (720, 1280, 3)
+    desk_person = (300.0, 150.0, 900.0, 600.0)   # wide seated box (wrongly associated)
+    employee = (250.0, 380.0, 520.0, 720.0)      # employee's own body box
+    face = (330.0, 420.0, 420.0, 520.0)          # employee's face, at the desk box's lower-left corner
+
+    chosen = resolve_staff_body_box(face, desk_person, [desk_person, employee], frame_shape)
+    assert chosen == employee
+
+    # Preferred box is kept when the face really sits in it.
+    assert resolve_staff_body_box(face, employee, [desk_person, employee], frame_shape) == employee
+
+    # No tracked body fits: synthesize a region around the face that contains it fully.
+    synth = resolve_staff_body_box(face, None, [desk_person], frame_shape)
+    assert synth[0] <= face[0] and synth[2] >= face[2] and synth[1] <= face[1] and synth[3] > face[3]
+
+    # Crop keeps the box's natural aspect (no letterbox canvas).
+    frame = np.full(frame_shape, 128, dtype=np.uint8)
+    crop = crop_person_box(frame, employee)
+    box_ar = (employee[3] - employee[1]) / (employee[2] - employee[0])
+    assert abs(crop.shape[0] / crop.shape[1] - box_ar) < 0.15
+
+
+# ---------------------------------------------------------------------------
+# Entry not captured: seen inside without an entry-line crossing -> owner review
+# ---------------------------------------------------------------------------
+
+def _sighting_setup(db_session, emp_code):
+    emp_repo = EmployeeRepository(db_session)
+    att_repo = EmployeeAttendanceRepository(db_session)
+    emp = emp_repo.create(employee_id=emp_code, name=f"{emp_code} Tester", department="Sales")
+    return emp, att_repo
+
+
+def test_sighting_without_entry_is_flagged_not_absent(db_session, client):
+    emp, att_repo = _sighting_setup(db_session, "EMP-ENC-1")
+    today = datetime.datetime.now().date()
+    seen_at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=20)
+
+    # Report runs first (auto-marks ABSENT), then the interior camera sees the employee.
+    client.get("/api/v1/attendance/daily")
+    att_repo.record_attendance_event(
+        employee_id="EMP-ENC-1", event_type="PRESENCE", event_time=seen_at,
+        snapshot_url="/static/uploads/employee_attendance/seen.jpg",
+    )
+    # Later sightings keep the first time/photo.
+    att_repo.record_attendance_event(
+        employee_id="EMP-ENC-1", event_type="PRESENCE", event_time=seen_at + datetime.timedelta(minutes=10),
+        snapshot_url="/static/uploads/employee_attendance/later.jpg",
+    )
+    assert att_repo.wants_first_seen_snapshot("EMP-ENC-1") is False
+
+    rep = client.get("/api/v1/attendance/daily").json()
+    rec = next(r for r in rep["records"] if r["employee_id"] == "EMP-ENC-1")
+    assert rec["status"] == "ENTRY_NOT_CAPTURED"
+    assert rec["first_check_in"] is None
+    assert rec["first_seen_image_url"] == "/static/uploads/employee_attendance/seen.jpg"
+    assert datetime.datetime.fromisoformat(rec["first_seen_at"]).replace(tzinfo=None) == seen_at.replace(tzinfo=None)
+    assert rep["entry_not_captured_count"] >= 1
+    assert rec["date"] == today.isoformat()
+
+
+def test_confirm_entry_records_check_in_at_first_sighting(db_session, client):
+    emp, att_repo = _sighting_setup(db_session, "EMP-ENC-2")
+    seen_at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=30)
+    att_repo.record_attendance_event(
+        employee_id="EMP-ENC-2", event_type="PRESENCE", event_time=seen_at,
+        snapshot_url="/static/uploads/employee_attendance/seen2.jpg",
+    )
+
+    res = client.post("/api/v1/attendance/review-entry", json={"employee_id": "EMP-ENC-2", "action": "CONFIRM"})
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["status"] in ("PRESENT", "LATE")
+    assert data["entry_review"] == "CONFIRMED"
+    assert data["check_in_image_url"] == "/static/uploads/employee_attendance/seen2.jpg"
+    assert datetime.datetime.fromisoformat(data["first_check_in"]).replace(tzinfo=None) == seen_at.replace(tzinfo=None)
+    assert len(data["segments"]) == 1 and data["segments"][0]["check_out"] is None
+
+    # A second review is a conflict (nothing awaiting review any more).
+    again = client.post("/api/v1/attendance/review-entry", json={"employee_id": "EMP-ENC-2", "action": "CONFIRM"})
+    assert again.status_code == 409
+
+
+def test_reject_entry_marks_absent_and_stops_reflagging(db_session, client):
+    emp, att_repo = _sighting_setup(db_session, "EMP-ENC-3")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    att_repo.record_attendance_event(
+        employee_id="EMP-ENC-3", event_type="PRESENCE", event_time=now - datetime.timedelta(minutes=40),
+    )
+
+    res = client.post("/api/v1/attendance/review-entry", json={"employee_id": "EMP-ENC-3", "action": "REJECT"})
+    assert res.status_code == 200, res.text
+    assert res.json()["status"] == "ABSENT"
+
+    # More sightings (e.g. a face false-match) don't bring the flag back...
+    _, daily = att_repo.record_attendance_event(
+        employee_id="EMP-ENC-3", event_type="PRESENCE", event_time=now - datetime.timedelta(minutes=5),
+    )
+    assert daily.status == "ABSENT"
+    assert att_repo.wants_first_seen_snapshot("EMP-ENC-3") is False
+
+    # ...but a real entry-line crossing still checks them in.
+    _, daily = att_repo.record_attendance_event(
+        employee_id="EMP-ENC-3", event_type="CHECK_IN", event_time=now,
+    )
+    assert daily.status in ("PRESENT", "LATE") and daily.first_check_in is not None
+
+
+def test_review_entry_rejects_bad_action(db_session, client):
+    emp, att_repo = _sighting_setup(db_session, "EMP-ENC-4")
+    att_repo.record_attendance_event(employee_id="EMP-ENC-4", event_type="PRESENCE")
+    res = client.post("/api/v1/attendance/review-entry", json={"employee_id": "EMP-ENC-4", "action": "MAYBE"})
+    assert res.status_code == 400
+
+
+def test_confirm_entry_with_owner_entered_time(db_session, client):
+    emp, att_repo = _sighting_setup(db_session, "EMP-ENC-5")
+    seen_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0) - datetime.timedelta(minutes=30)
+    att_repo.record_attendance_event(employee_id="EMP-ENC-5", event_type="PRESENCE", event_time=seen_at)
+
+    # Later than the first sighting -> rejected, still awaiting review.
+    later = (seen_at + datetime.timedelta(minutes=5)).isoformat()
+    res = client.post("/api/v1/attendance/review-entry",
+                      json={"employee_id": "EMP-ENC-5", "action": "CONFIRM", "check_in_time": later})
+    assert res.status_code == 400
+
+    # Earlier real entry time -> used as the check-in.
+    real_entry = seen_at - datetime.timedelta(minutes=12)
+    res = client.post("/api/v1/attendance/review-entry",
+                      json={"employee_id": "EMP-ENC-5", "action": "CONFIRM", "check_in_time": real_entry.isoformat()})
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert datetime.datetime.fromisoformat(data["first_check_in"]).replace(tzinfo=None) == real_entry.replace(tzinfo=None)
+    assert data["entry_review"] == "CONFIRMED"
+
+
+def test_manual_absent_override_is_a_fresh_start_for_sightings(db_session, client):
+    """Edit-form Absent clears the day; a later sighting must flag it again (unlike Reject)."""
+    emp, att_repo = _sighting_setup(db_session, "EMP-ENC-6")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    att_repo.record_attendance_event(employee_id="EMP-ENC-6", event_type="PRESENCE",
+                                     event_time=now - datetime.timedelta(minutes=10))
+
+    res = client.post("/api/v1/attendance/override", json={"employee_id": "EMP-ENC-6", "status": "ABSENT"})
+    assert res.status_code == 200 and res.json()["status"] == "ABSENT"
+
+    _, daily = att_repo.record_attendance_event(employee_id="EMP-ENC-6", event_type="PRESENCE", event_time=now)
+    assert daily.status == "ENTRY_NOT_CAPTURED"
+    assert daily.entry_review is None
+
+
+def _jpg_b64(shade: int) -> str:
+    import base64
+    import cv2
+
+    img = np.full((40, 40, 3), shade, dtype=np.uint8)
+    ok, buf = cv2.imencode(".jpg", img)
+    assert ok
+    return base64.b64encode(buf.tobytes()).decode("ascii")
+
+
+def test_manual_checkout_has_no_photo(db_session, client, tmp_path, monkeypatch):
+    """Dashboard Check Out (no photo) records no checkout photo, not an earlier sighting's;
+    replaced sighting photos are deleted, the check-in photo is kept."""
+    monkeypatch.chdir(tmp_path)
+    EmployeeRepository(db_session).create(employee_id="EMP-LS-01", name="Last Seen", department="Sales")
+    base = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=60)
+
+    def punch(minutes, event_type, shade=None):
+        body = {
+            "employee_id": "EMP-LS-01",
+            "event_type": event_type,
+            "timestamp": (base + datetime.timedelta(minutes=minutes)).isoformat(),
+        }
+        if shade is not None:
+            body["snapshot_base64"] = _jpg_b64(shade)
+        res = client.post("/api/v1/attendance/punch", json=body)
+        assert res.status_code == 200, res.text
+        return res.json()
+
+    check_in_url = punch(0, "CHECK_IN", 10)["check_in_image_url"]
+    assert check_in_url
+
+    punch(10, "PRESENCE", 80)
+    first_seen_file = db_session.query(EmployeeDailyAttendance).one().last_seen_image_url
+    assert first_seen_file and first_seen_file != check_in_url
+    punch(20, "PRESENCE", 160)
+    daily = db_session.query(EmployeeDailyAttendance).one()
+    db_session.refresh(daily)
+    latest = daily.last_seen_image_url
+    assert latest and latest != first_seen_file
+    assert not (tmp_path / first_seen_file.lstrip("/")).exists()  # replaced photo removed
+    assert (tmp_path / check_in_url.lstrip("/")).exists()  # check-in photo kept
+
+    out = punch(30, "CHECK_OUT")  # manual: no photo
+    assert out["check_out_image_url"] is None
+
+    rec = next(r for r in client.get("/api/v1/attendance/daily").json()["records"] if r["employee_id"] == "EMP-LS-01")
+    assert rec["last_check_out"] is not None
+    assert rec["check_out_image_url"] is None
+    assert rec["segments"][0]["check_out_image_url"] is None
+    assert rec["check_in_image_url"] == check_in_url
+
+    # Sightings after checkout don't keep photos (not checked in anymore).
+    assert EmployeeAttendanceRepository(db_session).wants_presence_snapshot("EMP-LS-01") is False
+
+
+def test_reentry_manual_checkout_does_not_reuse_previous_visit_photo(db_session, client, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    EmployeeRepository(db_session).create(employee_id="EMP-LS-02", name="Re Entry", department="Sales")
+    base = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=90)
+
+    def punch(minutes, event_type, shade=None):
+        body = {
+            "employee_id": "EMP-LS-02",
+            "event_type": event_type,
+            "timestamp": (base + datetime.timedelta(minutes=minutes)).isoformat(),
+        }
+        if shade is not None:
+            body["snapshot_base64"] = _jpg_b64(shade)
+        return client.post("/api/v1/attendance/punch", json=body).json()
+
+    punch(0, "CHECK_IN", 10)
+    punch(10, "PRESENCE", 80)
+    first_out = punch(20, "CHECK_OUT", 120)["check_out_image_url"]  # camera exit, with a photo
+    assert first_out
+
+    punch(40, "CHECK_IN", 200)  # back in, with its own photo
+    second_out = punch(50, "CHECK_OUT")  # manual: no photo
+    assert second_out["check_out_image_url"] is None  # not the first visit's exit photo
+    rec = next(
+        r for r in client.get("/api/v1/attendance/daily").json()["records"] if r["employee_id"] == "EMP-LS-02"
+    )
+    assert [s["check_out_image_url"] for s in rec["segments"]] == [first_out, None]
+    assert rec["check_out_image_url"] is None
+
+
+def test_exit_camera_never_checks_in(db_session, tmp_path, monkeypatch):
+    """A CHECK_IN punch from a camera marked is_exit is only a sighting; its CHECK_OUT still works."""
+    import json
+
+    monkeypatch.chdir(tmp_path)
+    exit_cam = uuid.uuid4()
+    entry_cam = uuid.uuid4()
+    (tmp_path / "camera_config.json").write_text(json.dumps({"cameras": {
+        "101": {"camera_id": str(entry_cam), "is_exit": False},
+        "301": {"camera_id": str(exit_cam), "is_exit": True},
+    }}))
+    EmployeeRepository(db_session).create(employee_id="EMP-EXIT-1", name="Exit Cam", department="Sales")
+    att_repo = EmployeeAttendanceRepository(db_session)
+    base = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=60)
+
+    log, daily = att_repo.record_attendance_event(
+        employee_id="EMP-EXIT-1", camera_id=exit_cam, event_type="CHECK_IN", event_time=base,
+    )
+    assert log.event_type == "PRESENCE"
+    assert daily is None or daily.first_check_in is None
+
+    # The entrance camera still checks in, and the exit camera still checks out.
+    _, daily = att_repo.record_attendance_event(
+        employee_id="EMP-EXIT-1", camera_id=entry_cam, event_type="CHECK_IN",
+        event_time=base + datetime.timedelta(minutes=5),
+    )
+    assert daily.first_check_in is not None
+    log, daily = att_repo.record_attendance_event(
+        employee_id="EMP-EXIT-1", camera_id=exit_cam, event_type="CHECK_OUT",
+        event_time=base + datetime.timedelta(minutes=30),
+    )
+    assert log.event_type == "CHECK_OUT" and daily.last_check_out is not None
+
+    # Seen on the exit camera again: no new check-in segment.
+    log, _ = att_repo.record_attendance_event(
+        employee_id="EMP-EXIT-1", camera_id=exit_cam, event_type="CHECK_IN",
+        event_time=base + datetime.timedelta(minutes=40),
+    )
+    assert log.event_type == "PRESENCE"
+    emp = db_session.query(Employee).filter(Employee.employee_id == "EMP-EXIT-1").one()
+    assert len(att_repo.get_day_segments(emp.id, (base.astimezone(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))).date())) == 1
+
+
+
+def test_showroom_hours_drive_lateness(db_session, tmp_path, monkeypatch):
+    """Lateness is measured from the showroom opening time (Settings), not a per-employee shift."""
+    from app.core import showroom_hours
+
+    monkeypatch.setattr(showroom_hours, "SHOWROOM_HOURS_PATH", str(tmp_path / "showroom_hours.json"))
+    emp_repo = EmployeeRepository(db_session)
+    att_repo = EmployeeAttendanceRepository(db_session)
+    day = datetime.date(2026, 12, 3)
+
+    # The employee's own stored shift start (08:00) must be ignored.
+    emp_repo.create(employee_id="EMP-3001", name="Kunal", department="Sales",
+                    shift_start_time=datetime.time(8, 0), late_grace_minutes=0)
+    showroom_hours.save_showroom_hours(datetime.time(9, 30), datetime.time(20, 30))
+
+    check_in = datetime.datetime(2026, 12, 3, 5, 28, tzinfo=datetime.timezone.utc)  # 10:58 IST
+    _, daily = att_repo.record_attendance_event(employee_id="EMP-3001", event_time=check_in,
+                                                event_type="CHECK_IN", debounce_seconds=60)
+    assert daily.status == "LATE" and daily.late_minutes == 88  # vs 09:30
+
+    # Owner moves opening to 10:30 -> today's check-in is re-evaluated to 28 min late.
+    showroom_hours.save_showroom_hours(datetime.time(10, 30), datetime.time(20, 30))
+    assert att_repo.recompute_lateness(day) == 1
+    daily = att_repo._get_daily(daily.employee_id, day)
+    assert daily.status == "LATE" and daily.late_minutes == 28
+
+    # Opening after the check-in clears lateness.
+    showroom_hours.save_showroom_hours(datetime.time(11, 0), datetime.time(20, 30))
+    att_repo.recompute_lateness(day)
+    daily = att_repo._get_daily(daily.employee_id, day)
+    assert daily.status == "PRESENT" and daily.is_late is False and daily.late_minutes == 0

@@ -68,7 +68,7 @@ export const ReportsView: React.FC = () => {
   return (
     <div className="space-y-6 pb-12">
       {/* Header */}
-      <div>
+      <div className="page-header">
         <h1 className="text-2xl font-bold font-['Outfit'] text-slate-900">Showroom Analytics & CSV Reports</h1>
         <p className="text-xs text-slate-500 mt-1">
           Export dealership footfall logs, employee attendance audits, and executive conversion summaries.

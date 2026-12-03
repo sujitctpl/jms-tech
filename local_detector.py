@@ -7,6 +7,7 @@ to the central FastAPI dashboard without streaming video over the network.
 """
 
 import argparse
+import base64
 import json
 import math
 import os
@@ -17,6 +18,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -146,9 +148,19 @@ class DashboardSyncClient:
         self._dropped = False
         self._last_replay_check = 0.0
         self.spill_path = os.path.join(SPILL_DIR, f"{re.sub(r'[^A-Za-z0-9_-]', '_', str(camera_id))}.jsonl")
+        # Set by the main loop: track_id -> True on an exit camera / inside the drawn exit box.
+        self.exit_area_checker: Optional[Callable[[Any], bool]] = None
 
         self.worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
         self.worker_thread.start()
+
+    def _in_exit_area(self, tracker_id: Any) -> bool:
+        if self.exit_area_checker is None or tracker_id is None:
+            return False
+        try:
+            return bool(self.exit_area_checker(tracker_id))
+        except Exception:
+            return False
 
     def send_entry_event(self, tracker_id: str, confidence: float = 0.92, section_id: Optional[str] = None, section_name: Optional[str] = None, person_id: Optional[str] = None) -> None:
         """Enqueue an entry event detected locally. Only store entrance cameras count walk-in footfall."""
@@ -181,7 +193,13 @@ class DashboardSyncClient:
         except queue.Full:
             pass
 
-    def send_employee_punch_event(self, employee_id: str, event_type: str = "CHECK_IN", confidence: float = 0.95) -> None:
+    def send_employee_punch_event(
+        self,
+        employee_id: str,
+        event_type: str = "CHECK_IN",
+        confidence: float = 0.95,
+        snapshot_base64: Optional[str] = None,
+    ) -> None:
         """Enqueue an employee check-in/out punch event detected locally."""
         payload = {
             "employee_id": str(employee_id),
@@ -189,6 +207,7 @@ class DashboardSyncClient:
             "event_type": event_type,
             "confidence": float(confidence),
             "timestamp": datetime.now(timezone.utc).isoformat(),
+            "snapshot_base64": snapshot_base64,
         }
         try:
             self.queue.put_nowait(("employee_punch", payload))
@@ -223,6 +242,7 @@ class DashboardSyncClient:
             "is_entrance": self.is_entrance,
             "is_waiting": is_waiting,
             "waiting_seconds": waiting_seconds,
+            "in_exit_area": self._in_exit_area(tracker_id),
         }
         try:
             self.queue.put_nowait(("visitor_detect", payload))
@@ -1775,8 +1795,8 @@ class VisitorZoneTracker:
                 if ret_e:
                     import base64
                     exit_b64 = base64.b64encode(buf_e).decode('utf-8')
-            except Exception:
-                pass
+            except Exception as db_err:
+                print(f"[!] Direct DB attendance punch error: {db_err}")
             try:
                 if hasattr(self, "identity_manager") and self.identity_manager and getattr(self.identity_manager, "embedder", None):
                     c_face, c_lms, raw_lms = self.identity_manager.embedder.detect_and_crop_face(exit_image)
@@ -1786,8 +1806,8 @@ class VisitorZoneTracker:
                             exit_face_emb = self.identity_manager.embedder.extract_embedding(
                                 c_face, c_lms, full_image=exit_image, raw_landmarks=raw_lms
                             )
-            except Exception:
-                pass
+            except Exception as db_err:
+                print(f"[!] Direct DB attendance punch error: {db_err}")
 
         matched_cand_tid = None
         # Biometric verification for unmapped turnaround tracks
@@ -2034,6 +2054,10 @@ class ZoneManager:
         self.track_identities: Dict[int, str] = {}
         self.person_visited_sections: Dict[int, Set[str]] = {}
         self.counted_person_sections: Dict[str, Set[str]] = {}
+        # Which tracker ID counted each (person, section): pid -> {sid: obj_id}
+        self.person_section_owner: Dict[str, Dict[str, int]] = {}
+        # Sections each tracker ID incremented section_totals for: obj_id -> {sid}
+        self.track_counted_sections: Dict[int, Set[str]] = {}
         self.person_section_dwell: Dict[Tuple[int, str], int] = {}
         self.track_positions: Dict[int, Tuple[float, float]] = {}  # obj_id -> prev feet (x, y)
         self.section_occupants: Dict[str, list] = {s["id"]: [] for s in self.sections}
@@ -2256,6 +2280,8 @@ class ZoneManager:
         self.active_visitor_visited_depts.clear()
         self.person_visited_sections.clear()
         self.counted_person_sections.clear()
+        self.person_section_owner.clear()
+        self.track_counted_sections.clear()
         self.person_section_dwell.clear()
         for sid in self.section_occupants:
             self.section_occupants[sid].clear()
@@ -2273,6 +2299,17 @@ class ZoneManager:
             if obj_id in self.counted_attendance_ids:
                 self.counted_person_ids.add(pid)
                 self.counted_person_times[pid] = time.time()
+            # Late identification: this track may have counted a section while anonymous that the
+            # same person already counted under an earlier tracker ID. Take the duplicate back.
+            owners = self.person_section_owner.setdefault(pid, {})
+            for sid in list(self.track_counted_sections.get(obj_id, ())):
+                owner = owners.get(sid)
+                if owner is None:
+                    owners[sid] = obj_id
+                    self.counted_person_sections.setdefault(pid, set()).add(sid)
+                elif owner != obj_id:
+                    self.section_totals[sid] = max(0, self.section_totals.get(sid, 0) - 1)
+                    self.track_counted_sections[obj_id].discard(sid)
             if pid in self.counted_person_sections:
                 self.person_visited_sections.setdefault(obj_id, set()).update(self.counted_person_sections[pid])
             for sid, occupants in self.section_occupants.items():
@@ -2516,12 +2553,14 @@ class ZoneManager:
                             # 1 visit per person during their showroom visit:
                             already_visited = (
                                 (sid in visited)
-                                or (pid and pid in self.counted_person_sections.get(pid, set()))
+                                or (pid and sid in self.counted_person_sections.get(pid, set()))
                             )
                             if not already_visited:
                                 visited.add(sid)
+                                self.track_counted_sections.setdefault(obj_id, set()).add(sid)
                                 if pid:
                                     self.counted_person_sections.setdefault(pid, set()).add(sid)
+                                    self.person_section_owner.setdefault(pid, {}).setdefault(sid, obj_id)
                                 self.section_totals[sid] = self.section_totals.get(sid, 0) + 1
                                 self.section_flash_timers[sid] = 25
                                 new_section_entries.append((obj_id, sid, s["name"]))
@@ -2680,6 +2719,8 @@ class ZoneManager:
         self.active_visitor_visited_depts.clear()
         self.person_visited_sections.clear()
         self.counted_person_sections.clear()
+        self.person_section_owner.clear()
+        self.track_counted_sections.clear()
         self.person_section_dwell.clear()
         for sid in self.section_totals:
             self.section_totals[sid] = 0
@@ -2702,8 +2743,8 @@ class ZoneManager:
                     method="PATCH",
                 )
                 urllib.request.urlopen(req, timeout=1.5)
-            except Exception:
-                pass
+            except Exception as db_err:
+                print(f"[!] Direct DB attendance punch error: {db_err}")
         import threading
         threading.Thread(target=_bg_patch, daemon=True).start()
 
@@ -2780,7 +2821,7 @@ class ZoneManager:
                 # Department Badge with live occupancy & total count
                 occ = self.live_occupancy.get(s["id"], 0)
                 tot = self.section_totals.get(s["id"], 0)
-                badge_text = f"{s['name'].upper()} | Active: {occ} | Visits: {tot}"
+                badge_text = f"{s['name'].upper()} | Active: {occ} | Visitors: {tot}"
                 (tw, th), _ = cv2.getTextSize(badge_text, cv2.FONT_HERSHEY_SIMPLEX, 0.44, 1)
                 cv2.rectangle(frame, (x1, y1), (x1 + tw + 16, y1 + 24), (15, 23, 42), -1)
                 cv2.rectangle(frame, (x1, y1), (x1 + tw + 16, y1 + 24), border_color, 1)
@@ -3438,6 +3479,80 @@ def extract_visitor_body_crop(
         return None
 
 
+def resolve_staff_body_box(
+    face_box: Optional[Tuple[float, float, float, float]],
+    preferred_box: Optional[Tuple[float, float, float, float]],
+    candidate_boxes: Optional[List[Tuple[float, float, float, float]]],
+    frame_shape: Tuple[int, ...],
+) -> Optional[Tuple[float, float, float, float]]:
+    """
+    Picks the tracked body box (x1, y1, x2, y2) that actually belongs to a recognized face.
+
+    Face-to-track association in the main loop is greedy, so a wide seated/desk box can claim a
+    neighbour's face at its corner. For attendance photos we want the box the face sits in: face
+    horizontally near the box centre and in the box's upper part. Falls back to a body region
+    synthesized from the face when no tracked box fits.
+    """
+    if face_box is None:
+        return preferred_box
+    fx1, fy1, fx2, fy2 = [float(v) for v in face_box]
+    f_w = max(1.0, fx2 - fx1)
+    f_h = max(1.0, fy2 - fy1)
+    fcx, fcy = (fx1 + fx2) / 2.0, (fy1 + fy2) / 2.0
+
+    def offset(b: Tuple[float, float, float, float]) -> Optional[float]:
+        x1, y1, x2, y2 = [float(v) for v in b]
+        bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
+        if bw < f_w or not (y1 - f_h <= fcy <= y1 + 0.6 * bh):
+            return None
+        off = abs(fcx - (x1 + x2) / 2.0) / bw
+        return off if off <= 0.35 else None
+
+    if preferred_box is not None and offset(preferred_box) is not None:
+        return preferred_box
+    best, best_off = None, None
+    for b in candidate_boxes or []:
+        off = offset(b)
+        if off is not None and (best_off is None or off < best_off):
+            best, best_off = b, off
+    if best is not None:
+        return best
+
+    # No tracked body fits: build a head-and-torso region around the face.
+    fh_img, fw_img = frame_shape[:2]
+    half_w = f_w * 1.8
+    return (
+        max(0.0, fcx - half_w),
+        max(0.0, fy1 - 0.6 * f_h),
+        min(float(fw_img), fcx + half_w),
+        min(float(fh_img), fy1 + 6.0 * f_h),
+    )
+
+
+def crop_person_box(
+    clean_frame: Optional[np.ndarray],
+    box: Tuple[float, float, float, float],
+    min_height: int = 360,
+) -> Optional[np.ndarray]:
+    """Crops exactly the person's bounding box (small margin, natural aspect, no letterbox canvas)."""
+    if clean_frame is None or clean_frame.size == 0:
+        return None
+    fh, fw = clean_frame.shape[:2]
+    x1, y1, x2, y2 = [int(round(v)) for v in box]
+    pad_x = int((x2 - x1) * 0.06)
+    pad_y = int((y2 - y1) * 0.04)
+    x1, y1 = max(0, x1 - pad_x), max(0, y1 - pad_y)
+    x2, y2 = min(fw, x2 + pad_x), min(fh, y2 + pad_y)
+    if x2 - x1 < 16 or y2 - y1 < 16:
+        return None
+    crop = clean_frame[y1:y2, x1:x2]
+    ch, cw = crop.shape[:2]
+    if ch < min_height:
+        scale = min_height / float(ch)
+        crop = cv2.resize(crop, (int(cw * scale), min_height), interpolation=cv2.INTER_CUBIC)
+    return crop
+
+
 def estimate_torso_appearance(
     frame: Optional[np.ndarray], person_box: Tuple[float, float, float, float]
 ) -> str:
@@ -3596,6 +3711,11 @@ class SpatialTemporalHandoffTracker:
             sig = self.active_signatures.pop(track_id)
             sig["coasting_start_ts"] = now_ts
             self.coasting_tracks[track_id] = sig
+
+    def forget_track(self, track_id: Any) -> None:
+        """Drop a track entirely (no coasting) so nothing can inherit its identity (e.g. static decor)."""
+        self.active_signatures.pop(track_id, None)
+        self.coasting_tracks.pop(track_id, None)
 
     def purge_expired(self, now_ts: float) -> None:
         """Purge coasting tracks exceeding max_coasting_sec."""
@@ -3846,6 +3966,229 @@ def transfer_track_handoff_state(
     return m_pid
 
 
+class StaticDecorTracker:
+    """
+    Learns "people" that never move -- posters, standees, mannequins, people on a TV -- and marks
+    them as static decor so they are dropped from the visitor/staff pipeline.
+
+    Fully dynamic (no configured boxes): a track becomes static decor once BOTH its raw detector box
+    and the pixels inside it stay unchanged for `static_seconds`. A real seated person breathes,
+    turns their head or moves a hand, which changes the pixels even when the smoothed box is frozen.
+    Any later movement inside the box re-activates the track immediately.
+
+    Learned decor regions are remembered, so when the tracker re-issues a new ID for the same poster
+    it is recognised as decor straight away instead of waiting another `static_seconds`. With a
+    `state_path` the regions are persisted per camera, so after a detector restart the poster is
+    matched on its very first frame (pixels must still match; a lighting change just re-learns).
+    """
+
+    SIG_W, SIG_H = 32, 64
+
+    def __init__(
+        self,
+        static_seconds: float = 35.0,
+        sample_interval: float = 0.5,
+        pixel_delta: int = 28,
+        motion_frac: float = 0.03,
+        box_shift_ratio: float = 0.06,
+        box_scale_ratio: float = 0.12,
+        region_iou: float = 0.60,
+        region_ttl: float = 7 * 24 * 3600.0,
+        inherit_ttl: float = 30.0,
+        state_path: Optional[str] = None,
+        max_regions: int = 24,
+    ):
+        self.static_seconds = float(static_seconds)
+        self.sample_interval = sample_interval
+        self.pixel_delta = pixel_delta
+        self.motion_frac = motion_frac
+        self.box_shift_ratio = box_shift_ratio
+        self.box_scale_ratio = box_scale_ratio
+        self.region_iou = region_iou
+        self.region_ttl = region_ttl
+        self.inherit_ttl = inherit_ttl
+        self.tracks: Dict[Any, dict] = {}
+        self.regions: List[dict] = []
+        self.state_path = state_path
+        self.max_regions = max_regions
+        self._last_save_ts = 0.0
+        self._load()
+
+    @property
+    def enabled(self) -> bool:
+        return self.static_seconds > 0
+
+    def _load(self) -> None:
+        if not self.state_path or not os.path.exists(self.state_path):
+            return
+        try:
+            with open(self.state_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            print(f"[*] Static Decor: reading saved decor from {self.state_path}")
+            now_ts = time.time()
+            for r in data.get("regions", []):
+                sig = np.asarray(r["sig"], dtype=np.int16)
+                if sig.size != self.SIG_W * self.SIG_H or (now_ts - float(r["last_seen"])) > self.region_ttl:
+                    continue
+                self.regions.append({
+                    "box": tuple(float(v) for v in r["box"]),
+                    "sig": sig.reshape(self.SIG_H, self.SIG_W),
+                    "last_seen": float(r["last_seen"]),
+                })
+            if self.regions:
+                print(f"[*] Static Decor: loaded {len(self.regions)} learned decor region(s) from {self.state_path}")
+        except Exception as e:
+            print(f"[!] Static Decor: could not load {self.state_path}: {e}")
+
+    def _save(self, now_ts: float) -> None:
+        if not self.state_path:
+            return
+        self._last_save_ts = now_ts
+        try:
+            payload = {"regions": [
+                {"box": [round(float(v), 1) for v in r["box"]], "sig": r["sig"].astype(int).ravel().tolist(), "last_seen": r["last_seen"]}
+                for r in self.regions
+            ]}
+            tmp = self.state_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            os.replace(tmp, self.state_path)
+            print(f"[*] Static Decor: saved {len(self.regions)} decor region(s) to {self.state_path}")
+        except Exception as e:
+            print(f"[!] Static Decor: could not save {self.state_path}: {e}")
+
+    @staticmethod
+    def _iou(a, b) -> float:
+        ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+        ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+        area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+        denom = area_a + area_b - inter
+        return inter / denom if denom > 0 else 0.0
+
+    def _signature(self, frame: np.ndarray, box) -> Optional[np.ndarray]:
+        fh, fw = frame.shape[:2]
+        x1, y1 = max(0, int(box[0])), max(0, int(box[1]))
+        x2, y2 = min(fw, int(box[2])), min(fh, int(box[3]))
+        if x2 - x1 < 8 or y2 - y1 < 8:
+            return None
+        gray = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+        gray = cv2.resize(gray, (self.SIG_W, self.SIG_H), interpolation=cv2.INTER_AREA)
+        gray = cv2.GaussianBlur(gray, (3, 3), 0).astype(np.int16)
+        # Remove the mean so slow global lighting drift does not count as motion.
+        return gray - int(gray.mean())
+
+    def _changed(self, sig_a: Optional[np.ndarray], sig_b: Optional[np.ndarray]) -> bool:
+        if sig_a is None or sig_b is None:
+            return True
+        return float(np.mean(np.abs(sig_a - sig_b) > self.pixel_delta)) > self.motion_frac
+
+    def _box_moved(self, ref, box) -> bool:
+        rw, rh = max(1.0, ref[2] - ref[0]), max(1.0, ref[3] - ref[1])
+        bw, bh = max(1.0, box[2] - box[0]), max(1.0, box[3] - box[1])
+        shift = math.hypot((box[0] + box[2] - ref[0] - ref[2]) * 0.5, (box[1] + box[3] - ref[1] - ref[3]) * 0.5)
+        if shift > self.box_shift_ratio * rh:
+            return True
+        return abs(bw - rw) > self.box_scale_ratio * rw or abs(bh - rh) > self.box_scale_ratio * rh
+
+    def _match_region(self, box, frame: np.ndarray) -> Optional[dict]:
+        # Pixels are compared inside the region's own box, so detector jitter cannot fake a change.
+        for reg in self.regions:
+            if self._iou(reg["box"], box) >= self.region_iou and not self._changed(reg["sig"], self._signature(frame, reg["box"])):
+                return reg
+        return None
+
+    def _mark_static(self, tid: Any, st: dict, now_ts: float, reason: str, frame: np.ndarray) -> None:
+        st["static"] = True
+        reg = self._match_region(st["box"], frame)
+        if reg is None:
+            reg = {"box": tuple(st["box"]), "sig": st["sig"], "last_seen": now_ts}
+            self.regions.append(reg)
+            if len(self.regions) > self.max_regions:
+                self.regions.sort(key=lambda r: r["last_seen"])
+                self.regions = self.regions[-self.max_regions:]
+            self._save(now_ts)
+        st["region"] = reg
+        bx = [int(v) for v in st["box"]]
+        print(f"[*] Static Decor: Track #{tid} at {bx} marked as static decor ({reason}). Excluded from visitor/staff pipeline.")
+
+    def update(self, active_boxes: Dict[Any, tuple], frame: np.ndarray, now_ts: float, protected_ids: Set[Any]) -> Tuple[Set[Any], Set[Any]]:
+        """
+        Feed this frame's RAW (unsmoothed) track boxes. Returns (static_ids, newly_static_ids).
+        `protected_ids` (confirmed visitors, pending crossings, recognised staff) are never marked.
+        """
+        static_ids: Set[Any] = set()
+        newly_static: Set[Any] = set()
+        if not self.enabled or frame is None:
+            return static_ids, newly_static
+
+        for tid, box in active_boxes.items():
+            st = self.tracks.get(tid)
+            if st is None:
+                sig = self._signature(frame, box)
+                if sig is None:
+                    continue
+                st = {"box": tuple(box), "sig": sig, "since": now_ts, "last_sample": now_ts,
+                      "static": False, "region": None, "last_seen": now_ts}
+                # Tracker issued a new ID for a stationary candidate: inherit its stillness timer.
+                for old_tid, old in list(self.tracks.items()):
+                    if old_tid in active_boxes or old["sig"] is None:
+                        continue
+                    if self._iou(old["box"], box) >= 0.70 and not self._changed(old["sig"], self._signature(frame, old["box"])):
+                        st["since"] = old["since"]
+                        self.tracks.pop(old_tid, None)
+                        break
+                self.tracks[tid] = st
+                if tid not in protected_ids and self._match_region(box, frame) is not None:
+                    self._mark_static(tid, st, now_ts, "matches learned decor region", frame)
+                    newly_static.add(tid)
+
+            st["last_seen"] = now_ts
+
+            if tid in protected_ids:
+                st.update(box=tuple(box), sig=None, since=now_ts, static=False, region=None)
+                continue
+
+            if now_ts - st["last_sample"] >= self.sample_interval:
+                st["last_sample"] = now_ts
+                # Compare the SAME pixels (anchor box) each sample, so box jitter on a textured
+                # poster is not mistaken for motion; real box movement is caught by _box_moved.
+                anchor_sig = self._signature(frame, st["box"]) if st["sig"] is not None else None
+                if st["sig"] is None or anchor_sig is None or self._box_moved(st["box"], box) or self._changed(st["sig"], anchor_sig):
+                    sig = self._signature(frame, box)
+                    if sig is not None:
+                        if st["static"]:
+                            print(f"[*] Static Decor: Track #{tid} moved -> re-activated as a person.")
+                        st.update(box=tuple(box), sig=sig, since=now_ts, static=False, region=None)
+                        # Occluder gone and the poster is back exactly as learned -> decor again at once.
+                        if self._match_region(box, frame) is not None:
+                            self._mark_static(tid, st, now_ts, "matches learned decor region", frame)
+                            newly_static.add(tid)
+                elif not st["static"] and self.regions and self._match_region(st["box"], frame) is not None:
+                    # Keep checking learned regions (not only on a track's first frame): the detector's
+                    # first box after a restart / stream warm-up can be off and miss the match.
+                    self._mark_static(tid, st, now_ts, "matches learned decor region", frame)
+                    newly_static.add(tid)
+                elif not st["static"] and (now_ts - st["since"]) >= self.static_seconds:
+                    self._mark_static(tid, st, now_ts, f"no movement for {int(now_ts - st['since'])}s", frame)
+                    newly_static.add(tid)
+
+            if st["static"]:
+                static_ids.add(tid)
+                if st.get("region") is not None:
+                    st["region"]["last_seen"] = now_ts
+
+        for tid in list(self.tracks.keys()):
+            if tid not in active_boxes and (now_ts - self.tracks[tid]["last_seen"]) > self.inherit_ttl:
+                self.tracks.pop(tid, None)
+        self.regions = [r for r in self.regions if (now_ts - r["last_seen"]) <= self.region_ttl]
+        # Persist refreshed last_seen occasionally so in-use regions do not age out across restarts
+        if static_ids and (now_ts - self._last_save_ts) > 300.0:
+            self._save(now_ts)
+        return static_ids, newly_static
+
+
 # ---------------------------------------------------------------------------
 # Main Local Detection Engine
 # ---------------------------------------------------------------------------
@@ -3885,6 +4228,7 @@ def run_local_detector(
     exit_zone_cfg: Optional[list] = None,
     camera_name: str = "Showroom Camera",
     waiting_cutoff_seconds: float = 900.0,
+    static_decor_seconds: float = 35.0,
 ):
     print("=" * 70)
     print("  CAPERMINT SHOWROOM INTELLIGENCE - LOCAL AI EDGE DETECTOR")
@@ -4192,38 +4536,94 @@ def run_local_detector(
     # Cooldown buffer for employee check-in and check-out punches (punch at most once per 5 mins per staff)
     punched_employee_ids: Dict[str, float] = {}
     checked_out_employee_ids: Dict[str, float] = {}
+    presence_employee_ids: Dict[str, float] = {}
+
+    def _capture_employee_snapshot(
+        clean_frame: Optional[np.ndarray],
+        box: Optional[Tuple[float, float, float, float]],
+        face_box: Optional[Tuple[float, float, float, float]] = None,
+    ) -> Tuple[Optional[str], Optional[bytes]]:
+        """Extracts a JPEG snapshot (base64 + raw bytes) of the employee's body box for a punch."""
+        if clean_frame is None or clean_frame.size == 0:
+            return None, None
+        try:
+            if face_box is not None:
+                try:
+                    candidates = list(tracked_objects.values())
+                except NameError:
+                    candidates = []
+                box = resolve_staff_body_box(face_box, box, candidates, clean_frame.shape)
+            crop = crop_person_box(clean_frame, box) if box is not None else None
+            if crop is None:
+                # No usable person box (e.g. track just switched IDs): keep a scene snapshot
+                # rather than recording the punch with no image at all.
+                fh, fw = clean_frame.shape[:2]
+                scale = min(1.0, 960.0 / max(fw, 1))
+                crop = cv2.resize(clean_frame, (int(fw * scale), int(fh * scale))) if scale < 1.0 else clean_frame
+            ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            if not ok:
+                return None, None
+            jpg_bytes = buf.tobytes()
+            return base64.b64encode(jpg_bytes).decode("ascii"), jpg_bytes
+        except Exception as e:
+            print(f"[!] Employee snapshot capture error: {e}")
+            return None, None
 
     def record_staff_face_punch(
         emp_id: str,
         emp_conf: float,
         now_ts: float,
-        write_direct_db: bool = False,
+        box: Optional[Tuple[float, float, float, float]] = None,
+        face_box: Optional[Tuple[float, float, float, float]] = None,
+        crossed_entry_line: bool = False,
     ) -> None:
-        """Records CHECK_OUT on an exit camera or CHECK_IN otherwise, with 300s cooldown."""
-        effective_is_exit = bool(getattr(zone_manager, "is_exit", is_exit))
-        event_type = "CHECK_OUT" if effective_is_exit else "CHECK_IN"
-        cooldown_map = checked_out_employee_ids if effective_is_exit else punched_employee_ids
+        """
+        Records an attendance event for a recognized employee (cooldown 300 s per event kind):
+          - exit camera or inside the drawn exit box -> CHECK_OUT (never a CHECK_IN)
+          - entry-line crossing        -> CHECK_IN (attendance starts only here)
+          - any other sighting         -> PRESENCE (last-seen only; never a new entry or MISSING exit)
+        The backend's state guard additionally turns a CHECK_IN while already checked in into PRESENCE.
+        """
+        exit_camera = bool(getattr(zone_manager, "is_exit", is_exit))
+        in_exit_box = box is not None and zone_manager.is_box_in_exit_zone(box)
+        effective_is_exit = exit_camera or in_exit_box
+        if effective_is_exit:
+            event_type, cooldown_map = "CHECK_OUT", checked_out_employee_ids
+        elif crossed_entry_line:
+            event_type, cooldown_map = "CHECK_IN", punched_employee_ids
+        else:
+            event_type, cooldown_map = "PRESENCE", presence_employee_ids
         last_punch = cooldown_map.get(emp_id, 0.0)
         if (now_ts - last_punch) <= 300.0:
             return
         cooldown_map[emp_id] = now_ts
-        sync_client.send_employee_punch_event(emp_id, event_type=event_type, confidence=emp_conf)
+        # PRESENCE carries a photo too: the backend keeps it only for the first sighting of a day
+        # with no entry-line crossing (shown to the owner as "Entry not captured").
+        b64_snap, jpg_bytes = _capture_employee_snapshot(get_clean_frame(), box, face_box)
+        print(f"[*] Staff Punch {emp_id} ({event_type}): box={box is not None}, face={face_box is not None}, snap_bytes={len(jpg_bytes) if jpg_bytes else 0}")
+        # HTTP only (retried + spilled to disk while the backend is down). Writing the same punch
+        # directly to the DB as well raced the HTTP copy: both passed the backend's state guard and
+        # one exit became two CHECK_OUTs (the second shown as a "MISSING -> exit" segment).
+        sync_client.send_employee_punch_event(
+            emp_id, event_type=event_type, confidence=emp_conf, snapshot_base64=b64_snap
+        )
         if effective_is_exit:
             emp_label = employee_names.get(emp_id, emp_id)
-            print(f"[<-- STAFF EXIT] Staff member {emp_label} ({emp_id}) auto-checked out on exit camera (conf: {emp_conf:.2f})")
-        if write_direct_db and db_session:
-            try:
-                from app.repositories.employee_attendance_repo import EmployeeAttendanceRepository
-                emp_att_repo = EmployeeAttendanceRepository(db_session)
-                cam_uuid = uuid.UUID(camera_id) if camera_id and len(camera_id) == 36 else None
-                emp_att_repo.record_attendance_event(
-                    employee_id=emp_id,
-                    camera_id=cam_uuid,
-                    event_type=event_type,
-                    confidence=emp_conf,
-                )
-            except Exception:
-                pass
+            where = "exit camera" if exit_camera else "exit box"
+            print(f"[<-- STAFF EXIT] Staff member {emp_label} ({emp_id}) auto-checked out on {where} (conf: {emp_conf:.2f})")
+
+    def track_in_exit_area(track_id: Any) -> bool:
+        """True on an exit camera, or when the track's box is inside the drawn exit box.
+        Sent with /visitors/detect so the backend never turns such a sighting into a CHECK_IN."""
+        if bool(getattr(zone_manager, "is_exit", is_exit)):
+            return True
+        try:
+            t_box = tracked_objects.get(int(track_id))
+        except (NameError, TypeError, ValueError):
+            return False
+        return t_box is not None and zone_manager.is_box_in_exit_zone(t_box)
+
+    sync_client.exit_area_checker = track_in_exit_area
     track_last_recognition_attempt: Dict[str, float] = {}
     announced_staff_tracks: Set[int] = set()
     notified_track_ids: Set[int] = set()
@@ -4273,6 +4673,14 @@ def run_local_detector(
     pending_line_crossings: Dict[int, dict] = {}
     confirmed_visitor_tracks: Set[int] = set()
     confirmed_staff_crossings: Set[int] = set()
+    # Posters / standees / mannequins: tracks with zero movement for static_decor_seconds (0 disables)
+    static_decor_tracker = StaticDecorTracker(
+        static_seconds=static_decor_seconds,
+        state_path=os.path.join(os.path.dirname(os.path.abspath(__file__)), f".static_decor_{camera_channel}.json"),
+    )
+    if static_decor_tracker.enabled:
+        print(f"[*] Static Decor Filter: ON (track unchanged for {static_decor_seconds:.0f}s -> static decor)")
+        print(f"[*] Static Decor memory file: {static_decor_tracker.state_path} ({'found' if os.path.exists(static_decor_tracker.state_path) else 'none yet'})")
 
     # Resolve primary tracker configuration (ByteTrack or BoT-SORT)
     chosen_tracker = tracker_name or settings.TRACKER_TYPE
@@ -4505,8 +4913,39 @@ def run_local_detector(
                     and not is_in_exclusion(box[0], box[1], box[2], box[3])
                 }
 
+            # Raw boxes (pre-smoothing) feed the static-decor check: the smoother's deadband freezes
+            # boxes of seated people, so only raw boxes + pixels can tell a person from a poster.
+            raw_track_boxes = dict(tracked_objects)
+
             # Apply Anti-Jitter Smoothing & Deadband to Person Bounding Boxes
             tracked_objects = smoother.smooth_body_boxes(tracked_objects, frame_shape=(w, h))
+
+            # Static decor (posters, standees, mannequins): drop tracks that never move from the pipeline
+            if static_decor_tracker.enabled and tracked_objects:
+                decor_protected = set(confirmed_visitor_tracks) | set(pending_line_crossings.keys()) | set(confirmed_staff_crossings)
+                decor_protected |= {tid for tid in tracked_objects if employee_recognizer.is_track_employee(str(tid))}
+                # Confirmed visitors seen via cross-camera identity (interior cameras confirm visitors this
+                # way, not by a line crossing). Same test as is_confirmed_visitor below. A bare local
+                # "PID_xxxx" face cluster is NOT protection: a poster's face gets one too.
+                for tid in tracked_objects:
+                    d_pid = identity_manager.get_person_id(str(tid))
+                    if d_pid and cross_cam_tracker.has_active_visitor(d_pid):
+                        decor_protected.add(tid)
+                decor_input = {tid: raw_track_boxes.get(tid, box) for tid, box in tracked_objects.items()}
+                decor_ids, newly_decor = static_decor_tracker.update(
+                    decor_input, clean_frame, time.time(), decor_protected
+                )
+                for tid in newly_decor:
+                    # Wipe per-track state so no real person can inherit the decor's ID/timer via handoff
+                    handoff_tracker.forget_track(tid)
+                    track_start_times.pop(tid, None)
+                    track_last_seen.pop(tid, None)
+                    track_display_aliases.pop(tid, None)
+                    identity_manager.on_track_lost(str(tid))
+                    track_best_snapshots.pop(tid, None)
+                    notified_track_ids.discard(tid)
+                if decor_ids:
+                    tracked_objects = {tid: box for tid, box in tracked_objects.items() if tid not in decor_ids}
 
             # Record track timestamps for on-screen live dwell timer & multi-cue spatial-temporal recovery
             now_ts = time.time()
@@ -4590,7 +5029,7 @@ def run_local_detector(
                     confirmed_staff_crossings.add(crossed_id)
                     print(f"[*] Staff member {emp_label} (#{crossed_id}, EMP: {emp_id}) crossed Entry Line! Excluded from visitor footfall.")
                     if emp_id:
-                        record_staff_face_punch(emp_id, 0.95, now_ts)
+                        record_staff_face_punch(emp_id, 0.95, now_ts, box=tracked_objects.get(crossed_id), crossed_entry_line=True)
                 else:
                     # Enqueue for identity resolution & minimum dwell confirmation
                     if crossed_id not in pending_line_crossings and crossed_id not in confirmed_visitor_tracks:
@@ -4616,7 +5055,10 @@ def run_local_detector(
                         last_co = checked_out_employee_ids.get(emp_id, 0.0)
                         if (now_ts - last_co) > 300.0:
                             checked_out_employee_ids[emp_id] = now_ts
-                            sync_client.send_employee_punch_event(emp_id, event_type="CHECK_OUT", confidence=0.95)
+                            b64_snap, _ = _capture_employee_snapshot(get_clean_frame(), tracked_objects.get(exit_id))
+                            sync_client.send_employee_punch_event(
+                                emp_id, event_type="CHECK_OUT", confidence=0.95, snapshot_base64=b64_snap
+                            )
                             print(f"[<-- STAFF EXIT] Staff member {emp_label} (#{exit_id}, EMP: {emp_id}) clocked CHECK_OUT via reverse line crossing.")
                     log_exit_debug({"stage": "edge_reverse_crossing", "track": exit_id, "branch": "staff_checkout", "employee": emp_id})
                     continue
@@ -4661,9 +5103,9 @@ def run_local_detector(
                 if employee_recognizer.is_track_employee(str(p_id)):
                     emp_id = employee_recognizer.get_employee_id(str(p_id))
                     emp_label = employee_names.get(emp_id, emp_id)
-                    print(f"[--> STAFF VISIT] Staff member {emp_label} (#{p_id}) entered {s_name}! Total {s_name} Visits: {sec_tot}")
+                    print(f"[--> STAFF VISIT] Staff member {emp_label} (#{p_id}) entered {s_name}! Total {s_name} Visitors: {sec_tot}")
                 else:
-                    print(f"[--> SECTION VISIT] Person #{p_id} entered {s_name}! Total {s_name} Visits: {sec_tot}")
+                    print(f"[--> SECTION VISIT] Person #{p_id} entered {s_name}! Total {s_name} Visitors: {sec_tot}")
                 sync_client.send_section_entry_event(tracker_id=str(p_id), section_id=s_id, section_name=s_name)
 
             # Employee-Only Exit Zone Check (works on every camera)
@@ -4677,23 +5119,14 @@ def run_local_detector(
                             last_co = checked_out_employee_ids.get(emp_id, 0.0)
                             if (now_ts - last_co) > 300.0:
                                 checked_out_employee_ids[emp_id] = now_ts
-                                sync_client.send_employee_punch_event(emp_id, event_type="CHECK_OUT", confidence=0.95)
+                                b64_snap, _ = _capture_employee_snapshot(get_clean_frame(), ez_box)
+                                # HTTP only: a second direct-DB write duplicated this CHECK_OUT.
+                                sync_client.send_employee_punch_event(
+                                    emp_id, event_type="CHECK_OUT", confidence=0.95, snapshot_base64=b64_snap
+                                )
                                 zone_manager.exit_zone_flash_timer = 25
                                 emp_label = employee_names.get(emp_id, emp_id)
                                 print(f"[<-- STAFF EXIT ZONE] Staff member {emp_label} (#{obj_id}, EMP: {emp_id}) clocked CHECK_OUT in Exit Zone.")
-                                if db_session:
-                                    try:
-                                        from app.repositories.employee_attendance_repo import EmployeeAttendanceRepository
-                                        emp_att_repo = EmployeeAttendanceRepository(db_session)
-                                        cam_uuid = uuid.UUID(camera_id) if camera_id and len(camera_id) == 36 else None
-                                        emp_att_repo.record_attendance_event(
-                                            employee_id=emp_id,
-                                            camera_id=cam_uuid,
-                                            event_type="CHECK_OUT",
-                                            confidence=0.95,
-                                        )
-                                    except Exception:
-                                        pass
 
             # Send Telemetry Heartbeat every 2.5 seconds
             now = time.time()
@@ -4964,18 +5397,26 @@ def run_local_detector(
                                 else:
                                     emp_label = employee_names.get(emp_id, emp_id)
 
+                                # Did this track cross the entry line before its face was recognized?
+                                crossed_now = False
                                 if obj_id in pending_line_crossings:
                                     pending_line_crossings.pop(obj_id, None)
                                     zone_manager.mark_employee_crossing(obj_id)
                                     confirmed_staff_crossings.add(obj_id)
+                                    crossed_now = True
                                     print(f"[*] Staff member {emp_label} (#{obj_id}, EMP: {emp_id}) crossed Entry Line! Excluded from visitor footfall.")
                                 elif obj_id in confirmed_visitor_tracks:
                                     confirmed_visitor_tracks.discard(obj_id)
                                     confirmed_staff_crossings.add(obj_id)
+                                    crossed_now = True
                                     if zone_manager.attendance_total > 0:
                                         zone_manager.attendance_total -= 1
                                     print(f"[*] Track #{obj_id} corrected to Staff {emp_label}. Visitor footfall adjusted.")
-                                record_staff_face_punch(emp_id, emp_conf, now_ts, write_direct_db=True)
+                                record_staff_face_punch(
+                                    emp_id, emp_conf, now_ts,
+                                    box=tracked_objects.get(obj_id), face_box=(cx1, cy1, cx2, cy2),
+                                    crossed_entry_line=crossed_now,
+                                )
                             elif not is_confirmed and not employee_recognizer.is_track_employee(tid):
                                 # 2. Process as customer visitor ONLY if definitively NOT a staff member
                                 match_res = identity_manager.process_track_face(
@@ -5055,7 +5496,6 @@ def run_local_detector(
                                         if should_send:
                                             ret_enc, buf_enc = cv2.imencode('.jpg', snap_info["portrait"], [cv2.IMWRITE_JPEG_QUALITY, 95])
                                             if ret_enc:
-                                                import base64
                                                 b64_crop = base64.b64encode(buf_enc).decode('utf-8')
                                                 voter = snap_info.get("tag_voter")
                                                 clothing_color = voter.best() if voter is not None else None
@@ -5402,7 +5842,6 @@ def run_local_detector(
                             if sla_portrait is not None and sla_portrait.size > 0:
                                 ret_s, buf_s = cv2.imencode('.jpg', sla_portrait, [cv2.IMWRITE_JPEG_QUALITY, 95])
                                 if ret_s:
-                                    import base64
                                     b64_s = base64.b64encode(buf_s).decode('utf-8')
                                     clothing = estimate_torso_appearance(sla_portrait, (0, 0, sla_portrait.shape[1], sla_portrait.shape[0])) if (sla_portrait is not None and sla_portrait.size > 0) else estimate_torso_appearance(clean_f, (x1, y1, x2, y2))
                                     z_name = cand_dept[1] if cand_dept else "Main Showroom"
@@ -5436,7 +5875,6 @@ def run_local_detector(
                             if body_portrait is not None and body_portrait.size > 0:
                                 ret_b, buf_b = cv2.imencode('.jpg', body_portrait, [cv2.IMWRITE_JPEG_QUALITY, 95])
                                 if ret_b:
-                                    import base64
                                     b64_b = base64.b64encode(buf_b).decode('utf-8')
                                     clothing = estimate_torso_appearance(body_portrait, (0, 0, body_portrait.shape[1], body_portrait.shape[0])) if (body_portrait is not None and body_portrait.size > 0) else estimate_torso_appearance(get_clean_frame(), (x1, y1, x2, y2))
                                     z_name = cand_dept[1] if cand_dept else "Main Showroom"
@@ -5545,7 +5983,7 @@ def run_local_detector(
                     pending_line_crossings.pop(cid, None)
                     print(f"[*] Staff member {emp_label} (#{cid}, EMP: {emp_id}) crossed Entry Line! Excluded from visitor footfall.")
                     if emp_id:
-                        record_staff_face_punch(emp_id, 0.95, now_ts)
+                        record_staff_face_punch(emp_id, 0.95, now_ts, box=tracked_objects.get(cid), crossed_entry_line=True)
                     continue
 
                 # Check B: Has the person sustained presence for >= ENTRY_CONFIRM_SECONDS? (Filtered bounce if exited sooner)
@@ -5588,7 +6026,6 @@ def run_local_detector(
                         try:
                             ret_v, buf_v = cv2.imencode('.jpg', port_img, [cv2.IMWRITE_JPEG_QUALITY, 95])
                             if ret_v:
-                                import base64
                                 b64_v = base64.b64encode(buf_v).decode('utf-8')
                         except Exception as e:
                             print(f"[!] Warning: Failed to encode portrait crop: {e}")
@@ -5739,7 +6176,7 @@ def run_local_detector(
                                 "tracker_id": temp_tid,
                             }
                             face["matched"] = True
-                            record_staff_face_punch(s_emp_id, s_emp_conf, now_ts)
+                            record_staff_face_punch(s_emp_id, s_emp_conf, now_ts, face_box=(sbx1, sby1, sbx2, sby2))
                         elif face["conf"] >= 0.65:
                             # Draw visitor face bounding box and landmarks
                             cv2.rectangle(frame, (sbx1, sby1), (sbx2, sby2), (255, 30, 220), 2)
@@ -5810,7 +6247,7 @@ def run_local_detector(
                     cv2.addWeighted(bot_bg, 0.85, bot_roi, 0.15, 0, bot_roi)
 
                 hw_tag = f"[{device.upper()}]"
-                sec_badges = "  |  ".join([f"{s['name'].split()[0]}: {zone_manager.section_totals.get(s['id'], 0)}" for s in zone_manager.sections])
+                sec_badges = "  |  ".join([f"{s['name'].split()[0]} visitors: {zone_manager.section_totals.get(s['id'], 0)}" for s in zone_manager.sections])
                 sec_str = f"  |  {sec_badges}" if sec_badges else ""
                 sec_shortcuts = "  ".join([f"[{i+2}] {s['name'].split()[0]}" for i, s in enumerate(zone_manager.sections)])
                 sec_shortcut_str = f"  {sec_shortcuts} " if sec_shortcuts else ""
@@ -6182,6 +6619,11 @@ def main():
         if selected_cam
         else float(config.get("waiting_cutoff_seconds", 900.0))
     )
+    resolved_static_decor = (
+        float(selected_cam.get("static_decor_seconds", config.get("static_decor_seconds", 35.0)))
+        if selected_cam
+        else float(config.get("static_decor_seconds", 35.0))
+    )
 
     run_local_detector(
         source=resolved_source,
@@ -6219,6 +6661,7 @@ def main():
         exit_zone_cfg=exit_zone_cfg,
         camera_name=resolved_camera_name,
         waiting_cutoff_seconds=resolved_cutoff,
+        static_decor_seconds=resolved_static_decor,
     )
 
 

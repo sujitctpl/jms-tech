@@ -25,23 +25,9 @@ def _resolve_is_exit_camera(
     entry_line_config: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """Checks whether the given camera is configured as an exit camera in config or camera_config.json."""
-    if isinstance(entry_line_config, dict) and entry_line_config.get("is_exit"):
-        return True
-    config_path = "camera_config.json"
-    if os.path.exists(config_path):
-        try:
-            import json
-            with open(config_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            cams = data.get("cameras", {})
-            if isinstance(cams, dict):
-                cam_id_str = str(camera_id)
-                for cam_cfg in cams.values():
-                    if isinstance(cam_cfg, dict) and str(cam_cfg.get("camera_id", "")) == cam_id_str:
-                        return bool(cam_cfg.get("is_exit", False))
-        except Exception:
-            pass
-    return False
+    from app.core.camera_flags import is_exit_camera
+
+    return is_exit_camera(camera_id, entry_line_config)
 
 
 class VideoWorker(threading.Thread):
@@ -287,13 +273,23 @@ class VideoWorker(threading.Thread):
                                 )
                                 if emp_match:
                                     emp_id, emp_conf = emp_match
-                                    punch_type = "CHECK_OUT" if is_exit_camera else "CHECK_IN"
+                                    # Sightings are PRESENCE; CHECK_IN happens only on an entry-line crossing (below).
+                                    punch_type = "CHECK_OUT" if is_exit_camera else "PRESENCE"
                                     try:
+                                        from app.services.employee_service import save_attendance_snapshot_bytes
+                                        snap_url = None
+                                        b_crop = frame[max(0, py1):min(frame.shape[0], py2), max(0, px1):min(frame.shape[1], px2)]
+                                        keep_snap = punch_type == "CHECK_OUT" or emp_attendance_repo.wants_presence_snapshot(emp_id)
+                                        if keep_snap and b_crop.size > 0:
+                                            ok_enc, buf_enc = cv2.imencode(".jpg", b_crop, [cv2.IMWRITE_JPEG_QUALITY, 90])
+                                            if ok_enc:
+                                                snap_url = save_attendance_snapshot_bytes(emp_id, punch_type, buf_enc.tobytes())
                                         emp_attendance_repo.record_attendance_event(
                                             employee_id=emp_id,
                                             camera_id=self.camera_id,
                                             event_type=punch_type,
                                             confidence=emp_conf,
+                                            snapshot_url=snap_url,
                                         )
                                         if is_exit_camera:
                                             logger.info(
@@ -379,6 +375,25 @@ class VideoWorker(threading.Thread):
                             emp_id,
                             self.camera_id,
                         )
+                        if emp_id and not is_exit_camera:
+                            try:
+                                from app.services.employee_service import save_attendance_snapshot_bytes
+                                snap_url = None
+                                nx1, ny1, nx2, ny2 = [int(v) for v in entry_person.box]
+                                n_crop = frame[max(0, ny1):min(frame.shape[0], ny2), max(0, nx1):min(frame.shape[1], nx2)]
+                                if n_crop.size > 0:
+                                    ok_enc, buf_enc = cv2.imencode(".jpg", n_crop, [cv2.IMWRITE_JPEG_QUALITY, 90])
+                                    if ok_enc:
+                                        snap_url = save_attendance_snapshot_bytes(emp_id, "CHECK_IN", buf_enc.tobytes())
+                                emp_attendance_repo.record_attendance_event(
+                                    employee_id=emp_id,
+                                    camera_id=self.camera_id,
+                                    event_type="CHECK_IN",
+                                    confidence=0.95,
+                                    snapshot_url=snap_url,
+                                )
+                            except Exception as ex:
+                                logger.error("Failed to record staff entry for %s: %s", emp_id, str(ex))
                         continue
 
                     vt = track_model_map.get(entry_person.tracker_id)
@@ -402,11 +417,20 @@ class VideoWorker(threading.Thread):
                     if employee_recognizer.is_track_employee(tid_str):
                         emp_id = employee_recognizer.get_employee_id(tid_str)
                         try:
+                            from app.services.employee_service import save_attendance_snapshot_bytes
+                            snap_url = None
+                            ex1, ey1, ex2, ey2 = [int(v) for v in exit_person.box]
+                            e_crop = frame[max(0, ey1):min(frame.shape[0], ey2), max(0, ex1):min(frame.shape[1], ex2)]
+                            if e_crop.size > 0:
+                                ok_enc, buf_enc = cv2.imencode(".jpg", e_crop, [cv2.IMWRITE_JPEG_QUALITY, 90])
+                                if ok_enc:
+                                    snap_url = save_attendance_snapshot_bytes(emp_id, "CHECK_OUT", buf_enc.tobytes())
                             emp_attendance_repo.record_attendance_event(
                                 employee_id=emp_id,
                                 camera_id=self.camera_id,
                                 event_type="CHECK_OUT",
                                 confidence=0.95,
+                                snapshot_url=snap_url,
                             )
                             logger.info("Staff member %s clocked CHECK_OUT on camera %s", emp_id, self.camera_id)
                         except Exception as ex:

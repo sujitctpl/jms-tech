@@ -9,9 +9,12 @@ from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 from app.core.logging import logger
 from app.db.models.employee import Employee
+from app.core.showroom_hours import get_showroom_hours, is_configured as showroom_hours_configured, save_showroom_hours
 from app.repositories.employee_attendance_repo import EmployeeAttendanceRepository, ensure_tz_aware
 from app.repositories.employee_repo import EmployeeRepository
 from app.schemas.employee import (
+    AttendanceEntryReviewRequest,
+    ShowroomHours,
     AttendanceOverrideRequest,
     AttendancePunchRequest,
     AttendancePunchResponse,
@@ -26,6 +29,29 @@ from app.vision.face_embedder import FaceEmbedder, get_shared_face_embedder
 
 # Global singleton employee recognition manager
 global_employee_recognizer = EmployeeRecognitionManager()
+
+
+def save_attendance_snapshot_bytes(
+    employee_id: str, event_type: str, image_bytes: bytes
+) -> Optional[str]:
+    """Persists raw JPEG/PNG attendance snapshot bytes to disk and returns its /static URL."""
+    if not image_bytes:
+        return None
+    try:
+        upload_dir = os.path.join("static", "uploads", "employee_attendance")
+        os.makedirs(upload_dir, exist_ok=True)
+        ext = ".png" if image_bytes.startswith(b"\x89PNG") else ".jpg"
+        clean_id = str(employee_id).replace("/", "_").replace("\\", "_")
+        clean_evt = str(event_type or "punch").lower()
+        ts_tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        filename = f"{clean_id}_{clean_evt}_{ts_tag}_{uuid.uuid4().hex[:6]}{ext}"
+        filepath = os.path.join(upload_dir, filename)
+        with open(filepath, "wb") as f:
+            f.write(image_bytes)
+        return f"/static/uploads/employee_attendance/{filename}"
+    except Exception as e:
+        logger.warning("Could not save attendance snapshot to disk for %s: %s", employee_id, str(e))
+        return None
 
 
 class EmployeeService:
@@ -373,12 +399,21 @@ class EmployeeService:
             )
 
         ts = ensure_tz_aware(punch.timestamp or datetime.now(timezone.utc))
+        # The repository's state guard turns repeat CHECK_INs (already checked in) and repeat
+        # CHECK_OUTs (already checked out) into PRESENCE, for every caller.
         effective_event_type = punch.event_type
-        if effective_event_type == "CHECK_IN":
-            existing_segs = self.attendance_repo.get_day_segments(emp.id, ts.date())
-            if existing_segs and existing_segs[-1]["check_out"] is None:
-                # Already checked in without an exit: treat as PRESENCE to avoid duplicate MISSING segments
-                effective_event_type = "PRESENCE"
+
+        snapshot_url = None
+        keep_snapshot = bool(punch.snapshot_base64) and (
+            effective_event_type != "PRESENCE"
+            or self.attendance_repo.wants_presence_snapshot(emp, ts)
+        )
+        if keep_snapshot:
+            snapshot_url = self._save_attendance_snapshot(
+                employee_id=emp.employee_id,
+                event_type=punch.event_type,
+                image_base64=punch.snapshot_base64,
+            )
 
         log, daily = self.attendance_repo.record_attendance_event(
             employee=emp,
@@ -386,18 +421,32 @@ class EmployeeService:
             event_type=effective_event_type,
             timestamp=ts,
             confidence=punch.confidence,
+            snapshot_url=snapshot_url,
         )
 
         msg = "Attendance punch logged successfully." if log else "Duplicate punch suppressed within cooldown window."
+        if daily is None:
+            # Sighting before any entry-line crossing today: logged, but no attendance yet.
+            return AttendancePunchResponse(
+                success=True,
+                employee_id=emp.employee_id,
+                name=emp.name,
+                event_type=log.event_type if log else effective_event_type,
+                recorded_at=ts,
+                status="NOT_CHECKED_IN",
+                message="Sighting logged; attendance starts when the employee crosses the entry line.",
+            )
         return AttendancePunchResponse(
             success=True,
             employee_id=emp.employee_id,
             name=emp.name,
-            event_type=punch.event_type,
+            event_type=log.event_type if log else effective_event_type,
             recorded_at=ts,
             status=daily.status,
             first_check_in=daily.first_check_in,
             last_check_out=daily.last_check_out,
+            check_in_image_url=daily.check_in_image_url,
+            check_out_image_url=daily.check_out_image_url,
             total_work_hours=daily.total_work_hours,
             is_late=daily.is_late,
             message=msg,
@@ -423,36 +472,9 @@ class EmployeeService:
         absent_cnt = 0
         half_day_cnt = 0
 
-        now_utc = datetime.now(timezone.utc)
-        local_today = datetime.now().date()
-
+        entry_review_cnt = 0
         for r in rows:
-            emp = r.employee
-            work_hours = r.total_work_hours or 0.0
-            if r.date == local_today and r.first_check_in and not r.last_check_out:
-                first_in = ensure_tz_aware(r.first_check_in)
-                if first_in and now_utc >= first_in:
-                    live_hours = round((now_utc - first_in).total_seconds() / 3600.0, 2)
-                    work_hours = max(work_hours, live_hours)
-
-            items.append(
-                DailyAttendanceItem(
-                    employee_id=emp.employee_id,
-                    name=emp.name,
-                    department=emp.department,
-                    designation=emp.designation,
-                    date=r.date,
-                    first_check_in=r.first_check_in,
-                    last_check_out=r.last_check_out,
-                    total_work_hours=work_hours,
-                    is_late=r.is_late,
-                    late_minutes=r.late_minutes,
-                    is_early_departure=r.is_early_departure,
-                    early_departure_minutes=r.early_departure_minutes,
-                    status=r.status,
-                    segments=[] if r.status in ("ABSENT", "ON_LEAVE") else self.attendance_repo.get_day_segments(r.employee_id, r.date),
-                )
-            )
+            items.append(self._daily_item(r.employee, r))
             if r.status == "PRESENT":
                 present_cnt += 1
             elif r.status == "LATE":
@@ -463,6 +485,8 @@ class EmployeeService:
             elif r.status == "HALF_DAY":
                 half_day_cnt += 1
                 present_cnt += 1
+            elif r.status == "ENTRY_NOT_CAPTURED":
+                entry_review_cnt += 1
 
         return DailyAttendanceReportResponse(
             date=report_date,
@@ -471,6 +495,7 @@ class EmployeeService:
             late_count=late_cnt,
             absent_count=absent_cnt,
             half_day_count=half_day_cnt,
+            entry_not_captured_count=entry_review_cnt,
             records=items,
         )
 
@@ -499,13 +524,52 @@ class EmployeeService:
             last_check_out=payload.last_check_out,
         )
 
+        return self._daily_item(emp, daily)
+
+    @staticmethod
+    def get_showroom_hours() -> ShowroomHours:
+        opening, closing = get_showroom_hours()
+        return ShowroomHours(opening_time=opening, closing_time=closing, configured=showroom_hours_configured())
+
+    def set_showroom_hours(self, payload: ShowroomHours) -> ShowroomHours:
+        """Saves the operating hours (= every employee's shift) and re-evaluates today's lateness."""
+        save_showroom_hours(payload.opening_time, payload.closing_time)
+        recomputed = self.attendance_repo.recompute_lateness(datetime.now().date())
+        result = self.get_showroom_hours()
+        result.recomputed_days = recomputed
+        return result
+
+    def review_entry(self, payload: AttendanceEntryReviewRequest) -> DailyAttendanceItem:
+        """Owner confirms or rejects a day flagged ENTRY_NOT_CAPTURED (seen inside, no entry crossing)."""
+        emp = self.repo.get_by_employee_id(payload.employee_id)
+        if not emp:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Employee '{payload.employee_id}' not found.",
+            )
+        target_date = payload.date or datetime.now().date()
+        try:
+            daily = self.attendance_repo.review_entry(
+                employee_id=emp.employee_id,
+                target_date=target_date,
+                action=payload.action,
+                check_in_time=payload.check_in_time,
+            )
+        except LookupError as e:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+        return self._daily_item(emp, daily)
+
+    def _daily_item(self, emp: Any, daily: Any) -> DailyAttendanceItem:
+        """Builds the API view of a daily attendance row (live work hours while on duty, segments)."""
         work_hours = daily.total_work_hours or 0.0
-        if target_date == datetime.now().date() and daily.first_check_in and not daily.last_check_out:
+        if daily.date == datetime.now().date() and daily.first_check_in and not daily.last_check_out:
             now_utc = datetime.now(timezone.utc)
             first_in = ensure_tz_aware(daily.first_check_in)
             if first_in and now_utc >= first_in:
                 work_hours = max(work_hours, round((now_utc - first_in).total_seconds() / 3600.0, 2))
-
+        no_segments = daily.status in ("ABSENT", "ON_LEAVE", "ENTRY_NOT_CAPTURED")
         return DailyAttendanceItem(
             employee_id=emp.employee_id,
             name=emp.name,
@@ -514,14 +578,31 @@ class EmployeeService:
             date=daily.date,
             first_check_in=daily.first_check_in,
             last_check_out=daily.last_check_out,
+            check_in_image_url=daily.check_in_image_url,
+            check_out_image_url=daily.check_out_image_url,
             total_work_hours=work_hours,
             is_late=daily.is_late,
             late_minutes=daily.late_minutes,
             is_early_departure=daily.is_early_departure,
             early_departure_minutes=daily.early_departure_minutes,
             status=daily.status,
-            segments=[] if daily.status in ("ABSENT", "ON_LEAVE") else self.attendance_repo.get_day_segments(emp.id, daily.date),
+            first_seen_at=daily.first_seen_at,
+            first_seen_image_url=daily.first_seen_image_url,
+            entry_review=daily.entry_review,
+            segments=[] if no_segments else self.attendance_repo.get_day_segments(emp.id, daily.date),
         )
+
+    def _save_attendance_snapshot(
+        self, employee_id: str, event_type: str, image_base64: str
+    ) -> Optional[str]:
+        """Decodes a base64 JPEG/PNG snapshot and saves it under static/uploads/employee_attendance/."""
+        try:
+            raw_b64 = image_base64.split(",", 1)[1] if "," in image_base64 else image_base64
+            image_bytes = base64.b64decode(raw_b64)
+            return save_attendance_snapshot_bytes(employee_id, event_type, image_bytes)
+        except Exception as e:
+            logger.warning("Could not decode attendance snapshot for %s: %s", employee_id, str(e))
+            return None
 
     def _save_profile_picture(self, employee_id: str, image_bytes: bytes, suffix: Optional[str] = None) -> str:
         upload_dir = os.path.join("static", "uploads", "employees")

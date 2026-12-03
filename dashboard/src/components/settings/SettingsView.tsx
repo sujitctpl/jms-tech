@@ -299,7 +299,7 @@ export const SettingsView: React.FC = () => {
   return (
     <div className="space-y-6 pb-12 max-w-5xl">
       {/* Page Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="page-header flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <div className="flex items-center gap-2">
             <h1 className="text-2xl font-bold font-['Outfit'] text-slate-900">Showroom Settings & Detection</h1>

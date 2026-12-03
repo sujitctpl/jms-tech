@@ -46,6 +46,12 @@ interface ShowroomContextType {
   addEmployeePhotos: (employeeId: string, additionalPhotosCount: number, newAvatarUrl?: string) => void;
   refreshEmployees: () => Promise<void>;
   markAttendance: (recordId: string, status: AttendanceRecord['status'], checkInTime?: string, checkOutTime?: string) => void;
+  /** checkInIso: owner-entered real entry time (CONFIRM only); omitted -> first sighting time. */
+  reviewEntry: (
+    recordId: string,
+    action: 'CONFIRM' | 'REJECT',
+    checkInIso?: string | null
+  ) => Promise<{ ok: boolean; error?: string }>;
   quickCheckInEmployee: (employeeId: string) => void;
   quickCheckOutEmployee: (employeeId: string) => void;
 
@@ -132,6 +138,15 @@ interface ShowroomContextType {
 }
 
 const ShowroomContext = createContext<ShowroomContextType | undefined>(undefined);
+
+/** Saves operating hours on the backend, which uses them as every employee's shift. */
+const pushShowroomHours = (openingTime: string, closingTime: string) => {
+  fetch(`${FASTAPI_BASE_URL}/api/v1/showroom/hours`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ opening_time: `${openingTime}:00`, closing_time: `${closingTime}:00` }),
+  }).catch((err) => console.warn('Backend showroom hours save failed:', err));
+};
 
 export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [visitors, setVisitors] = useState<VisitorRecord[]>(() => {
@@ -230,6 +245,9 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 Math.abs(new Date(r.last_check_out).getTime() - new Date(r.first_check_in).getTime()) < 1000;
               const hasCheckedOut = Boolean(r.last_check_out && !isSameAsCheckIn);
 
+              const resolveImg = (u?: string | null) =>
+                u ? (u.startsWith('http') || u.startsWith('data:') ? u : `${FASTAPI_BASE_URL}${u}`) : null;
+
               return {
                 id: `att-${r.employee_id}-${r.date || todayStr}-${idx}`,
                 employeeId: r.employee_id,
@@ -244,6 +262,17 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 checkOutTime: hasCheckedOut
                   ? new Date(r.last_check_out).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
                   : null,
+                checkInImageUrl: resolveImg(r.check_in_image_url),
+                checkOutImageUrl: hasCheckedOut ? resolveImg(r.check_out_image_url) : null,
+                firstSeenTime: r.first_seen_at
+                  ? new Date(r.first_seen_at).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
+                  : null,
+                firstSeenImageUrl: resolveImg(r.first_seen_image_url),
+                firstSeenAt: r.first_seen_at || null,
+                seenBeforeCheckIn: Boolean(
+                  r.first_seen_at && r.first_check_in &&
+                  new Date(r.first_check_in).getTime() - new Date(r.first_seen_at).getTime() > 60_000
+                ),
                 segments: Array.isArray(r.segments)
                   ? r.segments.map((s: any) => ({
                       checkIn: s.check_in
@@ -252,6 +281,8 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                       checkOut: s.check_out
                         ? new Date(s.check_out).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
                         : null,
+                      checkInImageUrl: resolveImg(s.check_in_image_url),
+                      checkOutImageUrl: resolveImg(s.check_out_image_url),
                     }))
                   : [],
                 status:
@@ -263,10 +294,12 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                     ? 'Present'
                     : r.status === 'ON_LEAVE'
                     ? 'On Leave'
+                    : r.status === 'ENTRY_NOT_CAPTURED'
+                    ? 'Entry Not Captured'
                     : 'Absent',
                 lateMinutes: r.late_minutes ?? 0,
                 workHours: r.total_work_hours || 0,
-                method: 'CCTV AI Check-in',
+                method: r.entry_review === 'CONFIRMED' ? 'Owner-confirmed sighting' : r.status === 'ENTRY_NOT_CAPTURED' ? 'CCTV sighting (no entry)' : 'CCTV AI Check-in',
               };
             });
             setAttendance(mapped);
@@ -377,6 +410,36 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       console.warn('LocalStorage save failed for employees:', e);
     }
   }, [employees]);
+
+  // Operating hours live on the backend (they drive employee lateness). Adopt the backend's value
+  // on load; if the backend was never set, push the hours saved in this browser.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(`${FASTAPI_BASE_URL}/api/v1/showroom/hours`);
+        if (!res.ok || cancelled) return;
+        const h = await res.json();
+        if (h.configured) {
+          const opening = String(h.opening_time).slice(0, 5);
+          const closing = String(h.closing_time).slice(0, 5);
+          setStoreHours((prev) =>
+            prev.openingTime === opening && prev.closingTime === closing
+              ? prev
+              : { ...prev, openingTime: opening, closingTime: closing }
+          );
+        } else {
+          pushShowroomHours(storeHours.openingTime, storeHours.closingTime);
+        }
+      } catch (err) {
+        console.warn('Backend showroom hours not reachable:', err);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     try {
@@ -822,6 +885,60 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   };
 
+  /** Owner confirms (check-in at first sighting) or rejects (absent) an 'Entry Not Captured' day. */
+  const reviewEntry = async (
+    recordId: string,
+    action: 'CONFIRM' | 'REJECT',
+    checkInIso?: string | null
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const target = attendance.find((item) => item.id === recordId);
+    if (!target) return { ok: false, error: 'Attendance record not found.' };
+    try {
+      const res = await fetch(`${FASTAPI_BASE_URL}/api/v1/attendance/review-entry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          employee_id: target.employeeId,
+          date: target.date,
+          action,
+          check_in_time: action === 'CONFIRM' && checkInIso ? checkInIso : null,
+        }),
+      });
+      if (!res.ok) {
+        let detail = `Request failed (${res.status}).`;
+        try {
+          const body = await res.json();
+          if (typeof body?.detail === 'string') detail = body.detail;
+        } catch {
+          /* non-JSON error body */
+        }
+        console.warn('Entry review failed:', res.status, detail);
+        return { ok: false, error: detail };
+      }
+      const r = await res.json();
+      const fmt = (iso?: string | null) =>
+        iso ? new Date(iso).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true }) : null;
+      setAttendance((prev) =>
+        prev.map((item) =>
+          item.id === recordId
+            ? {
+                ...item,
+                status: r.status === 'LATE' ? 'Late' : r.status === 'ABSENT' ? 'Absent' : 'Present',
+                checkInTime: fmt(r.first_check_in),
+                checkInImageUrl: action === 'CONFIRM' ? item.firstSeenImageUrl : null,
+                lateMinutes: r.late_minutes ?? 0,
+                method: action === 'CONFIRM' ? 'Owner-confirmed sighting' : item.method,
+              }
+            : item
+        )
+      );
+      return { ok: true };
+    } catch (err) {
+      console.warn('Backend entry review failed:', err);
+      return { ok: false, error: 'Backend not reachable.' };
+    }
+  };
+
   const quickCheckInEmployee = (employeeId: string) => {
     const now = new Date();
     const timeStr = now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true });
@@ -857,7 +974,7 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     );
 
     try {
-      await fetch(`${FASTAPI_BASE_URL}/api/v1/attendance/punch`, {
+      const res = await fetch(`${FASTAPI_BASE_URL}/api/v1/attendance/punch`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -866,6 +983,17 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           confidence: 1.0,
         }),
       });
+      if (res.ok) {
+        // A manual checkout has no photo (the backend returns null); keep the branch for any future capture.
+        const r = await res.json();
+        const u: string | null = r.check_out_image_url || null;
+        if (u) {
+          const url = u.startsWith('http') || u.startsWith('data:') ? u : `${FASTAPI_BASE_URL}${u}`;
+          setAttendance((prev) =>
+            prev.map((item) => (item.employeeId === employeeId ? { ...item, checkOutImageUrl: url } : item))
+          );
+        }
+      }
     } catch (err) {
       console.warn('Backend quick check-out failed:', err);
     }
@@ -873,6 +1001,14 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const updateStoreHours = (newHours: Partial<StoreHoursConfig>) => {
     setStoreHours((prev) => ({ ...prev, ...newHours }));
+    // Operating hours are every employee's shift: the backend measures lateness from the opening
+    // time and re-evaluates today's check-ins when they change.
+    if (newHours.openingTime || newHours.closingTime) {
+      pushShowroomHours(
+        newHours.openingTime ?? storeHours.openingTime,
+        newHours.closingTime ?? storeHours.closingTime
+      );
+    }
   };
 
   const updateShowroomSettings = (newSettings: Partial<ShowroomSettings>) => {
@@ -1421,6 +1557,7 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         addEmployeePhotos,
         refreshEmployees,
         markAttendance,
+        reviewEntry,
         quickCheckInEmployee,
         quickCheckOutEmployee,
         storeHours,

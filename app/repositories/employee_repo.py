@@ -45,7 +45,7 @@ class EmployeeRepository:
         assigned_location: Optional[str] = None,
         shift_start_time=None,
         shift_end_time=None,
-        late_grace_minutes: int = 15,
+        late_grace_minutes: int = 0,
         early_departure_grace_minutes: int = 15,
         embedding: Optional[np.ndarray] = None,
         gallery_embeddings: Optional[List[np.ndarray]] = None,

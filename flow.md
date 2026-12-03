@@ -18,7 +18,7 @@ graph TD
             Detector["Person Detector\n• Roboflow RF-DETR (v2)\n• Ultralytics YOLO26s (v1)\n• RTMDet (ONNX)"]
             FaceDet["Face Detector\n• SCRFD (2.5G ONNX)\n• OpenCV YuNet (Anatomical Validation)"]
             Embedder["Biometric Face Extractor\n• ArcFace ResNet50 (512-D)\n• Calibrated Cosine Operating Thresh (>= 0.65)\n• Landmark Affine Alignment"]
-            BodyEmbedder["Body Re-ID & Appearance\n• OSNet Feature Extractor (512-D)\n• Pose-Located Torso & Legs (YOLO Pose)\n• Wall White-Balance & Relative Lightness\n• CIE Lab Soft Histograms & Sleeve Check\n• Multi-Factor Appearance Verification"]
+            BodyEmbedder["Body Re-ID & Appearance\n• CLIP-ReID ViT-B/16 (GPU ONNX) or OSNet (512-D)\n• Pose-Located Torso & Legs (YOLO Pose)\n• Wall White-Balance & Relative Lightness\n• CIE Lab Soft Histograms & Sleeve Check\n• Multi-Factor Appearance Verification"]
             Tracker["Multi-Object Tracker\n• ByteTrack (bytetrack.yaml)\n• BoT-SORT + GMC (botsort.yaml)\n• Fallback Kalman Tracker"]
             Handoff["Spatial-Temporal Handoff Tracker\n• 25s Multi-Cue Coasting Pool\n• Torso HSV Color Correlation\n• Unbroken Waiting Timers"]
             StaffClassifier["Employee vs Visitor Classifier\n• Cosine Similarity (thresh = 0.65)\n• Temporal Voting Buffer (win = 5)"]
@@ -34,7 +34,7 @@ graph TD
     end
 
     subgraph Central Backend [FastAPI & Express Backend]
-        API["FastAPI Backend (:8000)\n• /api/v1/cameras (Config, CRUD, Stream Testing)\n• /api/v1/visitors (Detect, Tag, Dwell, Weak-Band Exit)\n• /api/v1/departments (Dynamic CRUD)\n• /api/v1/employees (Profiles, Photos, Gallery)\n• /api/v1/attendance (Punch & Daily Report)\n• /api/v1/analytics (Footfall & Heatmaps)\n• /api/v1/identity (Retention & Cleanup)"]
+        API["FastAPI Backend (:8000)\n• /api/v1/cameras (Config, CRUD, Stream Testing)\n• /api/v1/visitors (Detect, Tag, Dwell, Exit, Merge)\n• /api/v1/departments (Dynamic CRUD)\n• /api/v1/employees (Profiles, Photos, Gallery)\n• /api/v1/attendance (Punch + Snapshots, Daily, Override)\n• /api/v1/analytics (Footfall & Heatmaps)\n• /api/v1/identity (Retention & Cleanup)"]
         RetentionWorker["Scheduled Retention Worker\n(7-Day Rolling Biometric Purge\n& Physical Snapshot Cleanup)"]
         AuthSrv["Express Auth Server (:5000)\n• /api/auth/login & /register\n• Admin Role-Based Access"]
         ServerWorker["Optional Server VideoWorker\n(app/workers/video_worker.py)"]
@@ -119,12 +119,12 @@ For validated faces:
   - Staff / Visitor Matching Threshold: Calibrated operating threshold **$\ge 0.65$** (`FACE_SIMILARITY_THRESHOLD = 0.65`) providing high biometric precision.
   - Candidate Match Margin: Minimum margin between Top-1 and Top-2 candidate matches $\ge 0.030$.
 
-### 2.5 Deep Full-Body Re-Identification & Multi-Part Appearance Modeling (`BodyEmbedder`)
-In overhead showroom CCTV feeds, visitors frequently turn 180° away from the entrance, bend over jewelry showcases, or wear hats/masks where facial biometrics are temporarily unavailable. The system deploys `BodyEmbedder` for deep full-body Re-ID combined with multi-part 3D color histograms, adaptive salient patch extraction, and hard contrast/polarity vetoes:
+### 2.5 Deep Full-Body Re-Identification & Multi-Part Appearance Modeling (`BodyEmbedder` / `VitBodyEmbedder`)
+In overhead showroom CCTV feeds, visitors frequently turn 180° away from the entrance, bend over jewelry showcases, or wear hats/masks where facial biometrics are temporarily unavailable. The system deploys a pluggable body Re-ID engine (`BODY_REID_MODEL_TYPE`) combined with pose-located CIE Lab clothing histograms, adaptive salient patch extraction, and hard contrast/polarity vetoes:
 
-1. **OSNet Feature Extraction**:
-   - Built on Omni-Scale Network (`osnet_x1_0` or `osnet_x0_25` ONNX/PyTorch models).
-   - Generates a **512-dimensional L2-normalized deep appearance vector** capturing multi-scale bodily features, proportions, and clothing patterns.
+1. **Pluggable Body Re-ID Feature Extraction**:
+   - **CLIP-ReID ViT-B/16 (`BODY_REID_MODEL_TYPE = "vit_b16"`, `app/vision/vit_body_embedder.py`)**: Vision Transformer (`models/clip_reid_vit_b16.onnx`) running on GPU via ONNX Runtime with configurable input normalization (`VIT_REID_NORM_MODE`: `clip`, `imagenet`, or `clipreid`). Calibrated primary match threshold `VIT_REID_MATCH_THRESHOLD = 0.86` (recalibrated via `scripts/calibrate_body_reid.py`). Sets `allow_weak_band = False` and uses the ViT Exit Review Band (`0.78`–`0.86`).
+   - **OSNet (`BODY_REID_MODEL_TYPE = "osnet"`, default fallback, `app/vision/body_embedder.py`)**: Omni-Scale Network (`osnet_x1_0` or `osnet_x0_25` ONNX/PyTorch models) generating a **512-dimensional L2-normalized deep appearance vector** with primary threshold `0.70` and weak Re-ID band `0.60`–`0.70`.
 2. **Aspect-Ratio Adaptive Salient Torso Extraction (`extract_salient_torso_patch`)**:
    - Evaluates bounding box aspect ratio $AR = h / w$:
      - For bust / portrait crops ($AR < 1.20$), torso fabric resides in the lower half: band $y \in [0.35 h, 0.85 h]$.
@@ -153,8 +153,9 @@ In overhead showroom CCTV feeds, visitors frequently turn 180° away from the en
    - **Face veto** (unchanged): both faces frontal and sharp and ArcFace $< 0.40$ → reject.
    - **Incompatible colour veto**: torso tags not equal and not lighting neighbours (e.g. Gray↔White/Cream/Green/Black, Blue↔Black) and $\text{reid} < 0.82$ → reject. A patterned top is compatible with any neutral (prints are often front-only, and exits show the back).
    - **Trouser veto**: $|L_{rel,1} - L_{rel,2}| \ge 0.40$ with the darker $\le 0.35$ (dark trousers vs light jeans) and $\text{reid} < 0.85$ → reject. Applied only when both crops have *reliable* legs (both knees at confidence $\ge 0.75$ and the two legs within 0.25 of each other in lightness; side-on walkers get knees placed between the legs, which samples the floor) and never when $\text{reid} \ge 0.78 \land \text{torso\_sim} \ge 0.85$.
-   - **Match** only if $\text{reid} \ge 0.70 \land \text{torso\_sim} \ge 0.40$ (score $0.6\,\text{reid} + 0.4\,\text{clothing}$). There is deliberately no low-reid branch: dark tops with jeans are too common, and a reid 0.62-0.70 \"clothing agrees\" branch departed the wrong visitor (a long-sleeve shirt matched to a short-sleeve tee). A missed exit is preferred to a wrong one.
-   - **Weak Re-ID band (backend exit resolver, `visitor_service.update_visitor_zone`)**: front-in vs side/back-out views of the same person often score $0.60 \le \text{reid} < 0.70$. When no candidate passes the main rule, the top band candidate is accepted only if (a) $\text{torso\_sim} \ge 0.80$, colours are compatible, sleeves (short = warm skin-coloured forearms, long = fabric) do not contradict, and reliable trousers do not contradict (`clothing_color.weak_reid_support`); and (b) its reid beats every other in-store visitor by $\ge 0.08$ (with a single visitor, against a stranger baseline of 0.50). Logged in `exit_debug_backend.jsonl` under `weak_band`. Non-matches are capped at 0.45, below the backend's 0.48 exit-eligibility bar.
+   - **Match** only if $\text{reid} \ge 0.70$ (or `VIT_REID_MATCH_THRESHOLD` = $0.86$ for `vit_b16`) $\land$ $\text{torso\_sim} \ge 0.40$ (score $0.6\,\text{reid} + 0.4\,\text{clothing}$). There is deliberately no low-reid branch: dark tops with jeans are too common, and a reid 0.62-0.70 "clothing agrees" branch departed the wrong visitor (a long-sleeve shirt matched to a short-sleeve tee). A missed exit is preferred to a wrong one.
+   - **Weak Re-ID band (`osnet` only, $0.60 \le \text{reid} < 0.70$)**: front-in vs side/back-out views of the same person often score $0.60 \le \text{reid} < 0.70$. When no candidate passes the main rule, the top band candidate is accepted only if (a) $\text{torso\_sim} \ge 0.80$, colours are compatible, sleeves (short = warm skin-coloured forearms, long = fabric) do not contradict, and reliable trousers do not contradict (`clothing_color.weak_reid_support`); and (b) its reid beats every other in-store visitor by $\ge 0.08$ (with a single visitor, against a stranger baseline of 0.50). Logged in `exit_debug_backend.jsonl` under `weak_band`. Non-matches are capped at 0.45, below the backend's 0.48 exit-eligibility bar.
+   - **ViT Exit Review Band (`vit_b16` only, `VIT_REVIEW_REID_MIN` = $0.78$ to `0.86`)**: below $0.86$, same-person and stranger CLIP-ReID scores overlap. A band candidate is matched only when `clothing >= VIT_REVIEW_CLOTH_MIN` ($0.80$) and it leads every plausible rival (no veto, `clothing >= VIT_REVIEW_RIVAL_CLOTH_MIN` = $0.60$) by `VIT_REVIEW_MARGIN` ($0.06$), and is **always** flagged `Needs Review` for staff to confirm or undo.
    - Known limit: two different people in the same plain colours (white shirt + dark trousers) are only separated by reid.
 
 ### 2.6 Edge Sync Queue with Reconnect Retry (`DashboardSyncClient`)
@@ -228,13 +229,16 @@ To guarantee zero false positives (ensuring a visitor is never mistakenly tagged
 2. **Top-1 vs Top-2 Match Margin**: The gap between the best match and second-best candidate from a different employee must be $\ge 0.030$.
 3. **Temporal Voting Buffer**: Successive observations over `EMPLOYEE_VOTE_WINDOW` frames must vote for the same employee identity before the track is tagged as staff. Once confirmed, the employee ID is bound to that track for its duration.
 
-### 3.2 Daily Attendance Roll Computation
-When punches are ingested:
-* **First Seen**: Sets `first_punch` for the day. If `first_punch > shift_start_time + late_grace_minutes`, `is_late` flag is set to `True`.
-* **Last Seen**: Progressively updates `last_punch`.
+### 3.2 Daily Attendance Roll, Punch Snapshots & Manual Override
+When punches are ingested (`POST /api/v1/attendance/punch`):
+* **Punch Snapshot Capture (`static/uploads/employee_attendance/`)**: Both `local_detector.py` (`resolve_staff_body_box` + `snapshot_base64`) and `VideoWorker` capture a JPEG crop of the recognized employee on `CHECK_IN` / `CHECK_OUT`. `resolve_staff_body_box` selects the tracked body box whose horizontal center and upper region actually contain the recognized face (or synthesizes a head-and-torso region if no tracked box fits), preventing neighbouring desk boxes from being cropped. Stored in `employee_attendance_logs.snapshot_url` and `employee_daily_attendance.check_in_image_url` / `check_out_image_url`, and rendered in `AttendanceView.tsx`.
+* **Checkout Photo (both ways)**: A camera checkout (reverse line crossing, exit camera, or employee exit zone) carries its own snapshot. While an employee is checked in, each `PRESENCE` sighting's photo is kept as `employee_daily_attendance.last_seen_image_url` / `last_seen_at` (`wants_presence_snapshot`; one file, the replaced one is deleted; reset on each check-in). A `CHECK_OUT` with no photo (the dashboard **Check Out** button, or a failed camera crop) is stored with no checkout photo (an earlier sighting is not evidence of the exit); the dashboard shows a "no photo" placeholder. Migration `0011`.
+* **First Seen**: Sets `first_check_in` for the day. Every employee's shift is the showroom **Operating Hours** set in Settings (stored by the backend in `showroom_hours.json` via `GET/PUT /api/v1/showroom/hours`, default 09:30-18:30; the per-employee `shift_start_time` / `shift_end_time` columns are no longer used for lateness). If `first_check_in > opening_time + late_grace_minutes`, `is_late` is set to `True`. `late_grace_minutes` defaults to **0** (migration `0010` set all employees to 0), so any check-in after opening (e.g. 10:35 for a 10:30 opening) is LATE; `late_minutes` is measured from the opening time. Saving new hours re-evaluates today's check-ins (`recompute_lateness`).
+* **Last Seen**: Progressively updates `last_check_out`.
 * **Working Hours**: Total work duration is continuously calculated:
-  $$\text{WorkDuration} = \text{last\_punch} - \text{first\_punch}$$
+  $$\text{WorkDuration} = \text{last\_check\_out} - \text{first\_check\_in}$$
 * **Early Departure**: If last punch is before `shift_end_time - early_departure_grace_minutes`, `is_early_departure` flag is recorded.
+* **Manual Admin Override (`POST /api/v1/attendance/override`)**: Allows showroom admins to override daily attendance status (`PRESENT`, `HALF_DAY`, `ABSENT`) and check-in/check-out timestamps.
 
 ---
 
@@ -475,7 +479,7 @@ sequenceDiagram
   - Guarantees that even if visitor rows are deleted or concurrent transactions run, new visitors never overwrite existing active identities.
 * **Persisted Match Score**: Every attached exit appends `Exit Match: XX% (...)` to notes (face, body or weak-band score), so `exitMatchConfidence` is read from notes instead of recomputing OSNet on every dashboard poll. A visitor can carry several scores from exits that were later re-opened. Both `latest_exit_match_pct` (backend) and `VisitorsView.tsx` use the **last** one.
 * **Grey-Zone Exit Recheck (`VisitorService._recheck_exit_match`)**: an attached body exit whose latest `Exit Match` score is in `[EXIT_RECHECK_BAND_LOW, EXIT_RECHECK_BAND_HIGH)` (default $0.60 \le 	ext{score} < 0.75$) gets a second, stricter clothing check against the entry photo: torso similarity must be $\ge$ `EXIT_RECHECK_TORSO_MIN` (0.60) and the shirt colour tags must agree (patterned or unreadable shirts are exempt). Face-based exit scores are not rechecked. The exit is still recorded; on failure `Needs Review: <reason>` is appended to notes (when it fits the 500-char column) and the Visitors table shows **⚠ Verify exit match** with an **Undo exit** button. Example: VIS-2026-1103, a 67% match with ReID 0.703, white shirt at entry vs gray at exit.
-* **Human review of doubtful exits.** Body Re-ID and clothing colour cannot reliably separate similar-looking people on the Main Gate camera (12 of 38 labelled automatic matches were wrong, with overlapping scores), so any body-matched exit scoring below `EXIT_CONFIDENT_SCORE` (0.85) is flagged `Needs Review`. Face-based exits and exits on the same continuous track that registered the visitor are not flagged. Staff answer with **Confirm exit** (`POST /api/v1/visitors/{person_id}/confirm-exit`, keeps the exit and clears the flag) or **Not them, undo** (below). Both verdicts are appended to `logs/exit_review_labels.jsonl` (file names and score only) as labelled data for later model testing.
+* **Human review of doubtful exits, duplicate ties & merge.** Body Re-ID and clothing colour cannot reliably separate similar-looking people on the Main Gate camera (12 of 38 labelled automatic matches were wrong, with overlapping scores), so any body-matched exit scoring below `EXIT_CONFIDENT_SCORE` (0.85)—as well as any ViT review-band match—is flagged `Needs Review`. Face-based exits and exits on the same continuous track that registered the visitor are not flagged. On an exit tie between two open records whose entry photos match at `EXIT_DUPLICATE_REID_MIN` (0.86), the newer visit departs and is flagged `"possible duplicate"`. Staff answer with **Confirm exit** (`POST /api/v1/visitors/{person_id}/confirm-exit`, keeps the exit and clears the flag), **Not them, undo** (`undo-exit`, below), or **Merge** (`POST /api/v1/visitors/{person_id}/merge`, keeps the earlier record, absorbs the later one's `visit_log` segments, and removes the duplicate). Both confirm/undo verdicts are appended to `logs/exit_review_labels.jsonl` (file names and score only) as labelled data for later model testing.
 * **Undo Exit (`POST /api/v1/visitors/{person_id}/undo-exit`)**: staff correction for a wrong exit. Reopens the last `visit_log` segment (no re-entry is counted), clears `exit_time` and `exit_avatar_url` (deleting the exit photo), drops the `Needs Review` flag, appends `Exit undone by staff` to notes and restores the waiting state. The visitor is again a candidate for the real exit. Returns `404` for an unknown/expired visitor and `409` if there is no exit to undo.
 * **Exit Debug Logs**: one JSON line per decision.
   - `logs/exit_debug_edge.jsonl` (edge): `edge_entry_confirmed`, `edge_reverse_crossing` (branch `staff_checkout` / `bounce_cancelled_pending_entry` / `visitor_departure` / `ignored_not_entrance_camera`), `edge_exit_suppressed`, `edge_exit_resolved`, `edge_exit_sent`, `edge_send_dropped`.
@@ -694,7 +698,10 @@ sequenceDiagram
    - **Staff check**: face against employee embeddings at $\ge \max(0.55, \text{FACE\_SIMILARITY\_THRESHOLD}) = 0.65$ → `EMPLOYEE_DETECTED` plus a `CHECK_IN` punch.
    - **Ongoing visit today** (face): cosine $\ge 0.55$ on interior cameras, $\ge 0.60$ on entrance cameras (entrance: visitor created within the last 4 h). An ongoing visit unseen for more than 2 h is the **same visit**: at an entrance camera the old segment is closed and the same record reopened (re-entry); on an interior camera the person is simply still inside.
    - **History** (face): cosine $\ge 0.65$ (`VISITOR_REID_THRESHOLD`). A same-day candidate must also pass `verify_appearance` when both crops are full-body. A same-day departed visit, or an open one unseen for more than 90 s at an entrance camera, is closed at its last-seen time and the **same record is reopened** (same ID, new segment appended to `visit_log`, total duration = sum of segments). Interior cameras only continue an open visit; they never create a visit (a same-day departed visit seen on an interior camera is ignored). Cross-day identity is intentionally not tracked: a match to a previous calendar day is ignored and the walk-in is minted as a brand-new visitor. Matches can only reach back `FACE_RETENTION_DAYS` (7), since face vectors are purged after that.
-   - **OSNet Body Appearance Vector**: Vector searches via `find_best_visitor_body_match()` in pgvector compare 512-D normalized body embeddings.
+   - **Body-Only Same-Day Re-Entry & Open Re-Entry** (entrance cameras when face is unavailable):
+     - **Departed visitor**: matches against a departed visitor's best photo (entry, latest exit, earlier segments) at `REENTRY_BODY_REID_MIN` ($0.74$) and must lead every other scored visitor by `REENTRY_BODY_MARGIN` ($0.04$). When the entering person is a full appearance match to an exit photo taken within `RECENT_REENTRY_WINDOW_S` ($600\text{s}$), non-matching rivals do not block on the margin; rows already belonging to the same person (entry photos matching at `EXIT_DUPLICATE_REID_MIN` = $0.86$) also never block.
+     - **Open record (missed exit)**: stricter bar (`OPEN_REENTRY_REID_MIN` = $0.86$, `OPEN_REENTRY_CLOTH_MIN` = $0.80$, unseen $\ge$ `OPEN_REENTRY_MIN_ABSENCE_S` = $60\text{s}$) closes the open segment at its last-seen time and reopens the same record.
+   - **Body Appearance Vector**: Vector searches via `find_best_visitor_body_match()` in pgvector compare 512-D normalized body embeddings (`osnet` or `vit_b16`).
    - **Active 15-Minute Re-ID Window**: If a customer's face is looking down at jewelry counters or tilted away from high-mounted CCTV cameras, not-yet-departed visitors who entered (`created_at`) within the past 15 minutes are evaluated via `BodyEmbedder.verify_appearance`. If it passes and ($\text{ReID} \ge 0.65$ and $\text{clothing} \ge 0.28$) or $\text{ReID} \ge 0.74$, the track is automatically linked without waiting for a frontal face.
 2. **Persistent Cross-Camera State (`.cross_camera_state.json`)**:
    Tracks global identities across processes with atomic lock-free JSON serialization, storing `entity_type` (`staff` or `visitor`), `entity_id`, `global_track_id`, `first_seen_ts`, `last_seen_ts`, `first_camera`, and `last_camera`.
@@ -802,6 +809,7 @@ erDiagram
         uuid camera_id FK
         varchar event_type "CHECK_IN / CHECK_OUT / PRESENCE"
         float confidence
+        varchar snapshot_url "Punch snapshot in static/uploads/employee_attendance"
         timestamp timestamp
         timestamp created_at
     }
@@ -810,9 +818,11 @@ erDiagram
         uuid id PK
         uuid employee_id FK
         date date "UK (employee_id, date)"
-        timestamp first_punch
-        timestamp last_punch
-        float total_hours
+        timestamp first_check_in
+        timestamp last_check_out
+        varchar check_in_image_url
+        varchar check_out_image_url
+        float total_work_hours
         boolean is_late
         boolean is_early_departure
         varchar status "PRESENT / HALF_DAY / ABSENT"
@@ -823,7 +833,7 @@ erDiagram
         uuid id PK
         varchar person_id UK
         vector face_embedding "Vector(512) (ArcFace, Nulled on expiry)"
-        vector body_embedding "Vector(512) (OSNet ReID, Nulled on expiry)"
+        vector body_embedding "Vector(512) (CLIP-ReID ViT-B/16 or OSNet, Nulled on expiry)"
         varchar avatar_url "Retina 320x320 portrait snapshot"
         varchar exit_avatar_url "Retina 320x320 departure snapshot"
         varchar visit_purpose "Vehicle Enquiry / Booking / Test Ride / Service"
@@ -836,6 +846,7 @@ erDiagram
         varchar zone_entered "Primary showroom department"
         varchar camera_source "Entrance / Floor camera"
         varchar exit_time "Departure timestamp (e.g. 04:45 PM)"
+        text visit_log "JSON list of {in, out} segments for same-day re-entry"
         varchar zone_dwell "JSON-encoded duration breakdown"
         integer waiting_seconds "Accumulated unattended dwell (seconds)"
         boolean is_waiting "Active waiting flag (no staff within 2.2m & not in dept)"
@@ -922,7 +933,7 @@ erDiagram
         [ SCRFD / YuNet Face Detection + Quality Gating ]
                         │
                         ▼
-   [ ArcFace 512-D Face + OSNet 512-D Body Embedding Extraction ]
+   [ ArcFace 512-D Face + CLIP-ReID ViT-B/16 / OSNet Body Embedding Extraction ]
                         │
                         ▼
    [ Cosine Similarity Matching vs Registered Staff Gallery ]
@@ -932,7 +943,7 @@ erDiagram
 [ Identified as Employee ]             [ Tracked as Showroom Visitor ]
         │                                       │
         ├─► Exclude from footfall counts        ├─► Unconfirmed Passerby Filter: Neutral Slate Box (180,180,180)
-        ├─► Log Attendance Punch (CHECK_IN)     │   (Ghost Visitor Elimination: No DB writes, no footfall count)
+        ├─► Log Punch + Snapshot (CHECK_IN)     │   (Ghost Visitor Elimination: No DB writes, no footfall count)
         └─► Upsert Daily Attendance Roll        │
                                                 ├─► Ingress: Directional Entry-Line Crossing Verification
                                                 │   └─► Upgrades track to Confirmed Visitor (is_confirmed_visitor=True)
@@ -964,7 +975,8 @@ erDiagram
                                                     ├─► Grab high-DPI departure portrait crop (exit_avatar_url)
                                                     ├─► Reliable Face Biometrics (eye_d >= 16px, w >= 42px) & Appearance Check
                                                     ├─► Evidence Gate for Edge IDs & Re-ID Override (margin >= 0.08)
-                                                    ├─► Weak Re-ID Band (0.60 <= ReID < 0.70) & Sleeve Consistency Check
+                                                    ├─► ViT Review Band (0.78-0.86) / OSNet Weak Band (0.60-0.70)
+                                                    ├─► Exit Tie Duplicate Flag & Confirm / Undo / Merge Actions
                                                     ├─► Exact Tracker Token Lookup & Edge Exclusion Propagation
                                                     ├─► Auto-close Stale Prior-Day Unclosed Visits ("Timed out")
                                                     ├─► Resolve Entry-Exit Match Confidence (exitMatchConfidence)

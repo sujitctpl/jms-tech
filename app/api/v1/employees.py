@@ -5,6 +5,7 @@ from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Upload
 from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.schemas.employee import (
+    AttendanceEntryReviewRequest,
     AttendanceOverrideRequest,
     AttendancePunchRequest,
     AttendancePunchResponse,
@@ -14,6 +15,7 @@ from app.schemas.employee import (
     EmployeeResponse,
     EmployeeUpdate,
     FaceEnrollmentRequest,
+    ShowroomHours,
 )
 from app.services.employee_service import EmployeeService
 
@@ -212,3 +214,39 @@ def override_daily_attendance(
 ) -> Any:
     service = EmployeeService(db)
     return service.override_attendance(payload)
+
+
+@router.get(
+    "/api/v1/showroom/hours",
+    response_model=ShowroomHours,
+    summary="Showroom operating hours (also every employee's shift)",
+)
+def get_showroom_hours() -> Any:
+    return EmployeeService.get_showroom_hours()
+
+
+@router.put(
+    "/api/v1/showroom/hours",
+    response_model=ShowroomHours,
+    summary="Save showroom operating hours and re-evaluate today's late arrivals against the new opening time",
+)
+def set_showroom_hours(
+    payload: ShowroomHours,
+    db: Session = Depends(get_db),
+) -> Any:
+    service = EmployeeService(db)
+    return service.set_showroom_hours(payload)
+
+
+@router.post(
+    "/api/v1/attendance/review-entry",
+    response_model=DailyAttendanceItem,
+    status_code=status.HTTP_200_OK,
+    summary="Confirm or reject a day where the employee was seen inside without an entry-line crossing",
+)
+def review_attendance_entry(
+    payload: AttendanceEntryReviewRequest,
+    db: Session = Depends(get_db),
+) -> Any:
+    service = EmployeeService(db)
+    return service.review_entry(payload)

@@ -26,6 +26,31 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Ensure database tables exist (departments, etc.)
     try:
         Base.metadata.create_all(bind=engine)
+        # Ensure new attendance snapshot columns exist on pre-existing tables
+        from sqlalchemy import inspect, text
+        insp = inspect(engine)
+        alter_stmts = []
+        if insp.has_table("employee_attendance_logs"):
+            cols = {c["name"] for c in insp.get_columns("employee_attendance_logs")}
+            if "snapshot_url" not in cols:
+                alter_stmts.append("ALTER TABLE employee_attendance_logs ADD COLUMN snapshot_url VARCHAR(500)")
+        if insp.has_table("employee_daily_attendance"):
+            cols = {c["name"] for c in insp.get_columns("employee_daily_attendance")}
+            if "check_in_image_url" not in cols:
+                alter_stmts.append("ALTER TABLE employee_daily_attendance ADD COLUMN check_in_image_url VARCHAR(500)")
+            if "check_out_image_url" not in cols:
+                alter_stmts.append("ALTER TABLE employee_daily_attendance ADD COLUMN check_out_image_url VARCHAR(500)")
+            if "first_seen_at" not in cols:
+                ts_type = "TIMESTAMP WITH TIME ZONE" if engine.dialect.name == "postgresql" else "DATETIME"
+                alter_stmts.append(f"ALTER TABLE employee_daily_attendance ADD COLUMN first_seen_at {ts_type}")
+            if "first_seen_image_url" not in cols:
+                alter_stmts.append("ALTER TABLE employee_daily_attendance ADD COLUMN first_seen_image_url VARCHAR(500)")
+            if "entry_review" not in cols:
+                alter_stmts.append("ALTER TABLE employee_daily_attendance ADD COLUMN entry_review VARCHAR(20)")
+        if alter_stmts:
+            with engine.begin() as conn:
+                for stmt in alter_stmts:
+                    conn.execute(text(stmt))
         db = SessionLocal()
         dept_repo = DepartmentRepository(db)
         dept_repo.seed_defaults_if_empty()
@@ -72,6 +97,7 @@ app.add_middleware(
 
 # Mount static files directory for profile pictures and media assets (with zero-cache headers)
 os.makedirs("static/uploads/employees", exist_ok=True)
+os.makedirs("static/uploads/employee_attendance", exist_ok=True)
 os.makedirs("static/uploads/visitors", exist_ok=True)
 
 

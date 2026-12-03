@@ -100,3 +100,7 @@ desktop.ini
 .vscode/*
 !.vscode/extensions.json
 static/
+
+# Edge detector learned static-decor regions (per camera, runtime state)
+.static_decor_*.json
+.static_decor_*.json.tmp

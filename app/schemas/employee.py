@@ -13,7 +13,7 @@ class EmployeeBase(BaseModel):
     assigned_location: Optional[str] = Field(None, max_length=150, description="Assigned Location / Showroom Counter")
     shift_start_time: Optional[time] = Field(default=time(9, 30), description="Shift Start Time (default 09:30)")
     shift_end_time: Optional[time] = Field(default=time(18, 30), description="Shift End Time (default 18:30)")
-    late_grace_minutes: int = Field(default=15, ge=0, le=120, description="Late arrival grace period in minutes")
+    late_grace_minutes: int = Field(default=0, ge=0, le=120, description="Late arrival grace period in minutes (0 = late right after shift start)")
     early_departure_grace_minutes: int = Field(default=15, ge=0, le=120, description="Early departure grace in minutes")
     photo_url: Optional[str] = Field(None, max_length=500, description="Profile picture URL or path (1st uploaded photo)")
 
@@ -58,7 +58,7 @@ class EmployeeResponse(BaseModel):
     assigned_location: Optional[str] = None
     shift_start_time: Optional[time] = None
     shift_end_time: Optional[time] = None
-    late_grace_minutes: int = 15
+    late_grace_minutes: int = 0
     early_departure_grace_minutes: int = 15
     photo_url: Optional[str] = None
     is_active: bool = True
@@ -74,6 +74,7 @@ class AttendancePunchRequest(BaseModel):
     event_type: str = Field(default="CHECK_IN", description="CHECK_IN, CHECK_OUT, or PRESENCE")
     timestamp: Optional[datetime] = Field(None, description="Event timestamp")
     confidence: float = Field(default=0.95, ge=0.0, le=1.0, description="Recognition confidence")
+    snapshot_base64: Optional[str] = Field(None, description="Base64 JPEG snapshot captured at detection time")
 
 
 class AttendancePunchResponse(BaseModel):
@@ -85,6 +86,8 @@ class AttendancePunchResponse(BaseModel):
     status: str
     first_check_in: Optional[datetime] = None
     last_check_out: Optional[datetime] = None
+    check_in_image_url: Optional[str] = None
+    check_out_image_url: Optional[str] = None
     total_work_hours: float = 0.0
     is_late: bool = False
     message: str
@@ -93,6 +96,8 @@ class AttendancePunchResponse(BaseModel):
 class AttendanceSegment(BaseModel):
     check_in: Optional[datetime] = None
     check_out: Optional[datetime] = None
+    check_in_image_url: Optional[str] = None
+    check_out_image_url: Optional[str] = None
 
 
 class DailyAttendanceItem(BaseModel):
@@ -103,12 +108,18 @@ class DailyAttendanceItem(BaseModel):
     date: DateType
     first_check_in: Optional[datetime] = None
     last_check_out: Optional[datetime] = None
+    check_in_image_url: Optional[str] = None
+    check_out_image_url: Optional[str] = None
     total_work_hours: float = 0.0
     is_late: bool = False
     late_minutes: float = 0.0
     is_early_departure: bool = False
     early_departure_minutes: float = 0.0
     status: str
+    # Set when the employee was seen on a camera without an entry-line crossing (ENTRY_NOT_CAPTURED)
+    first_seen_at: Optional[datetime] = None
+    first_seen_image_url: Optional[str] = None
+    entry_review: Optional[str] = None
     segments: List[AttendanceSegment] = Field(default_factory=list)
 
 
@@ -119,6 +130,7 @@ class DailyAttendanceReportResponse(BaseModel):
     late_count: int
     absent_count: int
     half_day_count: int
+    entry_not_captured_count: int = 0
     records: List[DailyAttendanceItem]
 
 
@@ -128,3 +140,20 @@ class AttendanceOverrideRequest(BaseModel):
     status: str = Field(..., description="PRESENT, LATE, ABSENT, ON_LEAVE, or HALF_DAY")
     first_check_in: Optional[datetime] = Field(None, description="Optional check-in timestamp")
     last_check_out: Optional[datetime] = Field(None, description="Optional check-out timestamp")
+
+
+class ShowroomHours(BaseModel):
+    """Showroom operating hours; also every employee's shift (lateness / early departure)."""
+    opening_time: time = Field(..., description="Opening time, e.g. 10:30")
+    closing_time: time = Field(..., description="Closing time, e.g. 20:30")
+    configured: bool = Field(True, description="False while the backend is still on its 09:30-18:30 default")
+    recomputed_days: int = Field(0, description="Today's check-ins whose lateness was re-evaluated on save")
+
+
+class AttendanceEntryReviewRequest(BaseModel):
+    employee_id: str = Field(..., description="Employee ID (e.g. EMP-101)")
+    date: Optional[DateType] = Field(None, description="Attendance date (defaults to today)")
+    action: str = Field(..., description="CONFIRM (record the check-in) or REJECT (mark absent)")
+    check_in_time: Optional[datetime] = Field(
+        None, description="Check-in time to record on CONFIRM (defaults to the first sighting)"
+    )

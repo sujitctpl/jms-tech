@@ -1974,11 +1974,34 @@ class VisitorService:
                     best_emp_sim,
                 )
                 try:
+                    from app.services.employee_service import save_attendance_snapshot_bytes
+                    # Entrance cameras only send /detect after a confirmed entry-line crossing, so that
+                    # is an entry. Interior cameras are just sightings and must not create attendance.
+                    if req.is_entrance is not None:
+                        at_entrance = bool(req.is_entrance)
+                    else:
+                        cam_lc = (req.camera_name or "").lower()
+                        at_entrance = any(k in cam_lc for k in ("entrance", "gate", "door", "entry"))
+                    # Never a check-in on an exit camera or inside the drawn exit box (the edge's
+                    # exit-box / exit-camera logic records the CHECK_OUT itself).
+                    if req.in_exit_area:
+                        at_entrance = False
+                    emp_event = "CHECK_IN" if at_entrance else "PRESENCE"
+                    keep_snap = bool(face_crop_bytes) and (
+                        emp_event == "CHECK_IN"
+                        or self.attendance_repo.wants_presence_snapshot(best_emp_id)
+                    )
+                    snap_url = (
+                        save_attendance_snapshot_bytes(best_emp_id, emp_event, face_crop_bytes)
+                        if keep_snap
+                        else None
+                    )
                     self.attendance_repo.record_attendance_event(
                         employee_id=best_emp_id,
                         camera_id=uuid.UUID(req.camera_id) if req.camera_id else None,
-                        event_type="CHECK_IN",
+                        event_type=emp_event,
                         confidence=best_emp_sim,
+                        snapshot_url=snap_url,
                     )
                 except Exception as ex:
                     logger.debug("Could not record employee punch: %s", str(ex))

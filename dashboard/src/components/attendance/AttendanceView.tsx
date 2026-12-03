@@ -20,22 +20,35 @@ import {
   Sparkles,
   Building2,
   User,
+  CameraOff,
 } from 'lucide-react';
 import { AddEmployeeModal } from '../modals/AddEmployeeModal';
 import { AddEmployeePhotosModal } from '../modals/AddEmployeePhotosModal';
 import { formatLateDuration } from '../../utils/formatters';
+
+/** Shown in place of the check-out photo when the checkout has none (e.g. a manual Check Out). */
+const NoCheckoutPhoto: React.FC<{ size: string }> = ({ size }) => (
+  <span
+    title="No check-out photo: checked out manually or not captured on camera"
+    className={`${size} shrink-0 rounded-lg border border-dashed border-slate-300 bg-slate-50 text-slate-400 flex items-center justify-center`}
+  >
+    <CameraOff className="w-3.5 h-3.5" />
+  </span>
+);
 
 export const AttendanceView: React.FC = () => {
   const { user } = useAuth();
   const {
     attendance,
     markAttendance,
+    reviewEntry,
     quickCheckInEmployee,
     quickCheckOutEmployee,
     exportAttendanceCSV,
     metrics,
     staffDepartmentDwell,
     departments: configuredDepartments,
+    storeHours,
   } = useShowroom();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -53,6 +66,12 @@ export const AttendanceView: React.FC = () => {
   const [editStatus, setEditStatus] = useState<AttendanceStatus>('Present');
   const [editCheckIn, setEditCheckIn] = useState('');
   const [editCheckOut, setEditCheckOut] = useState('');
+  const [previewImage, setPreviewImage] = useState<{ url: string; title: string; subtitle?: string } | null>(null);
+  const [reviewingId, setReviewingId] = useState<string | null>(null);
+  // Confirm-entry dialog: optional real entry time (blank -> first sighting time)
+  const [confirmingRecord, setConfirmingRecord] = useState<AttendanceRecord | null>(null);
+  const [confirmTime, setConfirmTime] = useState('');
+  const [confirmError, setConfirmError] = useState<string | null>(null);
 
   const isOwner = user?.role === 'owner';
 
@@ -91,10 +110,82 @@ export const AttendanceView: React.FC = () => {
     }, 5000);
   };
 
+  const entryReviewCount = attendance.filter((a) => a.status === 'Entry Not Captured').length;
+
+  const handleRejectEntry = async (rec: AttendanceRecord) => {
+    if (!window.confirm(`Mark ${rec.employeeName} as Absent today? Camera sightings won't flag this day again.`)) {
+      return;
+    }
+    setReviewingId(rec.id);
+    try {
+      const result = await reviewEntry(rec.id, 'REJECT');
+      if (!result.ok) window.alert(result.error || 'Could not save the review. Please try again.');
+    } finally {
+      setReviewingId(null);
+    }
+  };
+
+  const handleOpenConfirmEntry = (rec: AttendanceRecord) => {
+    setConfirmingRecord(rec);
+    setConfirmTime('');
+    setConfirmError(null);
+  };
+
+  /** "HH:MM" (24h, from <input type="time">) on the record's date -> local Date. */
+  const timeOnRecordDate = (rec: AttendanceRecord, hhmm: string): Date | null => {
+    const tm = hhmm.match(/^(\d{2}):(\d{2})$/);
+    const [y, m, d] = (rec.date || '').split('-').map((n) => parseInt(n, 10));
+    if (!tm || !y || !m || !d) return null;
+    return new Date(y, m - 1, d, parseInt(tm[1], 10), parseInt(tm[2], 10), 0);
+  };
+
+  const toHHMM = (iso?: string | null): string | undefined => {
+    if (!iso) return undefined;
+    const dt = new Date(iso);
+    return `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
+  };
+
+  const handleSubmitConfirmEntry = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!confirmingRecord) return;
+    const rec = confirmingRecord;
+    let checkInIso: string | null = null;
+    if (confirmTime.trim()) {
+      const entered = timeOnRecordDate(rec, confirmTime.trim());
+      if (!entered) {
+        setConfirmError('Enter a valid time.');
+        return;
+      }
+      if (rec.firstSeenAt && entered.getTime() > new Date(rec.firstSeenAt).getTime()) {
+        setConfirmError(`Entry time can't be later than the first sighting (${rec.firstSeenTime}).`);
+        return;
+      }
+      if (entered.getTime() > Date.now()) {
+        setConfirmError("Entry time can't be in the future.");
+        return;
+      }
+      checkInIso = entered.toISOString();
+    }
+    setReviewingId(rec.id);
+    setConfirmError(null);
+    try {
+      const result = await reviewEntry(rec.id, 'CONFIRM', checkInIso);
+      if (result.ok) {
+        setConfirmingRecord(null);
+      } else {
+        setConfirmError(result.error || 'Could not save the review. Please try again.');
+      }
+    } finally {
+      setReviewingId(null);
+    }
+  };
+
   const handleOpenEdit = (rec: AttendanceRecord) => {
+    const awaitingReview = rec.status === 'Entry Not Captured';
     setEditingRecord(rec);
-    setEditStatus(rec.status);
-    setEditCheckIn(rec.checkInTime || '09:30 AM');
+    // Editing a flagged day means deciding it: default to Present at the first sighting time.
+    setEditStatus(awaitingReview ? 'Present' : rec.status);
+    setEditCheckIn(rec.checkInTime || (awaitingReview ? rec.firstSeenTime : null) || '09:30 AM');
     setEditCheckOut(rec.checkOutTime || '');
   };
 
@@ -185,7 +276,7 @@ export const AttendanceView: React.FC = () => {
       )}
 
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="page-header flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <div className="flex items-center gap-2">
             <h1 className="text-2xl font-bold font-['Outfit'] text-slate-900">Employee Attendance & Floor Duty</h1>
@@ -251,7 +342,7 @@ export const AttendanceView: React.FC = () => {
             </div>
           </div>
           <p className="text-3xl font-extrabold text-amber-900 font-['Outfit'] mt-1">{metrics.employeesLate}</p>
-          <span className="text-[11px] text-amber-700 mt-0.5 block font-semibold">Checked in &gt; 9:30 AM</span>
+          <span className="text-[11px] text-amber-700 mt-0.5 block font-semibold">Checked in &gt; {storeHours.openingTime}</span>
         </div>
 
         <div className="p-4 sm:p-5 bg-white rounded-3xl border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.06)] hover:shadow-md transition group">
@@ -429,9 +520,36 @@ export const AttendanceView: React.FC = () => {
             <option value="Late">Late Only</option>
             <option value="On Leave">On Leave Only</option>
             <option value="Absent">Absent Only</option>
+            <option value="Entry Not Captured">Entry Not Captured</option>
           </select>
         </div>
       </div>
+
+      {/* Entry-not-captured review banner */}
+      {entryReviewCount > 0 && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-2xl border border-violet-200 bg-violet-50 shadow-2xs">
+          <div className="flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 text-violet-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="text-sm font-bold text-violet-900 font-['Outfit']">
+                {entryReviewCount} {entryReviewCount === 1 ? 'employee was' : 'employees were'} seen inside without an entry-line check-in
+              </p>
+              <p className="text-xs text-violet-700 mt-0.5">
+                The entrance camera didn't capture their entry. Check the photo and confirm (check-in at first sighting) or reject (absent).
+              </p>
+            </div>
+          </div>
+          {statusFilter !== 'Entry Not Captured' && (
+            <button
+              type="button"
+              onClick={() => setStatusFilter('Entry Not Captured')}
+              className="px-3 py-1.5 bg-violet-600 hover:bg-violet-700 text-white rounded-xl text-xs font-bold border border-violet-700 shadow-2xs transition active:scale-95 whitespace-nowrap self-start sm:self-auto"
+            >
+              Review now
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Attendance Records Table */}
       <div className="bg-white rounded-3xl border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.06)] overflow-hidden">
@@ -464,6 +582,7 @@ export const AttendanceView: React.FC = () => {
                 const isLate = rec.status === 'Late';
                 const isOnLeave = rec.status === 'On Leave';
                 const isAbsent = rec.status === 'Absent';
+                const isReview = rec.status === 'Entry Not Captured';
 
                 return (
                   <tr key={rec.id} className="hover:bg-slate-50/80 transition-colors">
@@ -483,7 +602,7 @@ export const AttendanceView: React.FC = () => {
                           )}
                           <span
                             className={`w-2.5 h-2.5 rounded-full absolute bottom-0 right-0 ring-2 ring-white ${
-                              isPresent ? 'bg-emerald-500' : isLate ? 'bg-amber-500' : isOnLeave ? 'bg-blue-500' : 'bg-rose-500'
+                              isPresent ? 'bg-emerald-500' : isLate ? 'bg-amber-500' : isOnLeave ? 'bg-blue-500' : isReview ? 'bg-violet-500' : 'bg-rose-500'
                             }`}
                           />
                         </div>
@@ -545,15 +664,43 @@ export const AttendanceView: React.FC = () => {
                     </td>
                     {rec.segments && rec.segments.length > 1 ? (
                       <td colSpan={2} className="py-3 px-3 font-mono text-xs font-medium text-slate-700">
-                        <div className="space-y-1">
+                        <div className="space-y-1.5">
                           {rec.segments.map((s, i) => {
                             const isLast = i === rec.segments!.length - 1;
+                            const inImg = s.checkInImageUrl || (i === 0 ? rec.checkInImageUrl : null);
+                            const outImg = s.checkOutImageUrl || (isLast ? rec.checkOutImageUrl : null);
                             return (
-                              <div key={i} className="grid grid-cols-2 gap-4">
-                                <span className="text-emerald-600">↙ <span className="text-slate-700">{s.checkIn || 'MISSING'}</span></span>
-                                <span className="text-rose-500">
-                                  ↗ <span className="text-slate-700">{s.checkOut || (isLast && s.checkIn ? 'On Duty' : 'MISSING')}</span>
-                                </span>
+                              <div key={i} className="grid grid-cols-2 gap-4 items-center">
+                                <div className="flex items-center gap-2">
+                                  <span className="text-emerald-600">↙ <span className="text-slate-700">{s.checkIn || 'MISSING'}</span></span>
+                                  {inImg && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setPreviewImage({ url: inImg, title: `${rec.employeeName} — Check-in`, subtitle: s.checkIn || undefined })}
+                                      title="View check-in detection image"
+                                      className="shrink-0 rounded-lg overflow-hidden border border-emerald-200 hover:border-emerald-400 shadow-2xs transition hover:scale-105"
+                                    >
+                                      <img src={inImg} alt="Check-in" className="w-7 h-7 object-cover object-top" />
+                                    </button>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  <span className="text-rose-500">
+                                    ↗ <span className="text-slate-700">{s.checkOut || (isLast && s.checkIn ? 'On Duty' : 'MISSING')}</span>
+                                  </span>
+                                  {outImg ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => setPreviewImage({ url: outImg, title: `${rec.employeeName} — Check-out`, subtitle: s.checkOut || undefined })}
+                                      title="View check-out detection image"
+                                      className="shrink-0 rounded-lg overflow-hidden border border-rose-200 hover:border-rose-400 shadow-2xs transition hover:scale-105"
+                                    >
+                                      <img src={outImg} alt="Check-out" className="w-7 h-7 object-cover object-top" />
+                                    </button>
+                                  ) : s.checkOut ? (
+                                    <NoCheckoutPhoto size="w-7 h-7" />
+                                  ) : null}
+                                </div>
                               </div>
                             );
                           })}
@@ -561,9 +708,78 @@ export const AttendanceView: React.FC = () => {
                       </td>
                     ) : (
                       <>
-                        <td className="py-3 px-3 font-mono font-medium text-slate-700">{rec.checkInTime || '—'}</td>
                         <td className="py-3 px-3 font-mono font-medium text-slate-700">
-                          {rec.checkOutTime || (rec.status === 'Absent' || rec.status === 'On Leave' || !rec.checkInTime ? '—' : 'On Duty')}
+                          {isReview ? (
+                            <div className="flex items-center gap-2">
+                              <div className="leading-tight">
+                                <span className="block text-violet-700">Seen {rec.firstSeenTime || '—'}</span>
+                                <span className="block text-[10px] font-sans font-semibold text-violet-500">No entry captured</span>
+                              </div>
+                              {rec.firstSeenImageUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewImage({ url: rec.firstSeenImageUrl!, title: `${rec.employeeName} — First sighting (no entry)`, subtitle: rec.firstSeenTime || undefined })}
+                                  title="View first sighting image"
+                                  className="shrink-0 rounded-lg overflow-hidden border border-violet-300 hover:border-violet-500 shadow-2xs transition hover:scale-105"
+                                >
+                                  <img src={rec.firstSeenImageUrl} alt="First sighting" className="w-8 h-8 object-cover object-top" />
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                          <div className="flex items-center gap-2">
+                            <div className="leading-tight">
+                              <span className="block">{rec.checkInTime || '—'}</span>
+                              {rec.seenBeforeCheckIn && rec.firstSeenTime && (
+                                <span className="block text-[10px] font-sans font-semibold text-violet-500" title="Seen inside on camera before the entry-line check-in">
+                                  seen {rec.firstSeenTime}
+                                </span>
+                              )}
+                            </div>
+                            {(rec.checkInImageUrl || rec.segments?.[0]?.checkInImageUrl) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const url = (rec.checkInImageUrl || rec.segments?.[0]?.checkInImageUrl)!;
+                                  setPreviewImage({ url, title: `${rec.employeeName} — Check-in`, subtitle: rec.checkInTime || undefined });
+                                }}
+                                title="View check-in detection image"
+                                className="shrink-0 rounded-lg overflow-hidden border border-emerald-200 hover:border-emerald-400 shadow-2xs transition hover:scale-105"
+                              >
+                                <img
+                                  src={(rec.checkInImageUrl || rec.segments?.[0]?.checkInImageUrl)!}
+                                  alt="Check-in"
+                                  className="w-8 h-8 object-cover object-top"
+                                />
+                              </button>
+                            )}
+                          </div>
+                          )}
+                        </td>
+                        <td className="py-3 px-3 font-mono font-medium text-slate-700">
+                          <div className="flex items-center gap-2">
+                            <span>{rec.checkOutTime || (rec.status === 'Absent' || rec.status === 'On Leave' || !rec.checkInTime ? '—' : 'On Duty')}</span>
+                            {(rec.checkOutImageUrl || rec.segments?.[0]?.checkOutImageUrl) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const url = (rec.checkOutImageUrl || rec.segments?.[0]?.checkOutImageUrl)!;
+                                  setPreviewImage({ url, title: `${rec.employeeName} — Check-out`, subtitle: rec.checkOutTime || undefined });
+                                }}
+                                title="View check-out detection image"
+                                className="shrink-0 rounded-lg overflow-hidden border border-rose-200 hover:border-rose-400 shadow-2xs transition hover:scale-105"
+                              >
+                                <img
+                                  src={(rec.checkOutImageUrl || rec.segments?.[0]?.checkOutImageUrl)!}
+                                  alt="Check-out"
+                                  className="w-8 h-8 object-cover object-top"
+                                />
+                              </button>
+                            )}
+                            {rec.checkOutTime && !(rec.checkOutImageUrl || rec.segments?.[0]?.checkOutImageUrl) && (
+                              <NoCheckoutPhoto size="w-8 h-8" />
+                            )}
+                          </div>
                         </td>
                       </>
                     )}
@@ -609,6 +825,8 @@ export const AttendanceView: React.FC = () => {
                                 ? 'bg-amber-50 text-amber-800 border-amber-200'
                                 : isOnLeave
                                 ? 'bg-blue-50 text-blue-800 border-blue-200'
+                                : isReview
+                                ? 'bg-violet-50 text-violet-800 border-violet-200'
                                 : 'bg-rose-50 text-rose-800 border-rose-200'
                             }`}
                           >
@@ -620,6 +838,8 @@ export const AttendanceView: React.FC = () => {
                                   ? 'bg-amber-500'
                                   : isOnLeave
                                   ? 'bg-blue-500'
+                                  : isReview
+                                  ? 'bg-violet-500'
                                   : 'bg-rose-500'
                               }`}
                             />
@@ -630,7 +850,32 @@ export const AttendanceView: React.FC = () => {
                     </td>
                     <td className="py-3 px-4 text-right">
                       <div className="flex items-center justify-end gap-1.5">
-                        {!rec.checkInTime ? (
+                        {isReview ? (
+                          isOwner ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={reviewingId === rec.id}
+                                onClick={() => handleOpenConfirmEntry(rec)}
+                                title="Confirm entry and set the check-in time"
+                                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-xl text-xs font-bold border border-emerald-700 shadow-2xs transition active:scale-95"
+                              >
+                                Confirm
+                              </button>
+                              <button
+                                type="button"
+                                disabled={reviewingId === rec.id}
+                                onClick={() => handleRejectEntry(rec)}
+                                title="Not this employee / not present: mark Absent"
+                                className="px-3 py-1.5 bg-white hover:bg-rose-50 disabled:opacity-60 text-rose-700 rounded-xl text-xs font-bold border border-rose-200 shadow-2xs transition active:scale-95"
+                              >
+                                Reject
+                              </button>
+                            </>
+                          ) : (
+                            <span className="text-[10px] font-semibold text-violet-600 whitespace-nowrap">Awaiting owner review</span>
+                          )
+                        ) : !rec.checkInTime ? (
                           <button
                             onClick={() => quickCheckInEmployee(rec.employeeId)}
                             className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold border border-emerald-700 shadow-2xs transition active:scale-95"
@@ -673,6 +918,80 @@ export const AttendanceView: React.FC = () => {
           </table>
         </div>
       </div>
+
+      {/* Confirm Entry Modal: optional real entry time, defaults to the first sighting */}
+      {confirmingRecord && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-fadeIn">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-100">
+            <h3 className="font-bold text-slate-900 text-base font-['Outfit']">
+              Confirm Entry: {confirmingRecord.employeeName}
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              The entrance camera didn't capture this employee's entry.
+            </p>
+
+            <div className="mt-4 flex items-center gap-3 p-3 rounded-xl bg-violet-50 border border-violet-200">
+              {confirmingRecord.firstSeenImageUrl && (
+                <img
+                  src={confirmingRecord.firstSeenImageUrl}
+                  alt="First sighting"
+                  className="w-14 h-14 rounded-lg object-cover object-top border border-violet-300 shrink-0"
+                />
+              )}
+              <div className="text-xs">
+                <p className="font-bold text-violet-900">First seen inside</p>
+                <p className="font-mono text-violet-700">{confirmingRecord.firstSeenTime || '—'}</p>
+              </div>
+            </div>
+
+            <form onSubmit={handleSubmitConfirmEntry} className="mt-4 space-y-3">
+              <div>
+                <label htmlFor="confirm-entry-time" className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1">
+                  Actual entry time <span className="normal-case font-semibold text-slate-400">(optional)</span>
+                </label>
+                <input
+                  id="confirm-entry-time"
+                  type="time"
+                  value={confirmTime}
+                  max={toHHMM(confirmingRecord.firstSeenAt)}
+                  onChange={(e) => {
+                    setConfirmTime(e.target.value);
+                    setConfirmError(null);
+                  }}
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:border-blue-600 outline-none"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Leave blank to use the first sighting time ({confirmingRecord.firstSeenTime || '—'}) as the check-in.
+                </p>
+              </div>
+
+              {confirmError && (
+                <p className="text-xs font-semibold text-rose-600 flex items-center gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  {confirmError}
+                </p>
+              )}
+
+              <div className="flex gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmingRecord(null)}
+                  className="flex-1 py-2 border border-slate-200 text-slate-600 font-semibold rounded-xl text-xs hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={reviewingId === confirmingRecord.id}
+                  className="flex-1 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-semibold rounded-xl text-xs shadow-md shadow-emerald-600/20"
+                >
+                  {confirmTime ? `Check in at ${confirmTime}` : 'Check in at first sighting'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Edit Record Modal (For Authorized Users) */}
       {editingRecord && (
@@ -762,6 +1081,42 @@ export const AttendanceView: React.FC = () => {
         initialEmployeeId={selectedEmployeeForPhotos}
         onPhotosAdded={handlePhotosAdded}
       />
+
+      {/* Detection Snapshot Preview Modal */}
+      {previewImage && (
+        <div
+          className="fixed inset-0 bg-slate-900/75 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-fadeIn"
+          onClick={() => setPreviewImage(null)}
+        >
+          <div
+            className="bg-white rounded-2xl max-w-sm w-full overflow-hidden shadow-2xl border border-slate-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-4 py-3 border-b border-slate-100">
+              <div>
+                <h4 className="font-bold text-slate-900 text-sm font-['Outfit']">{previewImage.title}</h4>
+                {previewImage.subtitle && (
+                  <p className="text-[11px] text-slate-500 font-mono">{previewImage.subtitle}</p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewImage(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 bg-slate-950 flex items-center justify-center">
+              <img
+                src={previewImage.url}
+                alt={previewImage.title}
+                className="max-h-[65vh] w-auto rounded-xl object-contain"
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

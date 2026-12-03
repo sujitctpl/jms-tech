@@ -58,7 +58,7 @@ export interface VisitorRecord {
   visitLog?: VisitLogEntry[]; // entry/exit pairs; more than one when the visitor left and re-entered
 }
 
-export type AttendanceStatus = 'Present' | 'Absent' | 'Late' | 'On Leave';
+export type AttendanceStatus = 'Present' | 'Absent' | 'Late' | 'On Leave' | 'Entry Not Captured';
 
 export interface Employee {
   id: string;
@@ -83,12 +83,26 @@ export interface AttendanceRecord {
   date: string;
   checkInTime: string | null;
   checkOutTime: string | null;
+  checkInImageUrl?: string | null;
+  checkOutImageUrl?: string | null;
+  /** First camera sighting when no entry-line crossing was captured (status 'Entry Not Captured'). */
+  firstSeenTime?: string | null;
+  /** ISO timestamp of the first sighting (for validating an owner-entered entry time). */
+  firstSeenAt?: string | null;
+  firstSeenImageUrl?: string | null;
+  /** True when the employee was seen inside before their recorded check-in. */
+  seenBeforeCheckIn?: boolean;
   /** Every in/out pair for the day; null = not recorded (shown as MISSING for exits). */
-  segments?: { checkIn: string | null; checkOut: string | null }[];
+  segments?: {
+    checkIn: string | null;
+    checkOut: string | null;
+    checkInImageUrl?: string | null;
+    checkOutImageUrl?: string | null;
+  }[];
   status: AttendanceStatus;
   lateMinutes?: number;
   workHours: number;
-  method: 'Biometric' | 'CCTV AI Check-in' | 'Manual Override';
+  method: 'Biometric' | 'CCTV AI Check-in' | 'Manual Override' | 'Owner-confirmed sighting' | 'CCTV sighting (no entry)';
 }
 
 export interface StoreHoursConfig {

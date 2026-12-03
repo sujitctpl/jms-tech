@@ -101,16 +101,14 @@ export const AddEmployeeModal: React.FC<AddEmployeeModalProps> = ({
   onClose,
   onEmployeeAdded,
 }) => {
-  const { employees, addEmployee, refreshEmployees } = useShowroom();
+  const { employees, addEmployee, refreshEmployees, storeHours } = useShowroom();
 
   const [employeeId, setEmployeeId] = useState('');
   const [name, setName] = useState('');
   const [department, setDepartment] = useState<typeof DEPARTMENTS[number]>('Sales');
   const [designation, setDesignation] = useState('Sales Executive');
   const [assignedLocation, setAssignedLocation] = useState('Main Showroom Floor');
-  const [shiftStart, setShiftStart] = useState('09:30');
-  const [shiftEnd, setShiftEnd] = useState('18:30');
-  const [lateGrace, setLateGrace] = useState('15');
+  const [lateGrace, setLateGrace] = useState('0');
 
   // Multi-Photo / Webcam state
   const [photos, setPhotos] = useState<EmployeePhoto[]>([]);
@@ -318,9 +316,9 @@ export const AddEmployeeModal: React.FC<AddEmployeeModalProps> = ({
             department: department,
             designation: designation.trim() || 'Floor Consultant',
             assigned_location: assignedLocation.trim() || undefined,
-            shift_start_time: `${shiftStart}:00`,
-            shift_end_time: `${shiftEnd}:00`,
-            late_grace_minutes: Number(lateGrace) || 15,
+            shift_start_time: `${storeHours.openingTime}:00`,
+            shift_end_time: `${storeHours.closingTime}:00`,
+            late_grace_minutes: Math.max(0, Number(lateGrace) || 0),
             early_departure_grace_minutes: 15,
             face_images_base64: faceImagesBase64.length > 0 ? faceImagesBase64 : undefined,
           }),
@@ -573,23 +571,12 @@ export const AddEmployeeModal: React.FC<AddEmployeeModalProps> = ({
                 <span>Shift Schedule & Attendance Grace</span>
               </div>
               <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">Shift Start</label>
-                  <input
-                    type="time"
-                    value={shiftStart}
-                    onChange={(e) => setShiftStart(e.target.value)}
-                    className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg outline-none focus:border-indigo-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">Shift End</label>
-                  <input
-                    type="time"
-                    value={shiftEnd}
-                    onChange={(e) => setShiftEnd(e.target.value)}
-                    className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg outline-none focus:border-indigo-500"
-                  />
+                <div className="col-span-2">
+                  <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">Shift</label>
+                  <p className="px-2.5 py-1.5 text-xs text-slate-700 bg-white border border-slate-200 rounded-lg">
+                    {storeHours.openingTime} – {storeHours.closingTime}
+                    <span className="text-slate-400"> · showroom hours (Settings)</span>
+                  </p>
                 </div>
                 <div>
                   <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">Late Grace (mins)</label>

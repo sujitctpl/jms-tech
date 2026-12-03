@@ -36,6 +36,7 @@ class EmployeeAttendanceLog(Base):
     # CHECK_IN, CHECK_OUT, or PRESENCE
     event_type: Mapped[str] = mapped_column(String(20), nullable=False, default="CHECK_IN")
     confidence: Mapped[float] = mapped_column(Float, default=0.95, nullable=False)
+    snapshot_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     timestamp: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
     )
@@ -72,6 +73,17 @@ class EmployeeDailyAttendance(Base):
 
     first_check_in: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     last_check_out: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    check_in_image_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    check_out_image_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    # Seen on a camera without an entry-line crossing (status ENTRY_NOT_CAPTURED until reviewed)
+    first_seen_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    first_seen_image_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    # Latest sighting photo while checked in (one file, replaced on each sighting). Never used as
+    # a checkout photo: a checkout without its own photo (e.g. the dashboard's Check Out button) has none.
+    last_seen_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_seen_image_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    # None, CONFIRMED or REJECTED (owner's decision on an ENTRY_NOT_CAPTURED day)
+    entry_review: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
     total_work_hours: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
 
     is_late: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

@@ -42,7 +42,7 @@ class Employee(Base):
     # Shift configuration (e.g. 09:30:00 to 18:30:00)
     shift_start_time: Mapped[Optional[time]] = mapped_column(Time, default=time(9, 30))
     shift_end_time: Mapped[Optional[time]] = mapped_column(Time, default=time(18, 30))
-    late_grace_minutes: Mapped[int] = mapped_column(Integer, default=15)
+    late_grace_minutes: Mapped[int] = mapped_column(Integer, default=0)
     early_departure_grace_minutes: Mapped[int] = mapped_column(Integer, default=15)
 
     # 512-dim ArcFace embedding stored as pgvector Vector(512) (never exposed in API responses)

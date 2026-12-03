@@ -70,6 +70,9 @@ class VisitorDetectRequest(BaseModel):
     zone_dwell: Optional[Dict[str, str]] = Field(None, description="Dwell times per detection zone")
     exit_time: Optional[str] = Field(None, description="Departure time formatted string")
     is_entrance: Optional[bool] = Field(None, description="Whether this camera is a store entrance camera")
+    in_exit_area: Optional[bool] = Field(
+        None, description="Seen on an exit camera or inside the drawn exit box: an employee match is never a check-in"
+    )
     waiting_seconds: Optional[int] = Field(None, description="Accumulated unattended waiting time in seconds")
     is_waiting: Optional[bool] = Field(None, description="Whether visitor is currently waiting unattended")
     waiting_breach: Optional[bool] = Field(None, description="Whether waiting time exceeded cutoff (15 mins)")

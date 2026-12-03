@@ -72,3 +72,32 @@ button:focus-visible {
   box-shadow: 0 12px 30px -8px rgba(15, 23, 42, 0.1);
 }
 
+
+/* Page header pinned below the sticky Navbar on every tab.
+   --navbar-h is kept in sync by Navbar.tsx (ResizeObserver).
+   Negative inline margins bleed the background to <main>'s padding edges. */
+@layer components {
+  .page-header {
+    margin-inline: -1rem;
+    padding: 0.75rem 1rem;
+    border-bottom: 1px solid rgb(226 232 240 / 0.8);
+  }
+  @media (min-width: 640px) {
+    .page-header {
+      position: sticky;
+      top: var(--navbar-h, 64px);
+      z-index: 20;
+      margin-inline: -1.5rem;
+      padding-inline: 1.5rem;
+      background-color: rgb(248 250 252 / 0.92);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+    }
+  }
+  @media (min-width: 1024px) {
+    .page-header {
+      margin-inline: -2rem;
+      padding-inline: 2rem;
+    }
+  }
+}
