@@ -9,6 +9,7 @@ export const INITIAL_STORE_HOURS: StoreHoursConfig = {
   closingTime: '20:30',
   timezone: 'Asia/Kolkata (IST +5:30)',
   isOpenSunday: true,
+  openDays: [0, 1, 2, 3, 4, 5, 6],
   notes: 'Showroom open 7 days a week. Service workshop closes at 7:00 PM on Sundays.',
   actualFirstEntryToday: null,
   actualLastExitToday: null,

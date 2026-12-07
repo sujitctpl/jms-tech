@@ -1,4 +1,5 @@
 import { FASTAPI_BASE_URL, IS_LOCAL, APP_ENV } from '../config/env';
+import type { VisitorTaggingConfig } from '../types';
 
 export interface EntryLineConfig {
   line: [[number, number], [number, number]];
@@ -627,12 +628,19 @@ class CameraService {
   /**
    * List detected visitors from backend with live photos and statuses
    */
-  async listVisitors(taggingStatus?: string, visitPurpose?: string): Promise<{ visitors: any[]; total: number; tagged_count: number; untagged_count: number } | null> {
+  async listVisitors(
+    taggingStatus?: string,
+    visitPurpose?: string,
+    range?: { from?: string; to?: string },
+  ): Promise<{ visitors: any[]; total: number; tagged_count: number; untagged_count: number } | null> {
     try {
       let url = `${this.getBaseUrl()}/api/v1/visitors`;
       const params = new URLSearchParams();
       if (taggingStatus && taggingStatus !== 'all') params.append('tagging_status', taggingStatus);
       if (visitPurpose && visitPurpose !== 'all') params.append('visit_purpose', visitPurpose);
+      // With a date range the backend returns every visitor in it (otherwise only the newest 200)
+      if (range?.from) params.append('date_from', range.from);
+      if (range?.to) params.append('date_to', range.to);
       if (params.toString()) url += `?${params.toString()}`;
 
       const res = await fetch(url);
@@ -644,9 +652,15 @@ class CameraService {
   }
 
   /**
-   * Tag a visitor with visit purpose, salesperson, and notes
+   * Tag a visitor with visit purpose, salesperson, staff notes and outcome
    */
-  async tagVisitor(personId: string, visitPurpose: string, salesperson?: string, notes?: string): Promise<any | null> {
+  async tagVisitor(
+    personId: string,
+    visitPurpose: string,
+    salesperson?: string,
+    notes?: string,
+    outcome?: string | null,
+  ): Promise<{ ok: true; data: any } | { ok: false; error: string }> {
     try {
       const res = await fetch(`${this.getBaseUrl()}/api/v1/visitors/${encodeURIComponent(personId)}/tag`, {
         method: 'PATCH',
@@ -654,21 +668,63 @@ class CameraService {
         body: JSON.stringify({
           visit_purpose: visitPurpose,
           assigned_salesperson: salesperson || null,
-          notes: notes || null,
+          // undefined keeps the stored staff notes; '' clears them
+          notes: notes ?? null,
+          // undefined keeps the stored outcome; null clears it ('' on the wire)
+          ...(outcome !== undefined ? { visit_outcome: outcome ?? '' } : {}),
         }),
       });
-      if (!res.ok) return null;
-      return await res.json();
+      if (!res.ok) {
+        return { ok: false, error: await this.readErrorDetail(res, 'Could not save the visitor tag') };
+      }
+      return { ok: true, data: await res.json() };
     } catch (e) {
       console.warn('[CameraService] Failed to tag visitor:', e);
+      return { ok: false, error: 'Backend not reachable. The tag was not saved.' };
+    }
+  }
+
+  /** FastAPI error body -> one readable line (string detail, or the first 422 validation message). */
+  private async readErrorDetail(res: Response, fallback: string): Promise<string> {
+    try {
+      const body = await res.json();
+      if (typeof body?.detail === 'string') return body.detail;
+      if (Array.isArray(body?.detail) && body.detail[0]?.msg) return String(body.detail[0].msg);
+    } catch {
+      /* non-JSON error body */
+    }
+    return `${fallback} (${res.status}).`;
+  }
+
+  /** Shared visitor tagging configuration; null when never saved (dashboard uses its default preset). */
+  async getTaggingConfig(): Promise<VisitorTaggingConfig | null> {
+    try {
+      const res = await fetch(`${this.getBaseUrl()}/api/v1/settings/tagging`);
+      if (!res.ok) return null;
+      return (await res.json()) as VisitorTaggingConfig | null;
+    } catch {
       return null;
+    }
+  }
+
+  async saveTaggingConfig(config: VisitorTaggingConfig): Promise<{ ok: true } | { ok: false; error: string }> {
+    try {
+      const res = await fetch(`${this.getBaseUrl()}/api/v1/settings/tagging`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(config),
+      });
+      if (!res.ok) return { ok: false, error: await this.readErrorDetail(res, 'Could not save tagging settings') };
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Backend not reachable. Tagging settings were not saved.' };
     }
   }
 
   /**
    * Log manual walk-in visitor from reception
    */
-  async createWalkIn(payload: { visit_purpose?: string; assigned_salesperson?: string; notes?: string }): Promise<any | null> {
+  async createWalkIn(payload: { visit_purpose?: string; visit_outcome?: string; assigned_salesperson?: string; notes?: string }): Promise<any | null> {
     try {
       const res = await fetch(`${this.getBaseUrl()}/api/v1/visitors/walk-in`, {
         method: 'POST',

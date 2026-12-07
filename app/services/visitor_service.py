@@ -1,5 +1,5 @@
 import base64
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 import json
 import os
 import re
@@ -87,6 +87,10 @@ DIRECT_EXIT_FACE_EVIDENCE = 0.52
 # score-winner on Re-ID by this much (and every other eligible one too), trust Re-ID. 2026-11-26 10:56: the
 # true visitor had reid 0.827 vs 0.724, but the wrong one won on clothing (0.761 vs 0.749 combined).
 REID_OVERRIDE_MARGIN = 0.08
+# Disagreement guard: a smaller Re-ID lead (>= this, < REID_OVERRIDE_MARGIN) still beats the combined-score
+# winner, but the exit is flagged for staff. 2026-12-07 14:21: VIS-2026-1068 (true, reid 0.927, cloth 0.698)
+# lost to VIS-2026-1063 (reid 0.881, cloth 0.857: brown vs salmon shirt) by combined 0.871 vs 0.835.
+REID_DISAGREE_MARGIN = 0.04
 
 _TRACKER_TOKEN_RE = re.compile(r"Tracker #(\d+)")
 
@@ -149,6 +153,9 @@ def get_waiting_cutoff_seconds() -> int:
 
 
 class VisitorService:
+    # Row ceiling for a date-bounded visitor listing (a 31-day window at a busy showroom fits comfortably).
+    DATED_LIST_LIMIT = 5000
+
     def __init__(self, db: Session):
         self.db = db
         self.repo = PersonIdentityRepository(db)
@@ -757,9 +764,11 @@ class VisitorService:
             exitTime=exit_time_val,
             visitorType=record.visitor_type or "New",
             visitPurpose=record.visit_purpose,
+            visitOutcome=getattr(record, "visit_outcome", None),
             assignedSalesperson=record.assigned_salesperson,
             durationMinutes=duration,
             notes=record.notes or "",
+            staffNotes=getattr(record, "staff_notes", None),
             taggingStatus=record.tagging_status or ("Tagged" if record.visit_purpose else "Untagged"),
             date=date_str,
             genderEstimated=record.gender_estimated or "Unspecified",
@@ -784,14 +793,24 @@ class VisitorService:
         self,
         tagging_status: Optional[str] = None,
         visit_purpose: Optional[str] = None,
+        date_from: Optional[date] = None,
+        date_to: Optional[date] = None,
     ) -> VisitorListResponse:
+        # A date-bounded request returns the whole range (the dashboard's Yesterday / 7-day / custom views
+        # need complete days); an undated one keeps the newest-200 cap.
+        limit = self.DATED_LIST_LIMIT if (date_from or date_to) else 200
         records = self.repo.list_visitors(
             tagging_status=tagging_status,
             visit_purpose=visit_purpose,
+            limit=limit,
+            date_from=date_from,
+            date_to=date_to,
         )
         # The dashboard polls without filters every 2.5 s: then both queries are identical, so reuse it.
         unfiltered = all((not f) or f.lower() == "all" for f in (tagging_status, visit_purpose))
-        all_records = records if unfiltered else self.repo.list_visitors(tagging_status=None, visit_purpose=None)
+        all_records = records if unfiltered else self.repo.list_visitors(
+            tagging_status=None, visit_purpose=None, limit=limit, date_from=date_from, date_to=date_to
+        )
 
         tagged = sum(1 for r in all_records if r.tagging_status == "Tagged" or r.visit_purpose)
         untagged = sum(1 for r in all_records if (r.tagging_status == "Untagged" or not r.tagging_status) and not r.visit_purpose)
@@ -810,6 +829,7 @@ class VisitorService:
             visit_purpose=payload.visit_purpose,
             assigned_salesperson=payload.assigned_salesperson,
             notes=payload.notes,
+            visit_outcome=payload.visit_outcome,
         )
         if not record:
             raise HTTPException(
@@ -992,11 +1012,13 @@ class VisitorService:
         keep.last_seen_at = max(to_ist(keep.last_seen_at) or to_ist(keep.created_at),
                                 to_ist(absorb.last_seen_at) or to_ist(absorb.created_at))
         keep.notes = keep_notes
+        staff_parts = [n for n in (keep.staff_notes, absorb.staff_notes) if n]
+        keep.staff_notes = " | ".join(dict.fromkeys(staff_parts))[:500] or None
         keep.zone_dwell = self._merge_zone_dwell(keep.zone_dwell, absorb.zone_dwell)
         keep.waiting_seconds = int(keep.waiting_seconds or 0) + int(absorb.waiting_seconds or 0)
         keep.waiting_breach = bool(keep.waiting_breach or absorb.waiting_breach)
         keep.is_waiting = bool(absorb.is_waiting) if absorb.exit_time is None else False
-        for attr in ("face_embedding", "body_embedding", "visit_purpose", "assigned_salesperson",
+        for attr in ("face_embedding", "body_embedding", "visit_purpose", "visit_outcome", "assigned_salesperson",
                      "gender_estimated", "age_group_estimated"):
             if getattr(keep, attr) is None and getattr(absorb, attr) is not None:
                 setattr(keep, attr, getattr(absorb, attr))
@@ -1196,8 +1218,11 @@ class VisitorService:
                     emb2=cand_b_emb,
                     extra_crops1=extra_exit_crops or None,
                 )
+                _direct_veto = getattr(self.body_embedder, "last_veto", None)
                 dbg["direct_body"] = {"reid": round(reid_s, 3), "cloth": round(clothing_s, 3),
                                       "score": round(app_score, 3), "is_match": bool(is_match)}
+                if _direct_veto:
+                    dbg["direct_body"]["veto"] = _direct_veto
                 direct_body_match = bool(is_match)
                 # Direct continuous track verification: only veto if body/clothing is a proven contradiction (reid < 0.45 and cloth < 0.15)
                 # Front-to-back turnarounds naturally reduce clothing match due to collars/lanyards.
@@ -1212,7 +1237,16 @@ class VisitorService:
                     record = None
                     exit_match_note = None
                 elif exit_match_note is None:
-                    exit_match_note = f"Exit Match: {app_score*100:.1f}% (Re-ID: {reid_s*100:.0f}%, Cloth: {clothing_s*100:.0f}%)"
+                    if not is_match and _direct_veto:
+                        # verify_appearance penalized app_score (e.g. reid * 0.15) and zeroed/clamped cloth;
+                        # on a trusted continuous track, report the unpenalized Re-ID score instead of e.g. 12%.
+                        exit_match_note = f"Exit Match: {reid_s*100:.1f}% (Re-ID: {reid_s*100:.0f}%, Continuous Track)"
+                        if _direct_veto.startswith("face_conflict"):
+                            forced_review_reason = (
+                                f"continuous track {reid_s*100:.0f}% Re-ID, face angle differed — please confirm"
+                            )
+                    else:
+                        exit_match_note = f"Exit Match: {app_score*100:.1f}% (Re-ID: {reid_s*100:.0f}%, Cloth: {clothing_s*100:.0f}%)"
 
         # An ID the edge supplied from anything other than the registering track (face re-ID, handoff)
         # must be backed by the exit photo. Without that, fall through to the normal search over everyone
@@ -1429,14 +1463,25 @@ class VisitorService:
                     # scored 0.82), so a clear Re-ID winner beats a small combined-score lead.
                     by_reid = max(eligible, key=lambda e: e[1])
                     other_reids = [e[1] for e in eligible if e[3] is not by_reid[3]]
-                    if (by_reid[3] is not best_body_match
-                            and by_reid[1] - max(other_reids) >= REID_OVERRIDE_MARGIN):
+                    reid_lead = by_reid[1] - max(other_reids) if other_reids else 0.0
+                    if by_reid[3] is not best_body_match and reid_lead >= REID_DISAGREE_MARGIN:
+                        # Re-ID and the combined score disagree on who left. Re-ID sees the whole person;
+                        # clothing is only colour histograms, so trust Re-ID. A lead below the full override
+                        # margin is not decisive, so staff confirm it.
+                        disagreement = reid_lead < REID_OVERRIDE_MARGIN
                         dbg["reid_override"] = {"from": best_body_match.person_id, "from_reid": round(best_reid_score, 3),
-                                                "to": by_reid[3].person_id, "to_reid": round(by_reid[1], 3)}
+                                                "to": by_reid[3].person_id, "to_reid": round(by_reid[1], 3),
+                                                "flagged": disagreement}
                         logger.info(
-                            "Exit Re-ID override: %s (reid %.3f) chosen over combined-score winner %s (reid %.3f).",
+                            "Exit Re-ID override%s: %s (reid %.3f) chosen over combined-score winner %s (reid %.3f).",
+                            " (flagged for review)" if disagreement else "",
                             by_reid[3].person_id, by_reid[1], best_body_match.person_id, best_reid_score,
                         )
+                        if disagreement:
+                            forced_review_reason = (
+                                f"Re-ID picked {by_reid[3].person_id} ({by_reid[1]*100:.0f}%) but clothing "
+                                f"favoured {best_body_match.person_id}, please confirm"
+                            )
                         best_body_sim, best_reid_score, best_color_sim, best_body_match = by_reid
                         reid_override = True
 
@@ -1706,7 +1751,7 @@ class VisitorService:
             "message": "All visitor records, footfall events, tracks, and face snapshots cleared successfully.",
         }
 
-    def delete_visitor(self, person_id: str) -> bool:
+    def     delete_visitor(self, person_id: str) -> bool:
         """Deletes a single visitor record, its tracks, footfall events, and snapshot image (used for bounce cancellations)."""
         record = self.repo.get_by_person_id(person_id)
         if not record:
@@ -1767,10 +1812,17 @@ class VisitorService:
             avatar_url=None,
             camera_source="Reception Manual Walk-In",
             zone_entered=payload.zone_entered or "Main Showroom",
-            notes=payload.notes or "Manual walk-in registered at reception",
+            notes="Manual walk-in registered at reception",
             visit_purpose=payload.visit_purpose,
             assigned_salesperson=payload.assigned_salesperson,
         )
+        staff_notes = (payload.notes or "").strip() or None
+        if payload.visit_outcome or staff_notes:
+            record.visit_outcome = payload.visit_outcome
+            record.staff_notes = staff_notes
+            self.db.add(record)
+            self.db.commit()
+            self.db.refresh(record)
         return self._to_visitor_response(record)
 
     def process_detection(self, req: VisitorDetectRequest) -> VisitorDetectResponse:

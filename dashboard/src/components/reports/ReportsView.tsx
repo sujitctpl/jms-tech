@@ -12,6 +12,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { DateFilterOption } from '../../types';
+import { downloadCsv } from '../../utils/csv';
 
 export const ReportsView: React.FC = () => {
   const {
@@ -49,17 +50,17 @@ export const ReportsView: React.FC = () => {
       ['Median Visit Duration', `${metrics.medianDurationMinutes} mins`, 'Center of duration distribution'],
       ['Total Staff Present', `${metrics.employeesPresent} / ${metrics.employeesTotal}`, 'Floor staff on duty'],
       ['Untagged Leads', metrics.untaggedCount, 'Awaiting purpose assignment'],
+      ['Booking Conversion', `${metrics.conversion.conversionPct}%`, `${metrics.conversion.booked} of ${metrics.conversion.salesVisitors} sales visitors booked (same visit)`],
+      ['Tagging Coverage', `${metrics.conversion.taggingCoveragePct}%`, 'Walk-ins tagged with a purpose'],
+      ['Follow-ups Pending', metrics.conversion.followUp, 'Sales visitors marked Follow-up'],
+      ...metrics.salespersonConversion.map((r) => [
+        `Conversion: ${r.name}`,
+        `${r.conversionPct}%`,
+        `${r.booked} of ${r.handled} sales visitors booked`,
+      ]),
     ];
 
-    const csvContent =
-      'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((e) => e.join(','))].join('\n');
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `Showroom_Executive_Summary_${new Date().toISOString().split('T')[0]}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    downloadCsv(`Showroom_Executive_Summary_${new Date().toISOString().split('T')[0]}.csv`, headers, rows);
 
     setDownloadSuccess('Executive KPI Summary CSV downloaded.');
     setTimeout(() => setDownloadSuccess(null), 3000);

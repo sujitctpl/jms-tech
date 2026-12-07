@@ -11,15 +11,39 @@ export interface User {
   createdAt: string;
 }
 
-export type VisitPurpose =
-  | 'Test Ride'
-  | 'Vehicle Enquiry'
-  | 'Booking'
-  | 'Service'
-  | 'Vehicle Delivery'
-  | 'Spare Parts'
-  | 'General Enquiry'
-  | 'Other';
+export type VisitPurpose = string;
+
+export interface VisitPurposeOption {
+  id: string;
+  label: string;
+  color: string;
+  isActive: boolean;
+  /** Sales prospect: counts toward walk-in to booking conversion. Unset = inferred from the label. */
+  isSales?: boolean | null;
+}
+
+/** Sales result of a visit, recorded by staff when tagging. */
+export type VisitOutcome = 'Booked' | 'Follow-up' | 'Not interested';
+export const VISIT_OUTCOMES: VisitOutcome[] = ['Booked', 'Follow-up', 'Not interested'];
+
+/** A store type the user created, with its own visit-purpose categories. */
+export interface StoreProfile {
+  id: string;
+  name: string;
+  purposes: VisitPurposeOption[];
+}
+
+export interface VisitorTaggingConfig {
+  /** Id of the active store profile. */
+  presetId: string;
+  /** User-created store types; `purposes` mirrors the active one. */
+  storeProfiles: StoreProfile[];
+  purposes: VisitPurposeOption[];
+  staffFieldLabel: string;
+  notesFieldLabel: string;
+  notesPlaceholder: string;
+  requireManualPurpose: boolean;
+}
 
 export type TaggingStatus = 'Tagged' | 'Untagged';
 
@@ -39,9 +63,13 @@ export interface VisitorRecord {
   lastSeenTime: string | null; // null if currently in showroom
   exitTime: string | null;
   visitPurpose: VisitPurpose | null;
+  visitOutcome?: VisitOutcome | null;
   assignedSalesperson: string | null;
   durationMinutes: number; // calculated from entry to exit, or ongoing duration
+  /** System notes: appearance tag, "Tracker #N" tokens, exit-match evidence. Machine-written, read-only. */
   notes: string;
+  /** Notes typed by staff in the tag / walk-in form. */
+  staffNotes?: string | null;
   taggingStatus: TaggingStatus;
   date: string; // YYYY-MM-DD
   genderEstimated?: 'Male' | 'Female' | 'Unspecified';
@@ -110,6 +138,7 @@ export interface StoreHoursConfig {
   closingTime: string; // "20:30" (24h format)
   timezone: string;
   isOpenSunday: boolean;
+  openDays?: number[]; // 0 (Sun) - 6 (Sat)
   notes: string;
   actualFirstEntryToday: string | null;
   actualLastExitToday: string | null;
@@ -128,13 +157,32 @@ export interface HourlyFootfall {
   visitors: number;
   testRides: number;
   deliveries: number;
+  salesVisitors: number;
+  booked: number;
 }
 
 export interface DurationDistribution {
   range: string;
   count: number;
   percentage: number;
-  avgConversion: number;
+  avgConversion: number; // % of sales visitors in this bucket who booked
+}
+
+export interface ConversionStats {
+  salesVisitors: number; // tagged with a sales purpose
+  booked: number; // sales visitors whose outcome is Booked
+  followUp: number;
+  notInterested: number;
+  outcomeMissing: number; // sales visitors tagged without an outcome
+  conversionPct: number; // booked / salesVisitors
+  taggingCoveragePct: number; // tagged / all walk-ins
+}
+
+export interface SalespersonConversion {
+  name: string;
+  handled: number; // sales visitors assigned to this person
+  booked: number;
+  conversionPct: number;
 }
 
 export interface PurposeDistribution {
@@ -170,4 +218,5 @@ export interface ShowroomSettings {
   privacyComplianceEnabled: boolean;
   autoTaggingAssistance: boolean;
   waitingConfig?: WaitingTimeConfig;
+  taggingConfig?: VisitorTaggingConfig;
 }

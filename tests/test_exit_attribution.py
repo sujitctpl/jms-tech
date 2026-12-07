@@ -129,6 +129,30 @@ def test_registration_track_exit_stays_trusted(db_session, svc_with_scores):
     assert res is not None and res.visitorId == "VIS-T-A"
 
 
+def test_registration_track_face_conflict_keeps_match_without_12pct_penalty(db_session, monkeypatch):
+    """When verify_appearance sets last_veto='face_conflict' on a continuous track with strong Re-ID (0.83),
+    keep the match and report the unpenalized Re-ID % instead of 12% (0.83 * 0.15) with Cloth: 0%."""
+    svc = VisitorService(db_session)
+    _visitor(db_session, 1, "VIS-T-A", tracker=10)
+    monkeypatch.setattr(svc.embedder, "detect_and_crop_face", lambda img: (None, None, None))
+    monkeypatch.setattr(svc.body_embedder, "extract_embedding", lambda img: np.ones(512, dtype=np.float32))
+
+    def fake_verify_with_veto(crop1=None, crop2=None, emb1=None, emb2=None, extra_crops1=None):
+        svc.body_embedder.last_veto = "face_conflict(sim=0.31)"
+        return (0.83, 0.0, 0.83 * 0.15, False)
+
+    monkeypatch.setattr(svc.body_embedder, "verify_appearance", fake_verify_with_veto)
+
+    res = _exit(svc, person_id="VIS-T-A", tracker="10")
+
+    assert res is not None and res.visitorId == "VIS-T-A"
+    notes = svc.repo.get_by_person_id("VIS-T-A").notes or ""
+    assert latest_exit_match_pct(notes) == 83.0
+    assert "Continuous Track" in notes
+    assert "Cloth: 0%" not in notes
+    assert "Needs Review" in notes
+
+
 def test_previous_day_visitor_never_receives_exit_by_person_id(db_session, svc_with_scores):
     svc, scores = svc_with_scores
     yesterday = datetime.now(timezone.utc) - timedelta(days=1, hours=2)
@@ -160,6 +184,23 @@ def test_reid_override_beats_clothing_driven_combined_score(db_session, svc_with
 
     assert res is not None and res.visitorId == "VIS-T-TRUE"
     assert svc.repo.get_by_person_id("VIS-T-WRONG").exit_time is None
+
+
+def test_reid_disagreement_picks_reid_leader_and_flags_review(db_session, svc_with_scores):
+    """2026-12-07 14:21: VIS-2026-1068 (salmon tee, reid 0.927) lost to VIS-2026-1063 (brown shirt, reid 0.881)
+    on combined 0.871 vs 0.835. A 0.046 Re-ID lead must win, flagged for staff."""
+    svc, scores = svc_with_scores
+    _visitor(db_session, 1, "VIS-T-BROWN", tracker=10)
+    _visitor(db_session, 2, "VIS-T-SALMON", tracker=20)
+    scores[1] = (0.881, 0.857, 0.871, True)
+    scores[2] = (0.927, 0.698, 0.835, True)
+
+    res = _exit(svc)
+
+    assert res is not None and res.visitorId == "VIS-T-SALMON"
+    assert svc.repo.get_by_person_id("VIS-T-BROWN").exit_time is None
+    notes = svc.repo.get_by_person_id("VIS-T-SALMON").notes
+    assert "Needs Review" in notes.rsplit("Exit Match:", 1)[-1]
 
 
 def test_small_reid_lead_does_not_override_combined_score(db_session, svc_with_scores):

@@ -1,3 +1,4 @@
+from datetime import date
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
@@ -26,11 +27,19 @@ router = APIRouter(prefix="/api/v1/visitors", tags=["Visitors & Visit Purpose"])
 def list_visitors(
     tagging_status: Optional[str] = Query(None, description="'Tagged', 'Untagged', or 'all'"),
     visit_purpose: Optional[str] = Query(None, description="Optional filter by purpose"),
+    date_from: Optional[date] = Query(None, description="Inclusive IST visit date (YYYY-MM-DD)"),
+    date_to: Optional[date] = Query(None, description="Inclusive IST visit date (YYYY-MM-DD)"),
     db: Session = Depends(get_db),
 ) -> VisitorListResponse:
-    """Retrieve all detected visitors with their photos, timestamps, and tagging statuses."""
+    """Retrieve detected visitors with their photos, timestamps, and tagging statuses.
+
+    Without a date range only the newest 200 are returned; with one, every visitor in the range."""
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="date_from must not be after date_to.")
     service = VisitorService(db)
-    return service.list_visitors(tagging_status=tagging_status, visit_purpose=visit_purpose)
+    return service.list_visitors(
+        tagging_status=tagging_status, visit_purpose=visit_purpose, date_from=date_from, date_to=date_to
+    )
 
 
 @router.post(

@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import List, Optional, Tuple
 import uuid
 import numpy as np
@@ -8,6 +8,13 @@ from sqlalchemy.orm import Session
 from app.core.logging import logger
 from app.db.models.person_identity import PersonIdentity
 from app.vision.vector_store import PgVectorStoreManager, _ist_today_start_utc
+
+_IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _ist_day_start_utc(day: date) -> datetime:
+    """Midnight of an IST calendar day, converted to UTC (same convention as _ist_today_start_utc)."""
+    return datetime.combine(day, time.min, tzinfo=_IST).astimezone(timezone.utc)
 
 
 class PersonIdentityRepository:
@@ -156,8 +163,16 @@ class PersonIdentityRepository:
         tagging_status: Optional[str] = None,
         visit_purpose: Optional[str] = None,
         limit: int = 200,
+        date_from: Optional[date] = None,
+        date_to: Optional[date] = None,
     ) -> List[PersonIdentity]:
+        """Newest first. date_from / date_to are inclusive IST calendar days, matched on created_at
+        (the same day the dashboard shows as the visit date)."""
         query = self.db.query(PersonIdentity)
+        if date_from:
+            query = query.filter(PersonIdentity.created_at >= _ist_day_start_utc(date_from))
+        if date_to:
+            query = query.filter(PersonIdentity.created_at < _ist_day_start_utc(date_to + timedelta(days=1)))
         if tagging_status and tagging_status.lower() != "all":
             query = query.filter(PersonIdentity.tagging_status == tagging_status)
         if visit_purpose and visit_purpose.lower() != "all":
@@ -170,7 +185,9 @@ class PersonIdentityRepository:
         visit_purpose: str,
         assigned_salesperson: Optional[str] = None,
         notes: Optional[str] = None,
+        visit_outcome: Optional[str] = None,
     ) -> Optional[PersonIdentity]:
+        """visit_outcome: None keeps the stored outcome, "" clears it."""
         record = self.get_by_person_id(person_id)
         if not record:
             return None
@@ -178,7 +195,11 @@ class PersonIdentityRepository:
         if assigned_salesperson is not None:
             record.assigned_salesperson = assigned_salesperson
         if notes is not None:
-            record.notes = notes
+            # Staff notes only: the system notes hold the tracker tokens and exit-match scores that
+            # exit attribution parses, so the tag form must never overwrite them.
+            record.staff_notes = notes.strip() or None
+        if visit_outcome is not None:
+            record.visit_outcome = visit_outcome or None
         record.tagging_status = "Tagged"
         self.db.add(record)
         self.db.commit()

@@ -49,8 +49,15 @@ class PersonIdentity(Base):
     avatar_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     exit_avatar_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     visit_purpose: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    # Sales result of the visit, recorded by staff when tagging: Booked / Follow-up / Not interested.
+    # Kept separate from visit_purpose so a "Test Ride" visit can still count as a booking.
+    visit_outcome: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
     assigned_salesperson: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    # System notes: appearance tag, "Tracker #N" tokens, "Exit Match: XX%" evidence, review flags.
+    # Machine-written and parsed by exit matching; never edited from the tag form.
     notes: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    # Free text typed by staff in the tag / walk-in form (model enquired, follow-up details).
+    staff_notes: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     visitor_type: Mapped[str] = mapped_column(String(20), default="New", nullable=False)
     tagging_status: Mapped[str] = mapped_column(String(20), default="Untagged", nullable=False)
     gender_estimated: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)

@@ -1,4 +1,5 @@
 import React, { useState, useMemo } from 'react';
+import { isBookingPurpose } from '../../data/taggingPresets';
 import { useShowroom } from '../../context/ShowroomContext';
 import { VisitorRecord, VisitPurpose, TaggingStatus } from '../../types';
 import {
@@ -17,25 +18,13 @@ import {
   Trash2,
   User,
 } from 'lucide-react';
-import { PURPOSE_COLORS } from '../../data/seedData';
 
 interface VisitPurposeViewProps {
   onTagVisitor: (visitor: VisitorRecord) => void;
 }
 
-const PURPOSES: VisitPurpose[] = [
-  'Test Ride',
-  'Vehicle Enquiry',
-  'Booking',
-  'Service',
-  'Vehicle Delivery',
-  'Spare Parts',
-  'General Enquiry',
-  'Other',
-];
-
 export const VisitPurposeView: React.FC<VisitPurposeViewProps> = ({ onTagVisitor }) => {
-  const { visitors, tagVisitor, clearAllVisitors, metrics, exportVisitorsCSV, employees } = useShowroom();
+  const { visitors, tagVisitor, clearAllVisitors, metrics, exportVisitorsCSV, employees, activePurposes, purposeColorMap } = useShowroom();
 
   const [activeTabFilter, setActiveTabFilter] = useState<'all' | 'untagged' | 'tagged'>('all');
   const [purposeFilter, setPurposeFilter] = useState<string>('all');
@@ -58,6 +47,7 @@ export const VisitPurposeView: React.FC<VisitPurposeViewProps> = ({ onTagVisitor
       const matchSearch =
         v.visitorId.toLowerCase().includes(q) ||
         (v.notes && v.notes.toLowerCase().includes(q)) ||
+        (v.staffNotes && v.staffNotes.toLowerCase().includes(q)) ||
         (v.assignedSalesperson && v.assignedSalesperson.toLowerCase().includes(q));
 
       if (!matchSearch) return false;
@@ -75,7 +65,9 @@ export const VisitPurposeView: React.FC<VisitPurposeViewProps> = ({ onTagVisitor
   // Inline quick tag helper
   const handleInlineQuickTag = (visitorId: string, p: VisitPurpose) => {
     const currentVis = visitors.find((v) => v.id === visitorId);
-    tagVisitor(visitorId, p, currentVis?.assignedSalesperson || 'Rajesh Kumar', currentVis?.notes || '');
+    // Picking a booking-type purpose records the Booked outcome; otherwise the stored outcome is kept.
+    // Staff notes omitted (kept); system notes are never sent from the dashboard.
+    tagVisitor(visitorId, p, currentVis?.assignedSalesperson || '', undefined, isBookingPurpose(p) ? 'Booked' : undefined);
   };
 
   return (
@@ -86,7 +78,7 @@ export const VisitPurposeView: React.FC<VisitPurposeViewProps> = ({ onTagVisitor
           <div className="flex items-center gap-2">
             <h1 className="text-2xl font-bold font-['Outfit'] text-slate-900">Visit Purpose Management & Tagging</h1>
             <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-purple-100 text-purple-800">
-              8 Core Categories
+              {activePurposes.length} Active Categories
             </span>
           </div>
           <p className="text-xs text-slate-500 mt-1">
@@ -229,9 +221,9 @@ export const VisitPurposeView: React.FC<VisitPurposeViewProps> = ({ onTagVisitor
             className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-slate-700 font-semibold shadow-2xs outline-none focus:border-blue-600"
           >
             <option value="all">All Purpose Categories</option>
-            {PURPOSES.map((p) => (
-              <option key={p} value={p}>
-                {p}
+            {activePurposes.map((p) => (
+              <option key={p.id} value={p.label}>
+                {p.label}
               </option>
             ))}
           </select>
@@ -282,7 +274,7 @@ export const VisitPurposeView: React.FC<VisitPurposeViewProps> = ({ onTagVisitor
               ) : (
                 filteredVisitors.map((vis) => {
                 const isTagged = vis.taggingStatus === 'Tagged' && vis.visitPurpose;
-                const purposeColor = vis.visitPurpose ? PURPOSE_COLORS[vis.visitPurpose] : '#94a3b8';
+                const purposeColor = vis.visitPurpose ? (purposeColorMap[vis.visitPurpose] || '#94a3b8') : '#94a3b8';
 
                 return (
                   <tr
@@ -376,8 +368,8 @@ export const VisitPurposeView: React.FC<VisitPurposeViewProps> = ({ onTagVisitor
                     <td className="py-3 px-3 text-slate-800 font-semibold">
                       {vis.assignedSalesperson || <span className="text-slate-400 font-normal">Unassigned</span>}
                     </td>
-                    <td className="py-3 px-4 text-slate-600 max-w-[200px] truncate" title={vis.notes}>
-                      {vis.notes}
+                    <td className="py-3 px-4 text-slate-600 max-w-[200px] truncate" title={vis.staffNotes || vis.notes}>
+                      {vis.staffNotes || vis.notes}
                     </td>
                     <td className="py-3 px-4 text-right">
                       <button

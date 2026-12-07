@@ -61,7 +61,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       id: 'peak-hours' as ActiveTab,
       label: 'Peak Hours',
       icon: TrendingUp,
-      badge: 'Peak: 5-6 PM',
+      badge: metrics.busiestHourCount > 0 ? `Peak: ${metrics.busiestHour.replace(/:00/g, '')}` : null,
       badgeColor: 'bg-amber-100 text-amber-800',
     },
     {

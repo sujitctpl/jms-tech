@@ -1,0 +1,113 @@
+{
+  "presetId": "automobile",
+  "storeProfiles": [
+    {
+      "id": "automobile",
+      "name": "Automobile / EV Showroom",
+      "purposes": [
+        {
+          "id": "test_ride",
+          "label": "Test Ride",
+          "color": "#ef4444",
+          "isActive": true
+        },
+        {
+          "id": "vehicle_enquiry",
+          "label": "Vehicle Enquiry",
+          "color": "#2563eb",
+          "isActive": true
+        },
+        {
+          "id": "booking",
+          "label": "Booking",
+          "color": "#10b981",
+          "isActive": true
+        },
+        {
+          "id": "service",
+          "label": "Service",
+          "color": "#8b5cf6",
+          "isActive": true
+        },
+        {
+          "id": "vehicle_delivery",
+          "label": "Vehicle Delivery",
+          "color": "#f59e0b",
+          "isActive": true
+        },
+        {
+          "id": "spare_parts",
+          "label": "Spare Parts",
+          "color": "#06b6d4",
+          "isActive": true
+        },
+        {
+          "id": "general_enquiry",
+          "label": "General Enquiry",
+          "color": "#64748b",
+          "isActive": true
+        },
+        {
+          "id": "other",
+          "label": "Other",
+          "color": "#94a3b8",
+          "isActive": true
+        }
+      ]
+    }
+  ],
+  "purposes": [
+    {
+      "id": "test_ride",
+      "label": "Test Ride",
+      "color": "#ef4444",
+      "isActive": true
+    },
+    {
+      "id": "vehicle_enquiry",
+      "label": "Vehicle Enquiry",
+      "color": "#2563eb",
+      "isActive": true
+    },
+    {
+      "id": "booking",
+      "label": "Booking",
+      "color": "#10b981",
+      "isActive": true
+    },
+    {
+      "id": "service",
+      "label": "Service",
+      "color": "#8b5cf6",
+      "isActive": true
+    },
+    {
+      "id": "vehicle_delivery",
+      "label": "Vehicle Delivery",
+      "color": "#f59e0b",
+      "isActive": true
+    },
+    {
+      "id": "spare_parts",
+      "label": "Spare Parts",
+      "color": "#06b6d4",
+      "isActive": true
+    },
+    {
+      "id": "general_enquiry",
+      "label": "General Enquiry",
+      "color": "#64748b",
+      "isActive": true
+    },
+    {
+      "id": "other",
+      "label": "Other",
+      "color": "#94a3b8",
+      "isActive": true
+    }
+  ],
+  "staffFieldLabel": "Assign Sales / Floor Consultant",
+  "notesFieldLabel": "Customer Notes / Model Inquired",
+  "notesPlaceholder": "Enter vehicle model inquired, color preference, finance details, or follow-up notes...",
+  "requireManualPurpose": true
+}

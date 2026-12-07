@@ -1,20 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import {
-  Video,
-  Save,
-  Plus,
-  Trash2,
-  RefreshCw,
-  CheckCircle2,
-  AlertCircle,
-  Eye,
-  EyeOff,
-  Crosshair,
-  Activity,
-  Check,
-  Cpu,
-  LogOut,
-} from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Activity, Eye, EyeOff, Plus, Star, Trash2 } from 'lucide-react';
 import {
   cameraService,
   DynamicCameraConfig,
@@ -22,1040 +7,466 @@ import {
   DEFAULT_CAMERA_CONFIG,
   StreamTestResult,
 } from '../../services/cameraService';
+import {
+  Field,
+  Modal,
+  NoticeState,
+  Notice,
+  SaveBar,
+  SectionCard,
+  SettingRow,
+  SettingsSectionProps,
+  Switch,
+} from './ui';
+import { useReportDirty } from './useReportDirty';
+import { btnGhost, btnPrimary, btnSecondary, inputClass } from './styles';
 
-const PRESET_STREAMS = [
+type EntryLine = NonNullable<CameraChannelConfig['entry_line']>;
+const DEFAULT_LINE: EntryLine = { enabled: true, p1: [200, 500], p2: [1000, 500], direction: 'both' };
+
+const MODELS = [
   {
-    label: 'Main Entrance (Ch 101)',
-    url: 'rtsp://zakir:06nov2014@192.168.20.134:554/Streaming/Channels/101',
+    model: 'models/yolo26s.pt',
+    imgsz: 1024,
+    title: 'Standard',
+    body: 'Faster. Right for entrance cameras and normal-sized floors.',
+    meta: 'YOLO26 small · 1024 px',
   },
   {
-    label: 'Display Floor (Ch 201)',
-    url: 'rtsp://zakir:06nov2014@192.168.20.134:554/Streaming/Channels/201',
-  },
-  {
-    label: 'Customer Lounge (Ch 301)',
-    url: 'rtsp://zakir:06nov2014@192.168.20.134:554/Streaming/Channels/301',
-  },
-  {
-    label: 'Service Bay (Ch 401)',
-    url: 'rtsp://zakir:06nov2014@192.168.20.134:554/Streaming/Channels/401',
-  },
-  {
-    label: 'Local USB / Webcam (0)',
-    url: '0',
+    model: 'models/yolo26m.pt',
+    imgsz: 1280,
+    title: 'High accuracy',
+    body: 'Better at spotting people far from the camera or on large floors. Needs a stronger computer.',
+    meta: 'YOLO26 medium · 1280 px',
   },
 ];
 
-export const CameraSettingsSection: React.FC = () => {
+const newCamera = (ch: string): CameraChannelConfig => ({
+  name: `Camera ${ch}`,
+  source: '',
+  location: '',
+  confidence: DEFAULT_CAMERA_CONFIG.confidence,
+  min_feet_y: 0.08,
+  allow_standalone_faces: false,
+  is_active: true,
+  entry_line: DEFAULT_LINE,
+});
+
+export const CameraSettingsSection: React.FC<SettingsSectionProps> = ({ onDirtyChange }) => {
   const [config, setConfig] = useState<DynamicCameraConfig>(DEFAULT_CAMERA_CONFIG);
-  const [selectedChannel, setSelectedChannel] = useState<string>('101');
-  const [isLoading, setIsLoading] = useState<boolean>(true);
-  const [isSaving, setIsSaving] = useState<boolean>(false);
-  const [saveToast, setSaveToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [savedJson, setSavedJson] = useState<string>(JSON.stringify(DEFAULT_CAMERA_CONFIG));
+  const [selected, setSelected] = useState<string>('101');
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState<NoticeState>(null);
 
-  // Stream Testing state
-  const [isTestingStream, setIsTestingStream] = useState<boolean>(false);
+  const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<StreamTestResult | null>(null);
-  const [showSecret, setShowSecret] = useState<boolean>(false);
+  const [showSource, setShowSource] = useState(false);
 
-  // Add Camera Modal
-  const [isAddModalOpen, setIsAddModalOpen] = useState<boolean>(false);
-  const [newCameraIsExit, setNewCameraIsExit] = useState<boolean>(false);
-  const [newChannelNumber, setNewChannelNumber] = useState<string>('');
-  const [newCameraName, setNewCameraName] = useState<string>('');
-  const [newCameraSource, setNewCameraSource] = useState<string>('');
-  const [newCameraLocation, setNewCameraLocation] = useState<string>('');
+  const [addOpen, setAddOpen] = useState(false);
+  const [addForm, setAddForm] = useState({ channel: '', name: '', source: '', location: '', isExit: false });
+  const [addError, setAddError] = useState<string | null>(null);
 
-  const openAddCameraModal = (isExit: boolean) => {
-    setNewCameraIsExit(isExit);
-    setIsAddModalOpen(true);
+  const dirty = !loading && JSON.stringify(config) !== savedJson;
+  useReportDirty(dirty, onDirtyChange);
+
+  const flash = (n: NoticeState) => {
+    setNotice(n);
+    setTimeout(() => setNotice(null), n?.tone === 'error' ? 6000 : 3500);
   };
 
-  useEffect(() => {
-    loadCameraConfig();
-  }, []);
+  const markSaved = (c: DynamicCameraConfig) => {
+    setConfig(c);
+    setSavedJson(JSON.stringify(c));
+  };
 
-  const loadCameraConfig = async () => {
-    setIsLoading(true);
+  const load = useCallback(async () => {
+    setLoading(true);
     try {
       const data = await cameraService.getCameraConfig();
-      if (data && data.cameras) {
-        setConfig(data);
+      if (data?.cameras) {
+        markSaved(data);
         const channels = Object.keys(data.cameras);
-        if (channels.length > 0 && !data.cameras[selectedChannel]) {
-          setSelectedChannel(data.default_channel || channels[0]);
-        }
+        setSelected((cur) => (data.cameras[cur] ? cur : data.default_channel || channels[0]));
       }
-    } catch (err) {
-      console.error('Failed to load camera settings:', err);
+    } catch {
+      setNotice({ tone: 'error', text: 'Couldn’t load camera settings. Check the backend is running, then reload the page.' });
     } finally {
-      setIsLoading(false);
+      setLoading(false);
     }
-  };
+  }, []);
 
-  const currentCam: CameraChannelConfig =
-    config.cameras[selectedChannel] || {
-      name: `Showroom Camera ${selectedChannel}`,
-      source: '',
-      location: `Channel ${selectedChannel}`,
-      confidence: config.confidence,
-      min_feet_y: 0.08,
-      allow_standalone_faces: false,
-      is_active: true,
-      entry_line: {
-        enabled: true,
-        p1: [200, 500],
-        p2: [1000, 500],
-        direction: 'both',
-      },
-    };
+  useEffect(() => {
+    load();
+  }, [load]);
 
-  const handleUpdateCurrentCam = (updates: Partial<CameraChannelConfig>) => {
-    setConfig((prev) => ({
-      ...prev,
-      cameras: {
-        ...prev.cameras,
-        [selectedChannel]: {
-          ...currentCam,
-          ...updates,
-        },
-      },
-    }));
-  };
+  const channels = Object.keys(config.cameras);
+  const cam: CameraChannelConfig = config.cameras[selected] || newCamera(selected);
 
-  const handleUpdateGlobal = <K extends keyof DynamicCameraConfig>(
-    key: K,
-    value: DynamicCameraConfig[K]
-  ) => {
-    setConfig((prev) => ({
-      ...prev,
-      [key]: value,
-    }));
-  };
+  const updateCam = (updates: Partial<CameraChannelConfig>) =>
+    setConfig((prev) => ({ ...prev, cameras: { ...prev.cameras, [selected]: { ...cam, ...updates } } }));
 
-  const handleTestCurrentStream = async () => {
-    if (!currentCam.source) {
-      setTestResult({
-        online: false,
-        error: 'Please enter a stream URL or camera index before testing.',
-      });
-      return;
-    }
-    setIsTestingStream(true);
+  const selectChannel = (ch: string) => {
+    setSelected(ch);
     setTestResult(null);
-    try {
-      const res = await cameraService.testStream(currentCam.source);
-      setTestResult(res);
-    } catch (err: any) {
-      setTestResult({
-        online: false,
-        error: err?.message || 'Failed to ping stream tester.',
-      });
-    } finally {
-      setIsTestingStream(false);
-    }
+    setShowSource(false);
   };
 
-  const handleSaveAll = async () => {
-    setIsSaving(true);
+  const saveAll = async () => {
+    setSaving(true);
     try {
       const res = await cameraService.saveCameraConfig(config);
       if (res.success) {
-        setSaveToast({
-          type: 'success',
-          text: res.message || 'Camera configuration synchronized with Edge AI detector.',
-        });
-        if (res.config) {
-          setConfig(res.config);
-        }
+        markSaved(res.config || config);
+        flash({ tone: 'success', text: 'Camera settings saved. Running detectors pick them up automatically.' });
       } else {
-        setSaveToast({
-          type: 'error',
-          text: res.message || 'Failed to sync camera configuration.',
-        });
+        flash({ tone: 'error', text: res.message || 'Couldn’t save camera settings. Try again.' });
       }
-    } catch (err: any) {
-      setSaveToast({
-        type: 'error',
-        text: err?.message || 'Error saving camera configuration.',
-      });
+    } catch (err) {
+      flash({ tone: 'error', text: err instanceof Error ? err.message : 'Couldn’t save camera settings. Try again.' });
     } finally {
-      setIsSaving(false);
-      setTimeout(() => setSaveToast(null), 4000);
+      setSaving(false);
     }
   };
 
-  const handleDeleteChannel = async (channelKey: string) => {
-    if (Object.keys(config.cameras).length <= 1) {
-      alert('You must have at least one camera channel configured.');
+  const testStream = async () => {
+    if (!cam.source) {
+      setTestResult({ online: false, error: 'Enter a stream address first.' });
       return;
     }
-    if (
-      !window.confirm(
-        `Are you sure you want to remove Camera Channel [${channelKey}]? This will remove it from camera_config.json.`
-      )
-    ) {
+    setTesting(true);
+    setTestResult(null);
+    try {
+      setTestResult(await cameraService.testStream(cam.source));
+    } catch (err) {
+      setTestResult({ online: false, error: err instanceof Error ? err.message : 'The connection test didn’t respond.' });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const deleteChannel = async () => {
+    if (channels.length <= 1) {
+      flash({ tone: 'error', text: 'You need at least one camera. Add another before removing this one.' });
       return;
     }
-
-    const newCams = { ...config.cameras };
-    delete newCams[channelKey];
-    const remainingChannels = Object.keys(newCams);
-    const nextDefault =
-      config.default_channel === channelKey ? remainingChannels[0] : config.default_channel;
-
-    const updatedConfig: DynamicCameraConfig = {
+    if (!window.confirm(`Remove “${cam.name}” (channel ${selected})? Its line and zone settings are kept in case you add it back.`)) return;
+    const cameras = { ...config.cameras };
+    delete cameras[selected];
+    const remaining = Object.keys(cameras);
+    const next: DynamicCameraConfig = {
       ...config,
-      default_channel: nextDefault,
-      cameras: newCams,
+      cameras,
+      default_channel: config.default_channel === selected ? remaining[0] : config.default_channel,
     };
-
-    setConfig(updatedConfig);
-    setSelectedChannel(remainingChannels[0]);
-    await cameraService.deleteCameraChannel(channelKey);
-    await cameraService.saveCameraConfig(updatedConfig);
-
-    setSaveToast({
-      type: 'success',
-      text: `Channel [${channelKey}] removed. Calibration profile preserved in archive.`,
-    });
-    setTimeout(() => setSaveToast(null), 3500);
+    const removedName = cam.name;
+    selectChannel(remaining[0]);
+    await cameraService.deleteCameraChannel(selected);
+    await cameraService.saveCameraConfig(next);
+    markSaved(next);
+    flash({ tone: 'success', text: `Removed “${removedName}”.` });
   };
 
-  const handleAddCameraSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const ch = newChannelNumber.trim().replace(/[^a-zA-Z0-9_]/g, '');
-    if (!ch) {
-      alert('Please enter a valid channel identifier (e.g. 501 or bay_cam)');
-      return;
-    }
-    if (config.cameras[ch]) {
-      alert(`Channel [${ch}] already exists in active cameras.`);
-      return;
-    }
+  const openAdd = () => {
+    setAddForm({ channel: '', name: '', source: '', location: '', isExit: false });
+    setAddError(null);
+    setAddOpen(true);
+  };
+  const closeAdd = useCallback(() => setAddOpen(false), []);
 
-    // Backend-level automatic preservation: Archive -> Default Template -> Standard
+  const submitAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const ch = addForm.channel.trim().replace(/[^a-zA-Z0-9_]/g, '');
+    if (!ch) return setAddError('Enter a channel number, for example 501.');
+    if (config.cameras[ch]) return setAddError(`Channel ${ch} is already set up.`);
+    if (!addForm.source.trim()) return setAddError('Enter the stream address.');
+
+    // Reuse an archived profile (or the built-in template) so a re-added camera keeps its calibration.
     const archived = config.archived_camera_profiles?.[ch];
     const template = DEFAULT_CAMERA_CONFIG.cameras[ch];
-
-    const newCam: CameraChannelConfig = {
-      name:
-        newCameraName.trim() ||
-        archived?.name ||
-        template?.name ||
-        (newCameraIsExit ? `Exit Camera ${ch}` : `Showroom Camera ${ch}`),
-      camera_id: archived?.camera_id || template?.camera_id,
-      source: newCameraSource.trim() || archived?.source || template?.source || '',
-      location:
-        newCameraLocation.trim() ||
-        archived?.location ||
-        template?.location ||
-        (newCameraIsExit ? `Exit Channel ${ch}` : `Channel ${ch}`),
-      confidence: archived?.confidence ?? template?.confidence ?? config.confidence,
-      min_feet_y: archived?.min_feet_y ?? template?.min_feet_y ?? 0.08,
-      allow_standalone_faces: false,
-      is_active: true,
-      is_entrance: newCameraIsExit ? false : (archived?.is_entrance ?? template?.is_entrance),
-      is_exit: newCameraIsExit,
-      entry_line: archived?.entry_line || template?.entry_line || {
-        enabled: true,
-        p1: [200, 500],
-        p2: [1000, 500],
-        direction: 'both',
-      },
-      exclusion_zones: archived?.exclusion_zones || template?.exclusion_zones || [],
-      sections: archived?.sections || template?.sections || [],
+    const base = archived || template;
+    const added: CameraChannelConfig = {
+      ...newCamera(ch),
+      name: addForm.name.trim() || base?.name || (addForm.isExit ? `Exit camera ${ch}` : `Camera ${ch}`),
+      camera_id: base?.camera_id,
+      source: addForm.source.trim(),
+      location: addForm.location.trim() || base?.location || '',
+      confidence: base?.confidence ?? config.confidence,
+      min_feet_y: base?.min_feet_y ?? 0.08,
+      is_entrance: addForm.isExit ? false : base?.is_entrance,
+      is_exit: addForm.isExit,
+      entry_line: base?.entry_line || DEFAULT_LINE,
+      exclusion_zones: base?.exclusion_zones || [],
+      sections: base?.sections || [],
     };
-
-    const updatedConfig: DynamicCameraConfig = {
-      ...config,
-      cameras: {
-        ...config.cameras,
-        [ch]: newCam,
-      },
-    };
-
-    const wasExitCamera = newCameraIsExit;
-    setConfig(updatedConfig);
-    setSelectedChannel(ch);
-    setIsAddModalOpen(false);
-    setNewCameraIsExit(false);
-    setNewChannelNumber('');
-    setNewCameraName('');
-    setNewCameraSource('');
-    setNewCameraLocation('');
-
-    await cameraService.saveCameraConfig(updatedConfig);
-    setSaveToast({
-      type: 'success',
-      text: wasExitCamera
-        ? `Exit Camera [${ch}] added and synchronized! Employee face detections will auto-checkout.`
-        : `Channel [${ch}] added and synchronized!`,
-    });
-    setTimeout(() => setSaveToast(null), 3500);
+    const next: DynamicCameraConfig = { ...config, cameras: { ...config.cameras, [ch]: added } };
+    setAddOpen(false);
+    selectChannel(ch);
+    const res = await cameraService.saveCameraConfig(next);
+    markSaved(res?.config || next);
+    flash({ tone: 'success', text: `Added “${added.name}”. Start a detector for channel ${ch} to begin counting.` });
   };
 
-  const channelsList = Object.keys(config.cameras);
+  const activeModel = config.model || MODELS[0].model;
 
   return (
-    <div className="space-y-6">
-      {/* Toast Alert */}
-      {saveToast && (
-        <div
-          className={`p-4 rounded-2xl text-xs flex items-center gap-3 border shadow-sm animate-fadeIn ${saveToast.type === 'success'
-              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-              : 'bg-rose-50 border-rose-200 text-rose-900'
-            }`}
-        >
-          {saveToast.type === 'success' ? (
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-          ) : (
-            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
-          )}
-          <span className="font-semibold">{saveToast.text}</span>
-        </div>
-      )}
-
-      {/* Main Container */}
-      <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.06)] space-y-6">
-        {/* Top Header Bar */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-6 border-b border-slate-100 gap-4">
-          <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-2xl bg-blue-50 text-blue-600 border border-blue-100 shadow-2xs">
-              <Video className="w-5 h-5" />
-            </div>
-            <div>
-              <h2 className="font-extrabold text-slate-900 text-lg font-['Outfit'] flex items-center gap-2">
-                <span>CCTV Cameras & Edge AI Vision</span>
-                <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-blue-100 text-blue-800">
-                  Dynamic Feed Engine
-                </span>
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Configure dynamic RTSP camera streams, AI confidence thresholds, face recognition sensitivity, and entry counting lines.
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2.5">
-            <button
-              onClick={loadCameraConfig}
-              title="Refresh from camera_config.json"
-              className="p-2.5 text-slate-500 hover:text-slate-800 bg-slate-50 hover:bg-slate-100 rounded-xl border border-slate-200 transition cursor-pointer"
-            >
-              <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
-            </button>
-            <button
-              onClick={() => openAddCameraModal(false)}
-              className="px-4 py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold flex items-center gap-2 transition active:scale-[0.98] cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Add Camera</span>
-            </button>
-            <button
-              onClick={() => openAddCameraModal(true)}
-              className="px-4 py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold flex items-center gap-2 transition active:scale-[0.98] cursor-pointer"
-            >
-              <LogOut className="w-4 h-4" />
-              <span>Add Exit Camera</span>
-            </button>
-            <button
-              onClick={handleSaveAll}
-              disabled={isSaving}
-              className="px-5 py-2.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white rounded-xl text-xs font-bold shadow-md shadow-blue-500/20 flex items-center gap-2 transition active:scale-[0.98] disabled:opacity-60 cursor-pointer"
-            >
-              <Save className="w-4 h-4" />
-              <span>{isSaving ? 'Syncing...' : 'Save & Sync'}</span>
-            </button>
-          </div>
-        </div>
-
-
-        {/* Channel Switcher Pills */}
-        <div>
-          <div className="flex items-center justify-between mb-2">
-            <label className="text-xs font-bold uppercase tracking-wider text-slate-600">
-              Showroom Camera Channels ({channelsList.length})
-            </label>
-            <span className="text-[11px] text-slate-400">
-              Default Startup Channel: <strong className="text-blue-600">[{config.default_channel}]</strong>
-            </span>
-          </div>
-
-          <div className="flex items-center gap-2 flex-wrap">
-            {channelsList.map((ch) => {
-              const cam = config.cameras[ch];
-              const isSelected = selectedChannel === ch;
-              const isDefault = config.default_channel === ch;
-
+    <>
+      <SectionCard
+        title="Cameras"
+        description="Connect your CCTV cameras and set where visitors are counted as they walk in."
+        actions={
+          <button type="button" onClick={openAdd} className={btnPrimary}>
+            <Plus className="h-4 w-4" />
+            Add camera
+          </button>
+        }
+        notice={notice && <Notice notice={notice} onDismiss={() => setNotice(null)} />}
+      >
+        {/* Camera picker */}
+        <div className="py-5">
+          <div role="tablist" aria-label="Cameras" className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-1">
+            {channels.map((ch) => {
+              const c = config.cameras[ch];
+              const on = ch === selected;
               return (
                 <button
                   key={ch}
-                  onClick={() => {
-                    setSelectedChannel(ch);
-                    setTestResult(null);
-                  }}
-                  className={`px-4 py-2.5 rounded-2xl text-xs font-bold transition flex items-center gap-2 cursor-pointer border ${isSelected
-                      ? 'bg-blue-600 text-white border-blue-600 shadow-md shadow-blue-500/25 scale-[1.02]'
-                      : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
-                    }`}
+                  type="button"
+                  role="tab"
+                  aria-selected={on}
+                  onClick={() => selectChannel(ch)}
+                  className={`min-w-[9.5rem] max-w-[15rem] shrink-0 rounded-xl border px-3.5 py-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                    on ? 'border-blue-600 bg-blue-50/60 ring-1 ring-blue-600' : 'border-slate-200 bg-white hover:border-slate-300'
+                  }`}
                 >
-                  <Video className="w-3.5 h-3.5 opacity-80" />
-                  <span>Channel [{ch}]</span>
-                  <span className={`text-[10px] font-normal truncate max-w-[120px] ${isSelected ? 'text-blue-100' : 'text-slate-500'}`}>
-                    {cam?.name || `Camera ${ch}`}
+                  <span className={`block truncate text-sm font-semibold ${on ? 'text-blue-800' : 'text-slate-800'}`}>
+                    {c?.name || `Camera ${ch}`}
                   </span>
-                  {isDefault && (
-                    <span
-                      className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase ${isSelected ? 'bg-white/20 text-white' : 'bg-blue-100 text-blue-700'
-                        }`}
-                    >
-                      Default
-                    </span>
-                  )}
-                  {cam?.is_exit && (
-                    <span
-                      className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase ${isSelected ? 'bg-amber-400/30 text-white' : 'bg-amber-100 text-amber-800'
-                        }`}
-                    >
-                      Exit
-                    </span>
-                  )}
+                  <span className="mt-0.5 flex items-center gap-1.5 text-xs text-slate-500">
+                    Channel {ch}
+                    {config.default_channel === ch && <Star className="h-3 w-3 fill-current text-amber-500" aria-label="Default" />}
+                    {c?.is_exit && <span className="rounded bg-amber-100 px-1.5 text-[11px] font-medium text-amber-800">Exit</span>}
+                  </span>
                 </button>
               );
             })}
+          </div>
+        </div>
 
-            <button
-              onClick={() => openAddCameraModal(false)}
-              className="px-3.5 py-2.5 rounded-2xl text-xs font-bold text-slate-500 hover:text-slate-800 bg-slate-50 hover:bg-slate-100 border border-dashed border-slate-300 flex items-center gap-1.5 transition cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Add Channel</span>
+        <SettingRow title="Camera details" description="How this camera appears across the dashboard.">
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Name" htmlFor="cam-name">
+              <input
+                id="cam-name"
+                value={cam.name}
+                onChange={(e) => updateCam({ name: e.target.value })}
+                placeholder="Main entrance"
+                className={inputClass}
+              />
+            </Field>
+            <Field label="Location" htmlFor="cam-location">
+              <input
+                id="cam-location"
+                value={cam.location || ''}
+                onChange={(e) => updateCam({ location: e.target.value })}
+                placeholder="Glass doors, ground floor"
+                className={inputClass}
+              />
+            </Field>
+          </div>
+          <Switch
+            id="cam-exit"
+            checked={Boolean(cam.is_exit)}
+            onChange={(v) => updateCam({ is_exit: v, ...(v ? { is_entrance: false } : {}) })}
+            label="Exit camera"
+            description="Staff seen on this camera are checked out automatically."
+          />
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            {config.default_channel === selected ? (
+              <span className="inline-flex items-center gap-1.5 text-[13px] text-slate-600">
+                <Star className="h-3.5 w-3.5 fill-current text-amber-500" />
+                Default camera: opens first on the detector
+              </span>
+            ) : (
+              <button
+                type="button"
+                className={btnSecondary}
+                onClick={() => setConfig((p) => ({ ...p, default_channel: selected }))}
+              >
+                <Star className="h-4 w-4" />
+                Make default camera
+              </button>
+            )}
+            <button type="button" onClick={deleteChannel} className={`${btnGhost} ml-auto text-red-600 hover:bg-red-50 hover:text-red-700`}>
+              <Trash2 className="h-4 w-4" />
+              Remove camera
             </button>
           </div>
-        </div>
+        </SettingRow>
 
-        {/* Selected Camera Details Card */}
-        <div className="p-6 rounded-3xl bg-slate-50/70 border border-slate-200/90 space-y-6">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-slate-200/60 gap-3">
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="px-2.5 py-1 rounded-lg text-xs font-mono font-extrabold bg-blue-600 text-white shadow-xs">
-                  Channel {selectedChannel}
-                </span>
-                <h3 className="font-extrabold text-slate-900 text-base font-['Outfit']">
-                  {currentCam.name || `Camera ${selectedChannel}`}
-                </h3>
-                {currentCam.is_exit && (
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-800 border border-amber-200 flex items-center gap-1">
-                    <LogOut className="w-3 h-3" />
-                    <span>Exit Camera (Auto Checkout)</span>
-                  </span>
-                )}
-              </div>
-              <p className="text-xs text-slate-500 mt-1">
-                {currentCam.is_exit
-                  ? 'Exit camera: any employee face detected here automatically records a checkout.'
-                  : 'Configure stream source URL, location, and dedicated entry-crossing trigger lines.'}
-              </p>
-            </div>
-
-            <div className="flex items-center gap-2 flex-wrap">
-              <label className="px-3 py-1.5 rounded-xl text-xs font-bold bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 flex items-center gap-1.5 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={Boolean(currentCam.is_exit)}
-                  onChange={(e) =>
-                    handleUpdateCurrentCam({
-                      is_exit: e.target.checked,
-                      ...(e.target.checked ? { is_entrance: false } : {}),
-                    })
-                  }
-                  className="accent-amber-600 rounded"
-                />
-                <span>Exit Camera</span>
-              </label>
+        <SettingRow
+          title="Video stream"
+          description="The RTSP address from your recorder, a USB camera number such as 0, or a video file path."
+        >
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <div className="relative flex-1">
+              <input
+                aria-label="Stream address"
+                type={showSource ? 'text' : 'password'}
+                value={cam.source}
+                onChange={(e) => {
+                  updateCam({ source: e.target.value });
+                  setTestResult(null);
+                }}
+                placeholder="rtsp://user:password@192.168.1.10:554/Streaming/Channels/101"
+                autoComplete="off"
+                className={`${inputClass} pr-10 font-mono text-[13px]`}
+              />
               <button
                 type="button"
-                onClick={() => handleUpdateGlobal('default_channel', selectedChannel)}
-                disabled={config.default_channel === selectedChannel}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${config.default_channel === selectedChannel
-                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-200 cursor-default'
-                    : 'bg-white hover:bg-slate-100 text-slate-700 border border-slate-200'
+                onClick={() => setShowSource((s) => !s)}
+                aria-label={showSource ? 'Hide stream address' : 'Show stream address'}
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-1.5 text-slate-400 hover:text-slate-700"
+              >
+                {showSource ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              </button>
+            </div>
+            <button type="button" onClick={testStream} disabled={testing} className={btnSecondary}>
+              <Activity className={`h-4 w-4 ${testing ? 'animate-pulse' : ''}`} />
+              {testing ? 'Testing…' : 'Test connection'}
+            </button>
+          </div>
+          {testResult && (
+            <Notice
+              notice={{
+                tone: testResult.online ? 'success' : 'error',
+                text: testResult.online
+                  ? `Connected${testResult.resolution ? `: ${testResult.resolution[0]}×${testResult.resolution[1]}` : ''}${
+                      testResult.fps ? ` at ${testResult.fps} fps` : ''
+                    }.`
+                  : testResult.error || testResult.message || 'Couldn’t connect. Check the address, username and password.',
+              }}
+            />
+          )}
+        </SettingRow>
+
+        <SettingRow
+          title="Detection model"
+          description="Applies to every camera. Restart the detectors after switching."
+        >
+          <div role="radiogroup" aria-label="Detection model" className="grid gap-3 sm:grid-cols-2">
+            {MODELS.map((m) => {
+              const on = activeModel === m.model;
+              return (
+                <label
+                  key={m.model}
+                  className={`flex cursor-pointer gap-3 rounded-xl border p-4 focus-within:ring-2 focus-within:ring-blue-600 ${
+                    on ? 'border-blue-600 bg-blue-50/50 ring-1 ring-blue-600' : 'border-slate-200 hover:border-slate-300'
                   }`}
-              >
-                {config.default_channel === selectedChannel ? (
-                  <>
-                    <Check className="w-3.5 h-3.5 text-emerald-600" />
-                    <span>Default Startup Channel</span>
-                  </>
-                ) : (
-                  <span>Set as Default Channel</span>
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => handleDeleteChannel(selectedChannel)}
-                title="Delete Camera Channel"
-                className="p-2 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 border border-transparent hover:border-rose-200 transition cursor-pointer"
-              >
-                <Trash2 className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-
-          {/* Form Fields: Name & Location */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">
-                Camera Display Name *
-              </label>
-              <input
-                type="text"
-                value={currentCam.name}
-                onChange={(e) => handleUpdateCurrentCam({ name: e.target.value })}
-                placeholder="e.g. Showroom Camera 101 (Main Glass Entrance)"
-                className="w-full px-4 py-2.5 text-sm bg-white border border-slate-200 rounded-xl focus:border-blue-600 focus:ring-2 focus:ring-blue-100 outline-none transition font-semibold text-slate-800"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">
-                Showroom Location / Physical Zone
-              </label>
-              <input
-                type="text"
-                value={currentCam.location || ''}
-                onChange={(e) => handleUpdateCurrentCam({ location: e.target.value })}
-                placeholder="e.g. Channel 101 (Main Glass Entrance)"
-                className="w-full px-4 py-2.5 text-sm bg-white border border-slate-200 rounded-xl focus:border-blue-600 focus:ring-2 focus:ring-blue-100 outline-none transition font-medium text-slate-800"
-              />
-            </div>
-          </div>
-
-          {/* Stream Source URL & Tester */}
-          <div>
-            <div className="flex items-center justify-between mb-1.5">
-              <label className="block text-xs font-bold uppercase tracking-wider text-slate-600">
-                Stream Source URL (RTSP / USB / File) *
-              </label>
-              <button
-                type="button"
-                onClick={() => setShowSecret(!showSecret)}
-                className="text-[11px] font-semibold text-blue-600 hover:text-blue-800 flex items-center gap-1 cursor-pointer"
-              >
-                {showSecret ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                <span>{showSecret ? 'Mask Credentials' : 'Show Credentials'}</span>
-              </button>
-            </div>
-
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-              <div className="relative flex-1">
-                <input
-                  type={showSecret ? 'text' : 'password'}
-                  value={currentCam.source}
-                  onChange={(e) => handleUpdateCurrentCam({ source: e.target.value })}
-                  placeholder="rtsp://username:password@192.168.1.101:554/Streaming/Channels/101"
-                  className="w-full px-4 py-2.5 text-xs font-mono bg-white border border-slate-200 rounded-xl focus:border-blue-600 focus:ring-2 focus:ring-blue-100 outline-none transition text-slate-800"
-                />
-              </div>
-
-              <button
-                type="button"
-                onClick={handleTestCurrentStream}
-                disabled={isTestingStream}
-                className="px-4 py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition active:scale-[0.98] disabled:opacity-60 cursor-pointer shrink-0"
-              >
-                <Activity className={`w-3.5 h-3.5 ${isTestingStream ? 'animate-spin text-blue-400' : 'text-emerald-400'}`} />
-                <span>{isTestingStream ? 'Testing Ping...' : 'Test Stream'}</span>
-              </button>
-            </div>
-
-            {/* Quick Stream Preset Buttons */}
-            <div className="mt-2.5 flex items-center gap-1.5 flex-wrap">
-              <span className="text-[11px] text-slate-400 mr-1">Quick Presets:</span>
-              {PRESET_STREAMS.map((p) => (
-                <button
-                  key={p.label}
-                  type="button"
-                  onClick={() => handleUpdateCurrentCam({ source: p.url })}
-                  className="px-2.5 py-1 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg text-[10px] font-semibold text-slate-600 transition cursor-pointer"
                 >
-                  {p.label}
-                </button>
-              ))}
-            </div>
-
-            {/* Stream Test Result Display */}
-            {testResult && (
-              <div
-                className={`mt-3 p-3.5 rounded-2xl text-xs border flex items-start gap-2.5 animate-fadeIn ${testResult.online
-                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                    : 'bg-amber-50 border-amber-200 text-amber-900'
-                  }`}
-              >
-                {testResult.online ? (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                ) : (
-                  <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                )}
-                <div className="space-y-0.5">
-                  <div className="font-bold">
-                    {testResult.online ? 'Stream Connected & Verified' : 'Stream Connection Issue'}
-                  </div>
-                  <p className="text-[11px] opacity-90">
-                    {testResult.message || testResult.error}
-                  </p>
-                  {testResult.resolution && (
-                    <div className="font-mono text-[10px] text-emerald-800 pt-1">
-                      Frame Dimensions: <strong>{testResult.resolution[0]} x {testResult.resolution[1]} px</strong> | Output: <strong>{testResult.fps} FPS</strong>
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Virtual Entry Counting Line Section */}
-          <div className="p-5 rounded-2xl bg-white border border-slate-200/90 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-slate-100 gap-3">
-              <div className="flex items-center gap-2">
-                <Crosshair className="w-4 h-4 text-blue-600" />
-                <h4 className="font-bold text-slate-900 text-sm font-['Outfit']">
-                  Virtual Entry-Crossing Trigger Line
-                </h4>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <label className="text-xs text-slate-600 font-semibold select-none cursor-pointer flex items-center gap-2">
                   <input
-                    type="checkbox"
-                    checked={currentCam.entry_line?.enabled ?? true}
-                    onChange={(e) =>
-                      handleUpdateCurrentCam({
-                        entry_line: {
-                          enabled: e.target.checked,
-                          p1: currentCam.entry_line?.p1 || [200, 500],
-                          p2: currentCam.entry_line?.p2 || [1000, 500],
-                          direction: currentCam.entry_line?.direction || 'both',
-                        },
-                      })
-                    }
-                    className="w-4 h-4 text-blue-600 rounded border-slate-300 focus:ring-blue-500"
+                    type="radio"
+                    name="detection-model"
+                    checked={on}
+                    onChange={() => setConfig((p) => ({ ...p, model: m.model, imgsz: m.imgsz }))}
+                    className="mt-1 h-4 w-4 accent-blue-600"
                   />
-                  <span>Enable Entry Line Crossing Counting</span>
+                  <span>
+                    <span className="block text-sm font-semibold text-slate-900">{m.title}</span>
+                    <span className="mt-1 block text-[13px] leading-relaxed text-slate-600">{m.body}</span>
+                    <span className="mt-2 block text-xs text-slate-400">{m.meta}</span>
+                  </span>
                 </label>
-              </div>
-            </div>
-
-            {currentCam.entry_line?.enabled && (
-              <div className="space-y-4 pt-1">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                  <div>
-                    <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1">
-                      Crossing Direction
-                    </label>
-                    <select
-                      value={currentCam.entry_line?.direction || 'both'}
-                      onChange={(e) =>
-                        handleUpdateCurrentCam({
-                          entry_line: {
-                            ...currentCam.entry_line!,
-                            direction: e.target.value,
-                          },
-                        })
-                      }
-                      className="w-full px-3.5 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:border-blue-600 outline-none font-semibold text-slate-800"
-                    >
-                      <option value="both">Both Directions (In & Out)</option>
-                      <option value="top_to_bottom">Top to Bottom (Entrance)</option>
-                      <option value="bottom_to_top">Bottom to Top (Exit)</option>
-                      <option value="left_to_right">Left to Right</option>
-                      <option value="right_to_left">Right to Left</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1">
-                      Point 1 Coordinates [X1, Y1]
-                    </label>
-                    <div className="grid grid-cols-2 gap-2">
-                      <input
-                        type="number"
-                        value={currentCam.entry_line?.p1?.[0] ?? 200}
-                        onChange={(e) => {
-                          const val = parseInt(e.target.value) || 0;
-                          const p2 = currentCam.entry_line?.p2 || [1000, 500];
-                          handleUpdateCurrentCam({
-                            entry_line: {
-                              ...currentCam.entry_line!,
-                              p1: [val, currentCam.entry_line?.p1?.[1] ?? 500],
-                              p2,
-                            },
-                          });
-                        }}
-                        className="w-full px-3 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-xl text-center"
-                        placeholder="X1"
-                      />
-                      <input
-                        type="number"
-                        value={currentCam.entry_line?.p1?.[1] ?? 500}
-                        onChange={(e) => {
-                          const val = parseInt(e.target.value) || 0;
-                          const p2 = currentCam.entry_line?.p2 || [1000, 500];
-                          handleUpdateCurrentCam({
-                            entry_line: {
-                              ...currentCam.entry_line!,
-                              p1: [currentCam.entry_line?.p1?.[0] ?? 200, val],
-                              p2,
-                            },
-                          });
-                        }}
-                        className="w-full px-3 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-xl text-center"
-                        placeholder="Y1"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1">
-                      Point 2 Coordinates [X2, Y2]
-                    </label>
-                    <div className="grid grid-cols-2 gap-2">
-                      <input
-                        type="number"
-                        value={currentCam.entry_line?.p2?.[0] ?? 1000}
-                        onChange={(e) => {
-                          const val = parseInt(e.target.value) || 0;
-                          const p1 = currentCam.entry_line?.p1 || [200, 500];
-                          handleUpdateCurrentCam({
-                            entry_line: {
-                              ...currentCam.entry_line!,
-                              p1,
-                              p2: [val, currentCam.entry_line?.p2?.[1] ?? 500],
-                            },
-                          });
-                        }}
-                        className="w-full px-3 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-xl text-center"
-                        placeholder="X2"
-                      />
-                      <input
-                        type="number"
-                        value={currentCam.entry_line?.p2?.[1] ?? 500}
-                        onChange={(e) => {
-                          const val = parseInt(e.target.value) || 0;
-                          const p1 = currentCam.entry_line?.p1 || [200, 500];
-                          handleUpdateCurrentCam({
-                            entry_line: {
-                              ...currentCam.entry_line!,
-                              p1,
-                              p2: [currentCam.entry_line?.p2?.[0] ?? 1000, val],
-                            },
-                          });
-                        }}
-                        className="w-full px-3 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-xl text-center"
-                        placeholder="Y2"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                {/* Line Presets */}
-                <div className="flex items-center gap-2 pt-1 flex-wrap text-xs">
-                  <span className="text-slate-400 text-[11px]">Preset Positions:</span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleUpdateCurrentCam({
-                        entry_line: {
-                          enabled: true,
-                          p1: [200, 500],
-                          p2: [1000, 500],
-                          direction: 'both',
-                        },
-                      })
-                    }
-                    className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 rounded-lg text-[10px] font-semibold text-slate-700"
-                  >
-                    Horizontal Mid-Floor [200, 500] - [1000, 500]
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleUpdateCurrentCam({
-                        entry_line: {
-                          enabled: true,
-                          p1: [547, 537],
-                          p2: [975, 345],
-                          direction: 'both',
-                        },
-                      })
-                    }
-                    className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 rounded-lg text-[10px] font-semibold text-slate-700"
-                  >
-                    Diagonal Entrance [547, 537] - [975, 345]
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleUpdateCurrentCam({
-                        entry_line: {
-                          enabled: true,
-                          p1: [640, 150],
-                          p2: [640, 680],
-                          direction: 'left_to_right',
-                        },
-                      })
-                    }
-                    className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 rounded-lg text-[10px] font-semibold text-slate-700"
-                  >
-                    Vertical Center [640, 150] - [640, 680]
-                  </button>
-                </div>
-              </div>
-            )}
+              );
+            })}
           </div>
-        </div>
+        </SettingRow>
+      </SectionCard>
 
-        {/* AI Person Detection Model & Resolution */}
-        <div className="p-6 rounded-3xl bg-slate-50/70 border border-slate-200/90 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-slate-200/60 gap-3">
-            <div className="flex items-center gap-2.5">
-              <div className="p-2 rounded-xl bg-indigo-50 text-indigo-600 border border-indigo-100">
-                <Cpu className="w-4 h-4" />
-              </div>
-              <div>
-                <h3 className="font-extrabold text-slate-900 text-sm font-['Outfit']">
-                  AI Person Detection Model
-                </h3>
-                <p className="text-xs text-slate-500">
-                  Restart, after switching the model
-                </p>
-              </div>
-            </div>
+      <SaveBar visible={dirty} saving={saving} onSave={saveAll} onDiscard={() => setConfig(JSON.parse(savedJson))} />
 
-            <div className="flex items-center gap-2">
-              <span className="px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
-                Active Resolution: {config.imgsz || 1024}px
-              </span>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            {/* YOLOv26 Small Option */}
-            <div
-              onClick={() => {
-                handleUpdateGlobal('model', 'models/yolo26s.pt');
-                handleUpdateGlobal('imgsz', 1024);
-              }}
-              className={`p-4 rounded-2xl border-2 transition cursor-pointer flex flex-col justify-between gap-3 ${(config.model || 'models/yolo26s.pt') === 'models/yolo26s.pt'
-                  ? 'bg-blue-50/60 border-blue-600 shadow-xs'
-                  : 'bg-white border-slate-200 hover:border-slate-300'
-                }`}
-            >
-              <div className="flex items-start justify-between">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="font-extrabold text-sm text-slate-900 font-['Outfit']">
-                      YOLOv26 Small (yolo26s)
-                    </span>
-                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
-                      Recommended Default
-                    </span>
-                  </div>
-                  <p className="text-xs text-slate-500 mt-1">
-                    Fast real-time inference (~25-30+ FPS) with optimized lightweight weights (~20.4 MB). Ideal for entrance cameras and standard showroom zones.
-                  </p>
-                </div>
-                <div
-                  className={`w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 mt-0.5 ${(config.model || 'models/yolo26s.pt') === 'models/yolo26s.pt'
-                      ? 'border-blue-600 bg-blue-600'
-                      : 'border-slate-300'
+      {addOpen && (
+        <Modal title="Add camera" description="Connect another CCTV channel to visitor counting." onClose={closeAdd}>
+          <form onSubmit={submitAdd} className="space-y-4">
+            <fieldset>
+              <legend className="mb-1.5 text-[13px] font-medium text-slate-700">Camera type</legend>
+              <div className="grid grid-cols-2 gap-2">
+                {[
+                  { exit: false, title: 'Entrance or floor', body: 'Counts and follows visitors' },
+                  { exit: true, title: 'Exit', body: 'Checks staff out automatically' },
+                ].map((t) => (
+                  <label
+                    key={t.title}
+                    className={`cursor-pointer rounded-lg border p-3 focus-within:ring-2 focus-within:ring-blue-600 ${
+                      addForm.isExit === t.exit ? 'border-blue-600 bg-blue-50/50 ring-1 ring-blue-600' : 'border-slate-200 hover:border-slate-300'
                     }`}
-                >
-                  {(config.model || 'models/yolo26s.pt') === 'models/yolo26s.pt' && (
-                    <span className="w-2 h-2 rounded-full bg-white" />
-                  )}
-                </div>
+                  >
+                    <input
+                      type="radio"
+                      name="camera-type"
+                      className="sr-only"
+                      checked={addForm.isExit === t.exit}
+                      onChange={() => setAddForm({ ...addForm, isExit: t.exit })}
+                    />
+                    <span className="block text-sm font-semibold text-slate-900">{t.title}</span>
+                    <span className="mt-0.5 block text-xs text-slate-500">{t.body}</span>
+                  </label>
+                ))}
               </div>
-
-              <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-[11px] font-medium text-slate-600">
-                <span>Default Resolution: <strong>1024px</strong></span>
-                <span className="text-emerald-700 font-semibold">High FPS / Low Latency</span>
-              </div>
+            </fieldset>
+            <div className="grid grid-cols-[7rem_1fr] gap-3">
+              <Field label="Channel" htmlFor="add-ch">
+                <input
+                  id="add-ch"
+                  autoFocus
+                  value={addForm.channel}
+                  onChange={(e) => setAddForm({ ...addForm, channel: e.target.value })}
+                  placeholder="501"
+                  className={`${inputClass} font-mono`}
+                />
+              </Field>
+              <Field label="Name" htmlFor="add-name">
+                <input
+                  id="add-name"
+                  value={addForm.name}
+                  onChange={(e) => setAddForm({ ...addForm, name: e.target.value })}
+                  placeholder="Service bay"
+                  className={inputClass}
+                />
+              </Field>
             </div>
-
-            {/* YOLOv26 Medium Option */}
-            <div
-              onClick={() => {
-                handleUpdateGlobal('model', 'models/yolo26m.pt');
-                handleUpdateGlobal('imgsz', 1280);
-              }}
-              className={`p-4 rounded-2xl border-2 transition cursor-pointer flex flex-col justify-between gap-3 ${config.model === 'models/yolo26m.pt'
-                  ? 'bg-indigo-50/60 border-indigo-600 shadow-xs'
-                  : 'bg-white border-slate-200 hover:border-slate-300'
-                }`}
-            >
-              <div className="flex items-start justify-between">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="font-extrabold text-sm text-slate-900 font-['Outfit']">
-                      YOLOv26 Medium (yolo26m)
-                    </span>
-                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-100 text-indigo-800">
-                      High Precision
-                    </span>
-                  </div>
-                  <p className="text-xs text-slate-500 mt-1">
-                    Deeper neural network feature extraction (~44.2 MB). Excels at wide display floors, high ceiling mounts, and distant occlusions.
-                  </p>
-                </div>
-                <div
-                  className={`w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 mt-0.5 ${config.model === 'models/yolo26m.pt'
-                      ? 'border-indigo-600 bg-indigo-600'
-                      : 'border-slate-300'
-                    }`}
-                >
-                  {config.model === 'models/yolo26m.pt' && (
-                    <span className="w-2 h-2 rounded-full bg-white" />
-                  )}
-                </div>
-              </div>
-
-              <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-[11px] font-medium text-slate-600">
-                <span>Default Resolution: <strong>1280px (Ultra)</strong></span>
-                <span className="text-indigo-700 font-semibold">Max Distance & Accuracy</span>
-              </div>
+            <Field label="Stream address" htmlFor="add-source" hint="RTSP address, USB camera number (0) or a video file path.">
+              <input
+                id="add-source"
+                value={addForm.source}
+                onChange={(e) => setAddForm({ ...addForm, source: e.target.value })}
+                placeholder="rtsp://user:password@192.168.1.10:554/Streaming/Channels/501"
+                autoComplete="off"
+                className={`${inputClass} font-mono text-[13px]`}
+              />
+            </Field>
+            <Field label="Location (optional)" htmlFor="add-location">
+              <input
+                id="add-location"
+                value={addForm.location}
+                onChange={(e) => setAddForm({ ...addForm, location: e.target.value })}
+                placeholder="Workshop entrance"
+                className={inputClass}
+              />
+            </Field>
+            {addError && <Notice notice={{ tone: 'error', text: addError }} />}
+            <div className="flex justify-end gap-2 border-t border-slate-100 pt-4">
+              <button type="button" onClick={closeAdd} className={btnSecondary}>
+                Cancel
+              </button>
+              <button type="submit" className={btnPrimary}>
+                Add camera
+              </button>
             </div>
-          </div>
-        </div>
-
-        {/* Bottom Save Bar */}
-        <div className="pt-4 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="text-xs text-slate-500 flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-emerald-500" />
-            <span>Changes save directly and take effect automatically across all showroom cameras.</span>
-          </div>
-
-          <button
-            type="button"
-            onClick={handleSaveAll}
-            disabled={isSaving}
-            className="px-6 py-2.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white rounded-xl text-xs font-bold shadow-md shadow-blue-500/20 flex items-center gap-2 transition active:scale-[0.98] disabled:opacity-60 cursor-pointer"
-          >
-            <Save className="w-4 h-4" />
-            <span>{isSaving ? 'Applying Changes...' : 'Save & Sync Camera Settings'}</span>
-          </button>
-        </div>
-      </div>
-
-      {/* ADD NEW CAMERA MODAL */}
-      {isAddModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs animate-fadeIn">
-          <div className="bg-white rounded-3xl p-6 sm:p-7 border border-slate-200 shadow-2xl max-w-md w-full relative">
-            <div className="flex items-center gap-3 mb-5">
-              <div
-                className={`w-10 h-10 rounded-2xl flex items-center justify-center shadow-xs ${newCameraIsExit ? 'bg-amber-50 text-amber-600' : 'bg-blue-50 text-blue-600'
-                  }`}
-              >
-                {newCameraIsExit ? <LogOut className="w-5 h-5" /> : <Video className="w-5 h-5" />}
-              </div>
-              <div>
-                <h3 className="font-extrabold text-slate-900 text-lg font-['Outfit']">
-                  {newCameraIsExit ? 'Add Exit Camera' : 'Add Camera Channel'}
-                </h3>
-                <p className="text-xs text-slate-500">
-                  {newCameraIsExit
-                    ? 'Employees whose faces are detected by this camera will automatically check out'
-                    : 'Connect a new CCTV RTSP or video stream to Edge AI'}
-                </p>
-              </div>
-            </div>
-
-            <form onSubmit={handleAddCameraSubmit} className="space-y-4">
-              <div>
-                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
-                  Channel Identifier (e.g. 101, 501, bay_cam) *
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="101"
-                  value={newChannelNumber}
-                  onChange={(e) => setNewChannelNumber(e.target.value)}
-                  className="w-full px-4 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-blue-600 outline-none font-mono font-bold"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
-                  Camera Display Name *
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="Showroom Camera 101 (Main Glass Entrance)"
-                  value={newCameraName}
-                  onChange={(e) => setNewCameraName(e.target.value)}
-                  className="w-full px-4 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-blue-600 outline-none font-semibold"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
-                  Stream Source (RTSP / USB / Path) *
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="rtsp://username:password@192.168.1.101:554/Streaming/Channels/101"
-                  value={newCameraSource}
-                  onChange={(e) => setNewCameraSource(e.target.value)}
-                  className="w-full px-4 py-2.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-blue-600 outline-none font-medium"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
-                  Showroom Location
-                </label>
-                <input
-                  type="text"
-                  placeholder="Channel 101 (Main Glass Entrance)"
-                  value={newCameraLocation}
-                  onChange={(e) => setNewCameraLocation(e.target.value)}
-                  className="w-full px-4 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-blue-600 outline-none font-medium"
-                />
-              </div>
-
-              <div className="pt-3 flex items-center justify-end gap-3 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsAddModalOpen(false);
-                    setNewCameraIsExit(false);
-                  }}
-                  className="px-4 py-2.5 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-xl transition cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className={`px-5 py-2.5 text-white rounded-xl text-xs font-bold shadow-md flex items-center gap-2 transition active:scale-[0.98] cursor-pointer ${newCameraIsExit
-                      ? 'bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-700 hover:to-orange-700 shadow-amber-500/20'
-                      : 'bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 shadow-blue-500/20'
-                    }`}
-                >
-                  {newCameraIsExit ? <LogOut className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
-                  <span>{newCameraIsExit ? 'Add Exit Camera' : 'Add & Connect Camera'}</span>
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+          </form>
+        </Modal>
       )}
-    </div>
+    </>
   );
 };
-

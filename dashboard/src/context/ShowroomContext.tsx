@@ -1,5 +1,5 @@
 import { useSearchParams } from 'react-router-dom';
-import React, { createContext, useContext, useState, useEffect, useMemo } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useCallback } from 'react';
 import {
   VisitorRecord,
   AttendanceRecord,
@@ -13,7 +13,13 @@ import {
   DurationDistribution,
   PurposeDistribution,
   WaitingTimeConfig,
+  VisitorTaggingConfig,
+  VisitPurposeOption,
+  VisitOutcome,
+  ConversionStats,
+  SalespersonConversion,
 } from '../types';
+import { DEFAULT_TAGGING_CONFIG, normalizeStoreProfiles, isSalesPurpose, isBookingPurpose } from '../data/taggingPresets';
 import {
   INITIAL_VISITORS,
   INITIAL_EMPLOYEES,
@@ -26,26 +32,45 @@ import {
 } from '../data/seedData';
 import { cameraService, DepartmentModel } from '../services/cameraService';
 import { FASTAPI_BASE_URL } from '../config/env';
+import { downloadCsv } from '../utils/csv';
 
 interface ShowroomContextType {
   // Visitors
   visitors: VisitorRecord[];
-  tagVisitor: (visitorId: string, purpose: VisitPurpose, salesperson: string, notes: string) => void;
+  /** staffNotes / outcome: undefined keeps the stored value; '' / null clears it. */
+  tagVisitor: (
+    visitorId: string,
+    purpose: VisitPurpose,
+    salesperson: string,
+    staffNotes?: string,
+    outcome?: VisitOutcome | null,
+  ) => Promise<{ ok: boolean; error?: string }>;
   addNewVisitor: (record: Partial<VisitorRecord>) => void;
   checkoutVisitor: (visitorId: string) => void;
   undoVisitorExit: (visitorId: string) => Promise<boolean>;
   confirmVisitorExit: (visitorId: string) => Promise<boolean>;
   mergeVisitors: (visitorId: string, mergeWithId: string) => Promise<{ ok: boolean; error?: string }>;
   refreshVisitors: () => Promise<void>;
+  /** Widen the fetched visitor history so it starts no later than this IST date (YYYY-MM-DD). */
+  ensureVisitorHistoryFrom: (dateStr?: string | null) => void;
   clearAllVisitors: () => Promise<void>;
 
   // Employees & Attendance
   employees: Employee[];
   attendance: AttendanceRecord[];
   addEmployee: (employee: Employee, attendance?: AttendanceRecord) => void;
+  updateEmployee: (
+    employeeId: string,
+    updates: {
+      name?: string;
+      department?: string;
+      role?: string;
+      isActive?: boolean;
+    }
+  ) => Promise<{ ok: boolean; error?: string }>;
   addEmployeePhotos: (employeeId: string, additionalPhotosCount: number, newAvatarUrl?: string) => void;
   refreshEmployees: () => Promise<void>;
-  markAttendance: (recordId: string, status: AttendanceRecord['status'], checkInTime?: string, checkOutTime?: string) => void;
+  markAttendance: (recordId: string, status: AttendanceRecord['status'], checkInTime?: string, checkOutTime?: string) => Promise<{ ok: boolean; error?: string }>;
   /** checkInIso: owner-entered real entry time (CONFIRM only); omitted -> first sighting time. */
   reviewEntry: (
     recordId: string,
@@ -63,6 +88,11 @@ interface ShowroomContextType {
   updateShowroomSettings: (settings: Partial<ShowroomSettings>) => void;
   waitingConfig: WaitingTimeConfig;
   updateWaitingConfig: (config: Partial<WaitingTimeConfig>) => void;
+  taggingConfig: VisitorTaggingConfig;
+  /** Saves to the backend first; the local copy changes only if that succeeds. */
+  updateTaggingConfig: (config: Partial<VisitorTaggingConfig>) => Promise<{ ok: boolean; error?: string }>;
+  activePurposes: VisitPurposeOption[];
+  purposeColorMap: Record<string, string>;
 
   // Filters & State
   dateFilter: DateFilterOption;
@@ -98,7 +128,11 @@ interface ShowroomContextType {
     longestDurationMinutes: number;
     untaggedCount: number;
     taggedCount: number;
+    conversion: ConversionStats;
+    salespersonConversion: SalespersonConversion[];
     hourlyChartData: HourlyFootfall[];
+    last7HourlyAvg: number[];
+    last7ActiveDays: number;
     durationDistribution: DurationDistribution[];
     purposeDistribution: PurposeDistribution[];
     sectionCounts: { sales: number; accounts: number; [key: string]: number };
@@ -376,7 +410,9 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   // Sync state to LocalStorage safely (stripping oversized base64 to avoid browser QuotaExceededError)
   useEffect(() => {
     try {
-      localStorage.setItem('capermint_visitors', JSON.stringify(visitors));
+      // Only today's rows: the loader discards other days anyway, and history is refetched.
+      const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+      localStorage.setItem('capermint_visitors', JSON.stringify(visitors.filter((v) => !v.date || v.date === todayStr)));
     } catch (e) {
       console.warn('LocalStorage save failed for visitors:', e);
     }
@@ -512,9 +548,16 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     fetchCameraConfig();
   }, []);
 
-  // Determine if store is currently open based on local IST time
+  // Determine if store is currently open based on local IST time and open days
   const isStoreCurrentlyOpen = useMemo(() => {
     const now = new Date();
+    const openDays = Array.isArray(storeHours.openDays)
+      ? storeHours.openDays
+      : storeHours.isOpenSunday !== false
+        ? [0, 1, 2, 3, 4, 5, 6]
+        : [1, 2, 3, 4, 5, 6];
+    if (!openDays.includes(now.getDay())) return false;
+
     const currentHours = now.getHours();
     const currentMinutes = now.getMinutes();
     const currentTimeInMinutes = currentHours * 60 + currentMinutes;
@@ -526,39 +569,79 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const closeTimeInMinutes = closeH * 60 + closeM;
 
     return currentTimeInMinutes >= openTimeInMinutes && currentTimeInMinutes < closeTimeInMinutes;
-  }, [storeHours.openingTime, storeHours.closingTime]);
+  }, [storeHours.openingTime, storeHours.closingTime, storeHours.openDays, storeHours.isOpenSunday]);
 
   // Tag visitor
-  const tagVisitor = (visitorId: string, purpose: VisitPurpose, salesperson: string, notes: string) => {
+  const tagVisitor = async (
+    visitorId: string,
+    purpose: VisitPurpose,
+    salesperson: string,
+    staffNotes?: string,
+    outcome?: VisitOutcome | null,
+  ): Promise<{ ok: boolean; error?: string }> => {
     const target = visitors.find((v) => v.id === visitorId || v.visitorId === visitorId);
     const pidToTag = target?.visitorId || target?.id || visitorId;
+    const isTarget = (v: VisitorRecord) => v.id === visitorId || v.visitorId === visitorId;
 
+    // Optimistic update, rolled back below if the backend rejects the tag
     setVisitors((prev) =>
-      prev.map((v) => {
-        if (v.id === visitorId || v.visitorId === visitorId) {
-          return {
-            ...v,
-            visitPurpose: purpose,
-            assignedSalesperson: salesperson,
-            notes: notes || v.notes,
-            taggingStatus: 'Tagged' as TaggingStatus,
-          };
-        }
-        return v;
-      })
+      prev.map((v) =>
+        isTarget(v)
+          ? {
+              ...v,
+              visitPurpose: purpose,
+              ...(outcome !== undefined ? { visitOutcome: outcome } : {}),
+              assignedSalesperson: salesperson || v.assignedSalesperson,
+              staffNotes: staffNotes !== undefined ? staffNotes.trim() || null : v.staffNotes,
+              taggingStatus: 'Tagged' as TaggingStatus,
+            }
+          : v
+      )
     );
     // Sync with backend API using canonical visitor ID
-    cameraService.tagVisitor(pidToTag, purpose, salesperson, notes).catch((err) => {
-      console.warn('Failed to persist visitor tag to server:', err);
-    });
+    const result = await cameraService.tagVisitor(pidToTag, purpose, salesperson, staffNotes, outcome);
+    if (!result.ok) {
+      console.warn('Failed to persist visitor tag to server:', result.error);
+      if (target) {
+        setVisitors((prev) =>
+          prev.map((v) =>
+            isTarget(v)
+              ? {
+                  ...v,
+                  visitPurpose: target.visitPurpose,
+                  visitOutcome: target.visitOutcome,
+                  assignedSalesperson: target.assignedSalesperson,
+                  staffNotes: target.staffNotes,
+                  taggingStatus: target.taggingStatus,
+                }
+              : v
+          )
+        );
+      }
+      return { ok: false, error: result.error };
+    }
+    return { ok: true };
   };
 
-  // Synchronize live visitors from backend (including AI detected face photos)
-  const refreshVisitors = async () => {
-    try {
-      const data = await cameraService.listVisitors();
-      if (data && Array.isArray(data.visitors)) {
-        const mapped: VisitorRecord[] = data.visitors.map((v: any) => ({
+  // Synchronize visitors from backend (including AI detected face photos) in two date partitions:
+  // today (polled every 2.5 s) and history [visitorHistoryFrom, yesterday] (polled every 60 s).
+  // Both requests are date-bounded, so the backend returns every visitor in range rather than
+  // only the newest 200, which made Yesterday / 7-day / custom-range views silently incomplete.
+  const istDateStr = (offsetDays = 0) => {
+    const d = new Date();
+    if (offsetDays !== 0) d.setDate(d.getDate() + offsetDays);
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(d);
+  };
+  const isTodayPartition = (v: VisitorRecord, todayStr: string) => !v.date || v.date >= todayStr;
+
+  // Default history covers Last 30 Days (today-29) and the 7-day hourly average (today-7).
+  const [visitorHistoryFrom, setVisitorHistoryFrom] = useState<string>(() => istDateStr(-30));
+  const ensureVisitorHistoryFrom = useCallback((dateStr?: string | null) => {
+    if (!dateStr) return;
+    setVisitorHistoryFrom((prev) => (dateStr < prev ? dateStr : prev));
+  }, []);
+
+  const mapBackendVisitor = (v: any): VisitorRecord => ({
           id: v.id,
           visitorId: v.visitorId,
           avatarUrl: v.avatarUrl
@@ -571,9 +654,11 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           lastSeenTime: v.lastSeenTime,
           exitTime: v.exitTime,
           visitPurpose: v.visitPurpose || null,
+          visitOutcome: (v.visitOutcome as VisitOutcome) || null,
           assignedSalesperson: v.assignedSalesperson || null,
           durationMinutes: v.durationMinutes || 1,
           notes: v.notes || '',
+          staffNotes: v.staffNotes || null,
           taggingStatus: (v.taggingStatus as 'Tagged' | 'Untagged') || (v.visitPurpose ? 'Tagged' : 'Untagged'),
           date: v.date,
           genderEstimated: v.genderEstimated || 'Male',
@@ -592,9 +677,29 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 return { ...seg, entryImage: abs(seg.entryImage), exitImage: abs(seg.exitImage) };
               })
             : [],
-        }));
+  });
 
-        setVisitors(mapped);
+  const refreshVisitors = async () => {
+    try {
+      const todayStr = istDateStr(0);
+      const data = await cameraService.listVisitors(undefined, undefined, { from: todayStr });
+      if (data && Array.isArray(data.visitors)) {
+        const mapped = data.visitors.map(mapBackendVisitor);
+        // Replace only today's partition; history rows come from refreshVisitorHistory
+        setVisitors((prev) => [...mapped, ...prev.filter((v) => !isTodayPartition(v, todayStr))]);
+      }
+    } catch (_) {}
+  };
+
+  const refreshVisitorHistory = async (fromStr: string) => {
+    try {
+      const todayStr = istDateStr(0);
+      const yesterdayStr = istDateStr(-1);
+      if (fromStr > yesterdayStr) return;
+      const data = await cameraService.listVisitors(undefined, undefined, { from: fromStr, to: yesterdayStr });
+      if (data && Array.isArray(data.visitors)) {
+        const mapped = data.visitors.map(mapBackendVisitor);
+        setVisitors((prev) => [...prev.filter((v) => isTodayPartition(v, todayStr)), ...mapped]);
       }
     } catch (_) {}
   };
@@ -625,6 +730,19 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return () => clearInterval(visInterval);
   }, []);
 
+  // History changes rarely (tags/merges); refetch when the window widens and once a minute.
+  useEffect(() => {
+    refreshVisitorHistory(visitorHistoryFrom);
+    const histInterval = setInterval(() => refreshVisitorHistory(visitorHistoryFrom), 60000);
+    return () => clearInterval(histInterval);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visitorHistoryFrom]);
+
+  // Analytics custom ranges reaching further back than the default window widen it.
+  useEffect(() => {
+    if (dateFilter === 'custom') ensureVisitorHistoryFrom(customDateRange.start || customDateRange.end);
+  }, [dateFilter, customDateRange.start, customDateRange.end, ensureVisitorHistoryFrom]);
+
   // Add new visitor
   const addNewVisitor = (record: Partial<VisitorRecord>) => {
     const now = new Date();
@@ -638,9 +756,11 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       lastSeenTime: null,
       exitTime: null,
       visitPurpose: record.visitPurpose || null,
+      visitOutcome: record.visitOutcome || null,
       assignedSalesperson: record.assignedSalesperson || null,
       durationMinutes: 1,
-      notes: record.notes || 'Front desk manual walk-in entry',
+      notes: 'Manual walk-in registered at reception',
+      staffNotes: record.staffNotes || null,
       taggingStatus: record.visitPurpose ? 'Tagged' : 'Untagged',
       date: new Date().toISOString().split('T')[0],
       genderEstimated: record.genderEstimated || 'Male',
@@ -655,8 +775,9 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     // Persist to backend database as manual walk-in
     cameraService.createWalkIn({
       visit_purpose: record.visitPurpose || undefined,
+      visit_outcome: record.visitOutcome || undefined,
       assigned_salesperson: record.assignedSalesperson || undefined,
-      notes: record.notes || undefined,
+      notes: record.staffNotes || undefined,
     }).then(() => {
       refreshVisitors();
     }).catch(() => {});
@@ -788,6 +909,71 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     );
   };
 
+  const updateEmployee = async (
+    employeeId: string,
+    updates: {
+      name?: string;
+      department?: string;
+      role?: string;
+      isActive?: boolean;
+    }
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const payload: Record<string, unknown> = {};
+    if (updates.name !== undefined) payload.name = updates.name.trim();
+    if (updates.department !== undefined) payload.department = updates.department.trim();
+    if (updates.role !== undefined) payload.designation = updates.role.trim();
+    if (updates.isActive !== undefined) payload.is_active = updates.isActive;
+
+    try {
+      const res = await fetch(`${FASTAPI_BASE_URL}/api/v1/employees/${encodeURIComponent(employeeId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        return { ok: false, error: body?.detail || `Failed to update employee (${res.status}).` };
+      }
+      const updated = await res.json();
+      const nextName = updated.name ?? updates.name;
+      const nextRole = updated.designation ?? updates.role;
+      const nextDept = updated.department ?? updates.department;
+
+      setEmployees((prev) =>
+        prev.map((e) =>
+          e.id === employeeId
+            ? {
+                ...e,
+                ...(nextName !== undefined ? { name: nextName } : {}),
+                ...(nextRole !== undefined ? { role: nextRole } : {}),
+                ...(nextDept !== undefined ? { department: nextDept } : {}),
+              }
+            : e
+        )
+      );
+
+      setAttendance((prev) =>
+        prev.map((a) =>
+          a.employeeId === employeeId
+            ? {
+                ...a,
+                ...(nextName !== undefined ? { employeeName: nextName } : {}),
+                ...(nextRole !== undefined ? { role: nextRole } : {}),
+                ...(nextDept !== undefined ? { department: nextDept } : {}),
+              }
+            : a
+        )
+      );
+
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Network error updating employee details.',
+      };
+    }
+  };
+
   const refreshEmployees = async () => {
     try {
       const res = await fetch(`${FASTAPI_BASE_URL}/api/v1/employees`);
@@ -822,28 +1008,11 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     status: AttendanceRecord['status'],
     checkInTime?: string,
     checkOutTime?: string
-  ) => {
+  ): Promise<{ ok: boolean; error?: string }> => {
     const target = attendance.find((item) => item.id === recordId);
+    if (!target) return { ok: false, error: 'Attendance record not found.' };
+
     const isCleared = status === 'Absent' || status === 'On Leave';
-
-    setAttendance((prev) =>
-      prev.map((item) => {
-        if (item.id === recordId) {
-          return {
-            ...item,
-            status,
-            checkInTime: isCleared ? null : (checkInTime !== undefined ? checkInTime : item.checkInTime),
-            checkOutTime: isCleared ? null : (checkOutTime !== undefined ? checkOutTime : item.checkOutTime),
-            segments: isCleared ? [] : item.segments,
-            workHours: isCleared ? 0 : item.workHours,
-            method: 'Manual Override',
-          };
-        }
-        return item;
-      })
-    );
-
-    if (!target) return;
 
     const toIsoForDate = (dateStr: string, timeStr?: string): string | null => {
       if (!timeStr || !timeStr.trim()) return null;
@@ -854,10 +1023,20 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const meridiem = match[3]?.toUpperCase();
       if (meridiem === 'PM' && hours < 12) hours += 12;
       if (meridiem === 'AM' && hours === 12) hours = 0;
+      if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return null;
       const [y, m, d] = dateStr.split('-').map((n) => parseInt(n, 10));
       if (!y || !m || !d) return null;
       return new Date(y, m - 1, d, hours, minutes, 0).toISOString();
     };
+
+    const firstCheckInIso = isCleared ? null : toIsoForDate(target.date, checkInTime);
+    if (!isCleared && checkInTime && checkInTime.trim() && !firstCheckInIso) {
+      return { ok: false, error: 'Invalid check-in time format.' };
+    }
+    const lastCheckOutIso = isCleared ? null : toIsoForDate(target.date, checkOutTime);
+    if (!isCleared && checkOutTime && checkOutTime.trim() && !lastCheckOutIso) {
+      return { ok: false, error: 'Invalid check-out time format.' };
+    }
 
     const backendStatus =
       status === 'Present'
@@ -869,19 +1048,76 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         : 'ABSENT';
 
     try {
-      await fetch(`${FASTAPI_BASE_URL}/api/v1/attendance/override`, {
+      const res = await fetch(`${FASTAPI_BASE_URL}/api/v1/attendance/override`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           employee_id: target.employeeId,
           date: target.date,
           status: backendStatus,
-          first_check_in: isCleared ? null : toIsoForDate(target.date, checkInTime),
-          last_check_out: isCleared ? null : toIsoForDate(target.date, checkOutTime),
+          first_check_in: firstCheckInIso,
+          last_check_out: lastCheckOutIso,
         }),
       });
+      if (!res.ok) {
+        let detail = `Override failed (${res.status}).`;
+        try {
+          const body = await res.json();
+          if (typeof body?.detail === 'string') detail = body.detail;
+        } catch {
+          /* non-JSON error body */
+        }
+        console.warn('Backend attendance override failed:', res.status, detail);
+        return { ok: false, error: detail };
+      }
+      const r = await res.json();
+      const fmt = (iso?: string | null) =>
+        iso ? new Date(iso).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true }) : null;
+      const img = (u?: string | null) =>
+        u ? (u.startsWith('http') || u.startsWith('data:') ? u : `${FASTAPI_BASE_URL}${u}`) : null;
+      // Use the server's photos and segments: an edited or cleared check-out drops the camera's
+      // check-out photo, so the old one must not linger in local state.
+      const freshSegments = Array.isArray(r.segments)
+        ? r.segments.map((s: any) => ({
+            checkIn: fmt(s.check_in),
+            checkOut: fmt(s.check_out),
+            checkInImageUrl: img(s.check_in_image_url),
+            checkOutImageUrl: img(s.check_out_image_url),
+          }))
+        : [];
+      setAttendance((prev) =>
+        prev.map((item) =>
+          item.id === recordId
+            ? {
+                ...item,
+                status:
+                  r.status === 'PRESENT'
+                    ? 'Present'
+                    : r.status === 'LATE'
+                    ? 'Late'
+                    : r.status === 'HALF_DAY'
+                    ? 'Present'
+                    : r.status === 'ON_LEAVE'
+                    ? 'On Leave'
+                    : r.status === 'ENTRY_NOT_CAPTURED'
+                    ? 'Entry Not Captured'
+                    : 'Absent',
+                checkInTime: fmt(r.first_check_in),
+                checkOutTime: fmt(r.last_check_out),
+                checkInImageUrl: img(r.check_in_image_url),
+                checkOutImageUrl: r.last_check_out ? img(r.check_out_image_url) : null,
+                segments: isCleared ? [] : freshSegments,
+                lateMinutes: r.late_minutes ?? 0,
+                workHours: r.total_work_hours || 0,
+                method: r.entry_review === 'CONFIRMED' ? 'Owner-confirmed sighting' : 'Manual Override',
+              }
+            : item
+        )
+      );
+      return { ok: true };
     } catch (err) {
       console.warn('Backend attendance override failed:', err);
+      return { ok: false, error: 'Backend not reachable.' };
     }
   };
 
@@ -963,9 +1199,17 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setAttendance((prev) =>
       prev.map((item) => {
         if (item.employeeId === employeeId) {
+          // A manual checkout has no photo: never keep an earlier camera checkout's photo.
+          const segs = item.segments ? [...item.segments] : [];
+          const last = segs[segs.length - 1];
+          if (last && last.checkIn && !last.checkOut) {
+            segs[segs.length - 1] = { ...last, checkOut: timeStr, checkOutImageUrl: null };
+          }
           return {
             ...item,
             checkOutTime: timeStr,
+            checkOutImageUrl: null,
+            segments: segs,
             method: 'Manual Override',
           };
         }
@@ -1043,6 +1287,75 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       };
     });
   };
+
+  const taggingConfig: VisitorTaggingConfig = useMemo(() => {
+    const saved = showroomSettings.taggingConfig;
+    if (!saved) return DEFAULT_TAGGING_CONFIG;
+    const purposes =
+      Array.isArray(saved.purposes) && saved.purposes.length > 0 ? saved.purposes : DEFAULT_TAGGING_CONFIG.purposes;
+    const presetId = saved.presetId || DEFAULT_TAGGING_CONFIG.presetId;
+    return {
+      presetId,
+      storeProfiles: normalizeStoreProfiles(saved.storeProfiles, presetId, purposes),
+      purposes,
+      staffFieldLabel: saved.staffFieldLabel || DEFAULT_TAGGING_CONFIG.staffFieldLabel,
+      notesFieldLabel: saved.notesFieldLabel || DEFAULT_TAGGING_CONFIG.notesFieldLabel,
+      notesPlaceholder: saved.notesPlaceholder || DEFAULT_TAGGING_CONFIG.notesPlaceholder,
+      requireManualPurpose: saved.requireManualPurpose ?? DEFAULT_TAGGING_CONFIG.requireManualPurpose,
+    };
+  }, [showroomSettings.taggingConfig]);
+
+  const applyTaggingConfigLocally = (config: VisitorTaggingConfig) => {
+    setShowroomSettings((prev) =>
+      JSON.stringify(prev.taggingConfig) === JSON.stringify(config) ? prev : { ...prev, taggingConfig: config }
+    );
+  };
+
+  // The backend copy (tagging_config.json) is shared by every dashboard browser; localStorage only
+  // caches it. Adopt the backend's value on load and every minute; if it was never saved there,
+  // push the config saved in this browser (same approach as showroom hours).
+  useEffect(() => {
+    let cancelled = false;
+    const sync = async (pushIfMissing: boolean) => {
+      const remote = await cameraService.getTaggingConfig();
+      if (cancelled) return;
+      if (remote) {
+        applyTaggingConfigLocally(remote);
+      } else if (pushIfMissing && showroomSettings.taggingConfig) {
+        await cameraService.saveTaggingConfig(showroomSettings.taggingConfig);
+      }
+    };
+    sync(true);
+    const interval = setInterval(() => sync(false), 60000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const updateTaggingConfig = async (
+    config: Partial<VisitorTaggingConfig>,
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const next: VisitorTaggingConfig = { ...taggingConfig, ...config };
+    const result = await cameraService.saveTaggingConfig(next);
+    if (!result.ok) return { ok: false, error: result.error };
+    applyTaggingConfigLocally(next);
+    return { ok: true };
+  };
+
+  const activePurposes = useMemo(
+    () => taggingConfig.purposes.filter((p) => p.isActive),
+    [taggingConfig.purposes],
+  );
+
+  const purposeColorMap = useMemo(() => {
+    const map: Record<string, string> = { ...PURPOSE_COLORS };
+    for (const p of taggingConfig.purposes) {
+      map[p.label] = p.color;
+    }
+    return map;
+  }, [taggingConfig.purposes]);
 
   const toggleLiveSimulation = () => {
     setIsLiveSimulationActive((prev) => !prev);
@@ -1206,6 +1519,40 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     // Total visitors
     const totalVisitors = activeVisitors.length;
 
+    // Walk-in to booking conversion. Only sales-purpose visits are prospects (service, spares and
+    // deliveries are not); a booking is the Booked outcome, or a booking-type purpose tagged before
+    // outcomes existed.
+    const purposeByLabel = new Map(taggingConfig.purposes.map((p) => [p.label, p]));
+    const isSalesVisit = (v: VisitorRecord) =>
+      !!v.visitPurpose && isSalesPurpose(purposeByLabel.get(v.visitPurpose) ?? { label: v.visitPurpose });
+    const outcomeOf = (v: VisitorRecord): VisitOutcome | null =>
+      v.visitOutcome ?? (isBookingPurpose(v.visitPurpose) ? 'Booked' : null);
+    const pct = (num: number, den: number) => (den > 0 ? Math.round((num / den) * 100) : 0);
+
+    const salesVisits = activeVisitors.filter(isSalesVisit);
+    const bookedVisits = salesVisits.filter((v) => outcomeOf(v) === 'Booked');
+    const conversion: ConversionStats = {
+      salesVisitors: salesVisits.length,
+      booked: bookedVisits.length,
+      followUp: salesVisits.filter((v) => outcomeOf(v) === 'Follow-up').length,
+      notInterested: salesVisits.filter((v) => outcomeOf(v) === 'Not interested').length,
+      outcomeMissing: salesVisits.filter((v) => outcomeOf(v) === null).length,
+      conversionPct: pct(bookedVisits.length, salesVisits.length),
+      taggingCoveragePct: pct(activeVisitors.filter((v) => !!v.visitPurpose).length, totalVisitors),
+    };
+
+    const bySalesperson = new Map<string, { handled: number; booked: number }>();
+    salesVisits.forEach((v) => {
+      const name = v.assignedSalesperson || 'Unassigned';
+      const row = bySalesperson.get(name) ?? { handled: 0, booked: 0 };
+      row.handled += 1;
+      if (outcomeOf(v) === 'Booked') row.booked += 1;
+      bySalesperson.set(name, row);
+    });
+    const salespersonConversion: SalespersonConversion[] = [...bySalesperson.entries()]
+      .map(([name, r]) => ({ name, handled: r.handled, booked: r.booked, conversionPct: pct(r.booked, r.handled) }))
+      .sort((a, b) => b.booked - a.booked || b.conversionPct - a.conversionPct || b.handled - a.handled);
+
     // Real yesterday count & comparison
     const yesterdayVisitors = visitors.filter((v) => v.date === yesterdayStr).length;
     let comparisonYesterdayPct = 0;
@@ -1238,6 +1585,7 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       { hour: '05:00 - 06:00 PM', startH: 17, endH: 18 },
       { hour: '06:00 - 07:00 PM', startH: 18, endH: 19 },
       { hour: '07:00 - 08:00 PM', startH: 19, endH: 20 },
+      { hour: '08:00 - 09:00 PM', startH: 20, endH: 21 },
     ];
 
     const hourlyChartData: HourlyFootfall[] = BASE_HOURLY_SLOTS.map((s) => ({
@@ -1245,30 +1593,52 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       visitors: 0,
       testRides: 0,
       deliveries: 0,
+      salesVisitors: 0,
+      booked: 0,
     }));
 
+    const getSlotIndexForTime = (firstSeenTime?: string | null): number => {
+      if (!firstSeenTime) return -1;
+      const match = firstSeenTime.match(/(\d+):(\d+)\s*(AM|PM)?/i);
+      if (!match) return -1;
+      let hour24 = parseInt(match[1], 10);
+      const ampm = match[3]?.toUpperCase();
+      if (ampm === 'PM' && hour24 < 12) hour24 += 12;
+      if (ampm === 'AM' && hour24 === 12) hour24 = 0;
+      const slotIdx = BASE_HOURLY_SLOTS.findIndex((s) => hour24 >= s.startH && hour24 < s.endH);
+      return slotIdx !== -1 ? slotIdx : (hour24 < 9 ? 0 : BASE_HOURLY_SLOTS.length - 1);
+    };
+
     activeVisitors.forEach((v) => {
-      if (!v.firstSeenTime) return;
-      let hour24 = -1;
-      const match = v.firstSeenTime.match(/(\d+):(\d+)\s*(AM|PM)?/i);
-      if (match) {
-        let h = parseInt(match[1], 10);
-        const ampm = match[3]?.toUpperCase();
-        if (ampm === 'PM' && h < 12) h += 12;
-        if (ampm === 'AM' && h === 12) h = 0;
-        hour24 = h;
-      }
-      if (hour24 >= 0) {
-        const slotIdx = BASE_HOURLY_SLOTS.findIndex((s) => hour24 >= s.startH && hour24 < s.endH);
-        const targetIdx = slotIdx !== -1 ? slotIdx : (hour24 < 9 ? 0 : BASE_HOURLY_SLOTS.length - 1);
+      const targetIdx = getSlotIndexForTime(v.firstSeenTime);
+      if (targetIdx >= 0) {
         hourlyChartData[targetIdx].visitors += 1;
         if (v.visitPurpose === 'Test Ride') {
           hourlyChartData[targetIdx].testRides += 1;
         } else if (v.visitPurpose === 'Vehicle Delivery') {
           hourlyChartData[targetIdx].deliveries += 1;
         }
+        if (isSalesVisit(v)) {
+          hourlyChartData[targetIdx].salesVisitors += 1;
+          if (outcomeOf(v) === 'Booked') hourlyChartData[targetIdx].booked += 1;
+        }
       }
     });
+
+    // Last 7 days hourly average (excluding today, divided by active days in the past 7 days)
+    const sevenDaysAgoObj = new Date();
+    sevenDaysAgoObj.setDate(sevenDaysAgoObj.getDate() - 7);
+    const sevenDaysAgoStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(sevenDaysAgoObj);
+    const past7Visitors = visitors.filter((v) => !!v.date && v.date >= sevenDaysAgoStr && v.date < todayStr);
+    const last7ActiveDays = new Set(past7Visitors.map((v) => v.date)).size;
+    const past7HourlyCounts = new Array(BASE_HOURLY_SLOTS.length).fill(0);
+    past7Visitors.forEach((v) => {
+      const targetIdx = getSlotIndexForTime(v.firstSeenTime);
+      if (targetIdx >= 0) past7HourlyCounts[targetIdx] += 1;
+    });
+    const last7HourlyAvg = past7HourlyCounts.map((count) =>
+      last7ActiveDays > 0 ? Math.round((count / last7ActiveDays) * 10) / 10 : 0
+    );
 
     let busiestHour = 'N/A';
     let busiestHourCount = 0;
@@ -1282,7 +1652,7 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     const morningTraffic = hourlyChartData.slice(0, 4).reduce((sum, s) => sum + s.visitors, 0);
     const afternoonTraffic = hourlyChartData.slice(4, 8).reduce((sum, s) => sum + s.visitors, 0);
-    const eveningTraffic = hourlyChartData.slice(8, 11).reduce((sum, s) => sum + s.visitors, 0);
+    const eveningTraffic = hourlyChartData.slice(8).reduce((sum, s) => sum + s.visitors, 0);
 
     // Duration calculation for completed visits
     const finishedVisits = activeVisitors.filter((v) => v.exitTime !== null && v.durationMinutes > 0);
@@ -1318,37 +1688,48 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       else bucketCounts['60+ mins']++;
     });
 
+    // Conversion per duration bucket (finished sales visits only)
+    const bucketOf = (m: number) =>
+      m < 10 ? 0 : m <= 20 ? 1 : m <= 40 ? 2 : m <= 60 ? 3 : 4;
+    const bucketSales = [0, 0, 0, 0, 0];
+    const bucketBooked = [0, 0, 0, 0, 0];
+    finishedVisits.filter(isSalesVisit).forEach((v) => {
+      const b = bucketOf(v.durationMinutes);
+      bucketSales[b] += 1;
+      if (outcomeOf(v) === 'Booked') bucketBooked[b] += 1;
+    });
+
     const totalFinished = finishedVisits.length;
     const durationDistribution: DurationDistribution[] = [
       {
         range: '< 10 mins (Quick inquiry)',
         count: bucketCounts['< 10 mins'],
         percentage: totalFinished > 0 ? Math.round((bucketCounts['< 10 mins'] / totalFinished) * 100) : 0,
-        avgConversion: 0,
+        avgConversion: pct(bucketBooked[0], bucketSales[0]),
       },
       {
         range: '10 - 20 mins (Product look)',
         count: bucketCounts['10 - 20 mins'],
         percentage: totalFinished > 0 ? Math.round((bucketCounts['10 - 20 mins'] / totalFinished) * 100) : 0,
-        avgConversion: 0,
+        avgConversion: pct(bucketBooked[1], bucketSales[1]),
       },
       {
         range: '20 - 40 mins (Discussion/Demo)',
         count: bucketCounts['20 - 40 mins'],
         percentage: totalFinished > 0 ? Math.round((bucketCounts['20 - 40 mins'] / totalFinished) * 100) : 0,
-        avgConversion: 0,
+        avgConversion: pct(bucketBooked[2], bucketSales[2]),
       },
       {
         range: '40 - 60 mins (Test ride/Finance)',
         count: bucketCounts['40 - 60 mins'],
         percentage: totalFinished > 0 ? Math.round((bucketCounts['40 - 60 mins'] / totalFinished) * 100) : 0,
-        avgConversion: 0,
+        avgConversion: pct(bucketBooked[3], bucketSales[3]),
       },
       {
         range: '60+ mins (Booking/Delivery)',
         count: bucketCounts['60+ mins'],
         percentage: totalFinished > 0 ? Math.round((bucketCounts['60+ mins'] / totalFinished) * 100) : 0,
-        avgConversion: 0,
+        avgConversion: pct(bucketBooked[4], bucketSales[4]),
       },
     ];
 
@@ -1357,16 +1738,10 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const untaggedCount = activeVisitors.filter((v) => !v.visitPurpose).length;
     const taggedCount = taggedVisits.length;
 
-    const purposeCounts: Record<VisitPurpose, number> = {
-      'Test Ride': 0,
-      'Vehicle Enquiry': 0,
-      Booking: 0,
-      Service: 0,
-      'Vehicle Delivery': 0,
-      'Spare Parts': 0,
-      'General Enquiry': 0,
-      Other: 0,
-    };
+    const purposeCounts: Record<string, number> = {};
+    for (const p of taggingConfig.purposes) {
+      purposeCounts[p.label] = 0;
+    }
 
     taggedVisits.forEach((v) => {
       if (v.visitPurpose) {
@@ -1374,13 +1749,13 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
     });
 
-    const purposeDistribution: PurposeDistribution[] = (Object.keys(purposeCounts) as VisitPurpose[]).map((p) => {
+    const purposeDistribution: PurposeDistribution[] = Object.keys(purposeCounts).map((p) => {
       const count = purposeCounts[p];
       return {
         purpose: p,
         count,
         percentage: totalVisitors > 0 ? Math.round((count / totalVisitors) * 100) : 0,
-        color: PURPOSE_COLORS[p] || '#94a3b8',
+        color: purposeColorMap[p] || '#94a3b8',
       };
     });
 
@@ -1439,7 +1814,11 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       longestDurationMinutes,
       untaggedCount,
       taggedCount,
+      conversion,
+      salespersonConversion,
       hourlyChartData,
+      last7HourlyAvg,
+      last7ActiveDays,
       durationDistribution,
       purposeDistribution,
       sectionCounts,
@@ -1454,7 +1833,7 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       slaCompliancePct,
       currentlyWaitingVisitors,
     };
-  }, [visitors, attendance, sectionCounts, sectionOccupancy, dateFilter, customDateRange, waitingConfig, lastSyncedFootfall]);
+  }, [visitors, attendance, sectionCounts, sectionOccupancy, dateFilter, customDateRange, waitingConfig, lastSyncedFootfall, taggingConfig.purposes, purposeColorMap]);
 
   // Export functions
   const exportVisitorsCSV = () => {
@@ -1465,13 +1844,15 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       'Last Seen Time',
       'Exit Time',
       'Visit Purpose',
+      'Outcome',
       'Assigned Salesperson',
       'Duration (Mins)',
       'Wait Time',
       'Waiting SLA Status',
       'Tagging Status',
       'Zone',
-      'Notes',
+      'Staff Notes',
+      'System Notes',
     ];
 
     const rows = visitors.map((v) => [
@@ -1481,24 +1862,18 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       v.lastSeenTime || 'In Showroom',
       v.exitTime || 'Active',
       v.visitPurpose || 'Untagged',
+      v.visitOutcome || (isBookingPurpose(v.visitPurpose) ? 'Booked' : ''),
       v.assignedSalesperson || 'Unassigned',
       v.durationMinutes,
       v.waitingFormatted || `${v.waitingSeconds || 0}s`,
       v.waitingBreach ? 'SLA Breach (>15m)' : v.isWaiting ? 'Currently Waiting' : 'Attended',
       v.taggingStatus,
       v.zoneEntered || 'Showroom Floor',
-      `"${(v.notes || '').replace(/"/g, '""')}"`,
+      v.staffNotes || '',
+      v.notes || '',
     ]);
 
-    const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((e) => e.join(','))].join('\n');
-
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `Showroom_Visitors_Report_${new Date().toISOString().split('T')[0]}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    downloadCsv(`Showroom_Visitors_Report_${new Date().toISOString().split('T')[0]}.csv`, headers, rows);
   };
 
   const exportAttendanceCSV = () => {
@@ -1517,9 +1892,9 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     const rows = attendance.map((a) => [
       a.employeeId,
-      `"${a.employeeName}"`,
-      `"${a.role}"`,
-      `"${a.department}"`,
+      a.employeeName,
+      a.role,
+      a.department,
       a.date,
       a.checkInTime || 'N/A',
       a.checkOutTime || 'On Duty',
@@ -1528,15 +1903,7 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       a.method,
     ]);
 
-    const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((e) => e.join(','))].join('\n');
-
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `Showroom_Attendance_Report_${new Date().toISOString().split('T')[0]}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    downloadCsv(`Showroom_Attendance_Report_${new Date().toISOString().split('T')[0]}.csv`, headers, rows);
   };
 
   return (
@@ -1550,10 +1917,12 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         confirmVisitorExit,
         mergeVisitors,
         refreshVisitors,
+        ensureVisitorHistoryFrom,
         clearAllVisitors,
         employees,
         attendance,
         addEmployee,
+        updateEmployee,
         addEmployeePhotos,
         refreshEmployees,
         markAttendance,
@@ -1567,6 +1936,10 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         updateShowroomSettings,
         waitingConfig,
         updateWaitingConfig,
+        taggingConfig,
+        updateTaggingConfig,
+        activePurposes,
+        purposeColorMap,
         dateFilter,
         setDateFilter,
         customDateRange,

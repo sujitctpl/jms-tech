@@ -45,6 +45,11 @@ class EmployeeRecognitionManager:
 
         # Temporary tracker_id -> confirmed employee_id mapping
         self.track_to_employee: Dict[str, str] = {}
+        # Tracks whose employee_id came from an actual face match (not just position continuity).
+        # Only these may produce attendance punches.
+        self.face_verified_tracks: Set[str] = set()
+        # Consecutive reliable faces on a track that matched no employee (resets on a match)
+        self.track_face_rejects: Dict[str, int] = {}
         # Multi-frame voting buffer: tracker_id -> list of (emp_id, score, weight) recent observations
         self.track_votes: Dict[str, List[Tuple[str, float, float]]] = {}
         # Multi-attempt counter per track
@@ -96,9 +101,39 @@ class EmployeeRecognitionManager:
         # Clear any active track mapping
         for tid, e_id in list(self.track_to_employee.items()):
             if e_id == eid:
-                del self.track_to_employee[tid]
+                self.release_track(tid)
         self.active_detected_employees.discard(eid)
         return removed
+
+    def assign_track(self, tracker_id: str, employee_id: str, face_verified: bool = False) -> None:
+        """Maps a track to an employee (one physical body per employee: other tracks lose it).
+        face_verified=False is for position-continuity guesses, which must never punch attendance."""
+        tid = str(tracker_id)
+        for other_tid, other_eid in list(self.track_to_employee.items()):
+            if other_eid == employee_id and other_tid != tid:
+                self.release_track(other_tid)
+        self.track_to_employee[tid] = employee_id
+        if face_verified:
+            self.face_verified_tracks.add(tid)
+            self.track_face_rejects.pop(tid, None)
+        else:
+            self.face_verified_tracks.discard(tid)
+
+    def release_track(self, tracker_id: str) -> None:
+        """Drops a track's employee mapping (and its face verification)."""
+        tid = str(tracker_id)
+        self.track_to_employee.pop(tid, None)
+        self.face_verified_tracks.discard(tid)
+        self.track_votes.pop(tid, None)
+
+    def is_track_face_verified(self, tracker_id: str) -> bool:
+        """True only when the track's employee mapping came from a face match."""
+        tid = str(tracker_id)
+        return tid in self.face_verified_tracks and tid in self.track_to_employee
+
+    def face_rejected(self, tracker_id: str, min_rejects: int = 2) -> bool:
+        """True when this track has shown reliable faces that matched no employee."""
+        return self.track_face_rejects.get(str(tracker_id), 0) >= min_rejects
 
     def is_track_employee(self, tracker_id: str) -> bool:
         """Returns True if the temporary track has been identified as a showroom employee."""
@@ -125,8 +160,9 @@ class EmployeeRecognitionManager:
         track_id = str(tracker_id)
         tid = track_id
 
-        # 1. If this track is already confirmed as an employee, return cached match
-        if tid in self.track_to_employee:
+        # 1. If this track is already face-confirmed as an employee, return cached match.
+        #    (A position-only mapping is still evaluated, so a face can confirm or reject it.)
+        if tid in self.track_to_employee and tid in self.face_verified_tracks:
             return self.track_to_employee[tid], 1.0
 
         # Increment attempts counter
@@ -238,11 +274,11 @@ class EmployeeRecognitionManager:
         similarity = float(best_score)
 
         if best_emp_id is not None:
+            self.track_face_rejects.pop(tid, None)
             # Enforce single active physical body: seamlessly transfer employee mapping to the newest active track
             for existing_tid, existing_eid in list(self.track_to_employee.items()):
                 if existing_eid == best_emp_id and existing_tid != tid:
-                    del self.track_to_employee[existing_tid]
-                    self.track_votes.pop(existing_tid, None)
+                    self.release_track(existing_tid)
 
             # Multi-Frame Temporal Confirmation (Quality-Weighted Voting Buffer)
             quality_weight = float(
@@ -297,12 +333,14 @@ class EmployeeRecognitionManager:
                 similarity = best_score
 
             # Verified Employee Recognition!
-            self.track_to_employee[tid] = best_emp_id
+            self.assign_track(tid, best_emp_id, face_verified=True)
             self.active_detected_employees.add(best_emp_id)
             final_status = "CONFIRMED_MATCH"
             _log_attempt(final_status)
             return best_emp_id, best_score
 
+        # A reliable face that matches no employee: evidence against a position-only staff label.
+        self.track_face_rejects[tid] = self.track_face_rejects.get(tid, 0) + 1
         final_status = "NO_MATCH_BELOW_THRESHOLD"
         _log_attempt(final_status)
         return None
@@ -313,6 +351,8 @@ class EmployeeRecognitionManager:
         tid = str(tracker_id)
         self.track_votes.pop(tid, None)
         self.track_attempts.pop(tid, None)
+        self.track_face_rejects.pop(tid, None)
+        self.face_verified_tracks.discard(tid)
         emp_id = self.track_to_employee.pop(tid, None)
         if emp_id:
             self._recently_lost_employees[emp_id] = time.time()

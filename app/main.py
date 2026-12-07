@@ -5,7 +5,7 @@ from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from app.api.routes import HEALTH
-from app.api.v1 import analytics, cameras, employees, identity, departments, visitors
+from app.api.v1 import analytics, cameras, employees, identity, departments, settings as settings_api, visitors
 from app.core.config import settings
 from app.core.logging import logger, setup_logging
 from app.db.base import Base
@@ -127,6 +127,7 @@ app.include_router(identity.router)
 app.include_router(employees.router)
 app.include_router(departments.router)
 app.include_router(visitors.router)
+app.include_router(settings_api.router)
 
 
 @app.exception_handler(Exception)

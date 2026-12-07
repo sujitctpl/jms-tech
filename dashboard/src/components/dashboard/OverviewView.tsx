@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useShowroom } from '../../context/ShowroomContext';
 import { useAuth } from '../../context/AuthContext';
 import type { DateFilterOption } from '../../types';
@@ -29,6 +29,7 @@ import {
   ShieldCheck,
   PlusCircle,
   User,
+  MapPin,
 } from 'lucide-react';
 import { ActiveTab } from '../layout/Sidebar';
 import { VisitorRecord } from '../../types';
@@ -166,17 +167,50 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const [durationPeriod, setDurationPeriod] = useState<'today' | 'prev_week' | 'prev_month'>('today');
 
   const selectedHourData = metrics.hourlyChartData[selectedHourIndex] || metrics.hourlyChartData[8];
-  const maxHourlyVisitors = Math.max(...metrics.hourlyChartData.map((d) => d.visitors), 1);
+  const maxHourlyVisitors = useMemo(
+    () => Math.max(...metrics.hourlyChartData.map((d) => d.visitors), 1),
+    [metrics.hourlyChartData],
+  );
+
+  const { visitorsInsideCount, visitorsDepartedCount, recentVisitors } = useMemo(() => {
+    let inside = 0;
+    let departed = 0;
+    for (const v of visitors) {
+      if (v.exitTime) departed++;
+      else inside++;
+    }
+    return {
+      visitorsInsideCount: inside,
+      visitorsDepartedCount: departed,
+      recentVisitors: visitors.slice(0, 6),
+    };
+  }, [visitors]);
+
+  const activeSectionKeys = useMemo(() => {
+    const allTelemetryKeys = Array.from(
+      new Set([
+        ...Object.keys(metrics.sectionCounts || {}),
+        ...Object.keys(metrics.sectionOccupancy || {}),
+      ]),
+    ).filter(Boolean);
+    const activeConfiguredDepts = (departments || []).filter((d) => d.is_active !== false);
+    const activeDeptIds = activeConfiguredDepts.map((d) => d.id);
+    return activeDeptIds.length > 0
+      ? activeDeptIds
+      : allTelemetryKeys.length > 0
+      ? allTelemetryKeys
+      : ['sales', 'accounts'];
+  }, [departments, metrics.sectionCounts, metrics.sectionOccupancy]);
 
   // Period-based average time metrics
-  const durationStats = {
+  const durationStats = useMemo(() => ({
     today: {
       avg: metrics.avgDurationMinutes,
       median: metrics.medianDurationMinutes,
       delta: '0.0%',
       isPositive: true,
       comparisonText: 'Live real-time showroom average',
-      finishedVisits: visitors.filter((v) => v.exitTime).length,
+      finishedVisits: visitorsDepartedCount,
       longest: metrics.longestDurationMinutes,
       shortest: metrics.shortestDurationMinutes,
       statusText: metrics.totalVisitors > 0 ? 'Live customer engagement tracking' : "Awaiting today's showroom entries",
@@ -203,197 +237,192 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       shortest: 0,
       statusText: 'No historical month records logged yet',
     },
-  }[durationPeriod];
+  }[durationPeriod]), [durationPeriod, metrics.avgDurationMinutes, metrics.medianDurationMinutes, metrics.longestDurationMinutes, metrics.shortestDurationMinutes, metrics.totalVisitors, visitorsDepartedCount]);
 
   return (
-    <div className="space-y-6 pb-12">
-      {/* Top Welcome Banner (Clean, Executive Enterprise Styling) */}
-      <div className="bg-slate-900 rounded-3xl p-6 sm:p-7 text-white shadow-md border border-slate-700/80 relative overflow-hidden">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-5 relative z-10">
-          <div>
-            <div className="flex items-center gap-2 mb-2">
-              <span className="px-3 py-1 rounded-full text-[11px] font-bold bg-slate-800 text-slate-200 border border-slate-700 flex items-center gap-2 shadow-2xs">
-                <span className="w-2 h-2 rounded-full bg-blue-500 animate-pulse" />
-                Capermint Showroom Operations Console
-              </span>
-              <span className="text-xs text-slate-400 font-medium">• Administrator Console</span>
-            </div>
-            <h1 className="text-2xl sm:text-3xl font-extrabold font-['Outfit'] tracking-tight text-white">
-              Today&apos;s Showroom Footfall & Activity
+    <div className="space-y-5 pb-12">
+      {/* Sticky Page Header */}
+      <div className="page-header flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="text-xl sm:text-2xl font-bold font-['Outfit'] tracking-tight text-slate-900">
+              Showroom Overview
             </h1>
-            <p className="text-xs sm:text-sm text-slate-300 mt-1 max-w-2xl leading-relaxed">
-              Real-time monitoring of customer footfall, floor attendance, peak visiting hours, dwell duration, and visit intents for{' '}
-              <strong className="text-white font-semibold">Capermint Showroom</strong>.
-            </p>
+            <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200/80 flex items-center gap-1.5">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+              Capermint Showroom
+            </span>
           </div>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Live footfall, floor service SLA, staff attendance, peak hours, and visit purpose breakdown.
+          </p>
+        </div>
 
-          <div className="flex items-center gap-3 shrink-0 self-start md:self-center">
-            <button
-              onClick={() => onNavigateTab('reports')}
-              className="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-semibold border border-slate-700 hover:border-slate-600 shadow-xs transition-all active:scale-[0.98]"
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 bg-white border border-slate-200 rounded-xl px-2.5 py-1.5 shadow-2xs">
+            <Calendar className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+            <select
+              value={dateFilter}
+              onChange={(e) => setDateFilter(e.target.value as DateFilterOption)}
+              className="text-xs font-semibold text-slate-700 bg-transparent outline-none cursor-pointer"
+              aria-label="Analytics period"
             >
-              Export CSV Reports
-            </button>
-            <button
-              onClick={onOpenQuickAdd}
-              className="px-4 py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-semibold border border-blue-500 shadow-md shadow-blue-600/20 transition-all flex items-center gap-2 active:scale-[0.98]"
-            >
-              <PlusCircle className="w-4 h-4 text-white" />
-              <span>Log Walk-in</span>
-            </button>
+              <option value="today">Today</option>
+              <option value="yesterday">Yesterday</option>
+              <option value="last7">Last 7 Days</option>
+              <option value="last30">Last 30 Days</option>
+              <option value="custom">Custom Range</option>
+            </select>
+            {dateFilter === 'custom' && (
+              <>
+                <input
+                  type="date"
+                  value={customDateRange.start}
+                  max={customDateRange.end || undefined}
+                  onChange={(e) => setCustomDateRange({ ...customDateRange, start: e.target.value })}
+                  aria-label="From date"
+                  className="text-xs text-slate-700 bg-transparent outline-none border-l border-slate-200 pl-1.5"
+                />
+                <span className="text-xs text-slate-400">–</span>
+                <input
+                  type="date"
+                  value={customDateRange.end}
+                  min={customDateRange.start || undefined}
+                  onChange={(e) => setCustomDateRange({ ...customDateRange, end: e.target.value })}
+                  aria-label="To date"
+                  className="text-xs text-slate-700 bg-transparent outline-none"
+                />
+              </>
+            )}
           </div>
+          <button
+            type="button"
+            onClick={() => onNavigateTab('reports')}
+            className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-semibold border border-slate-200 hover:border-slate-300 shadow-2xs transition"
+          >
+            Export Reports
+          </button>
+          <button
+            type="button"
+            onClick={onOpenQuickAdd}
+            className="px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold border border-blue-700 shadow-xs transition flex items-center gap-1.5 active:scale-[0.98]"
+          >
+            <PlusCircle className="w-3.5 h-3.5 text-white" />
+            <span>Log Walk-in</span>
+          </button>
         </div>
       </div>
 
-      {/* ⚠️ UNATTENDED WAITING ATTENTION BANNER (< 15 MINS) */}
+      {/* Unattended waiting attention banner (< 15 mins) */}
       {metrics.unattendedWaitingCount > 0 && metrics.activeBreachCount === 0 && (
-        <div className="bg-gradient-to-r from-amber-500/15 via-orange-500/10 to-amber-500/5 border-2 border-amber-300 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm animate-fadeIn">
-          <div className="flex items-start gap-3.5">
-            <div className="p-2.5 bg-amber-100 text-amber-800 rounded-xl shrink-0 mt-0.5 border border-amber-300">
-              <Clock className="w-6 h-6 text-amber-700" />
+        <div className="bg-amber-50/90 border border-amber-300 rounded-2xl p-4 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
+          <div className="flex items-start gap-3">
+            <div className="p-2 bg-amber-100 text-amber-800 rounded-xl shrink-0 border border-amber-200">
+              <Clock className="w-5 h-5 text-amber-700" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-amber-200 text-amber-900 border border-amber-300">
-                  Floor Service Attention
+              <h2 className="text-sm font-bold text-amber-950 font-['Outfit'] flex items-center gap-2">
+                <span>
+                  {metrics.unattendedWaitingCount} Customer{metrics.unattendedWaitingCount > 1 ? 's' : ''} Waiting for Assistance
                 </span>
-                <span className="w-2.5 h-2.5 rounded-full bg-amber-500 animate-pulse" />
-              </div>
-              <h2 className="text-base font-extrabold text-amber-950 font-['Outfit'] mt-1">
-                {metrics.unattendedWaitingCount} Customer{metrics.unattendedWaitingCount > 1 ? 's' : ''} Currently Waiting for Assistance
+                <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
               </h2>
               <p className="text-xs text-amber-800 mt-0.5">
-                Customers are currently unassisted on the floor. Average wait today is <strong>{metrics.avgWaitingFormatted}</strong>. Greet them promptly before the {waitingConfig?.slaCutoffMinutes || 15}-minute SLA limit.
+                Average wait today is <strong>{metrics.avgWaitingFormatted}</strong>. Greet before the {waitingConfig?.slaCutoffMinutes || 15}-minute SLA cutoff.
               </p>
             </div>
           </div>
           <button
+            type="button"
             onClick={() => onNavigateTab('visitors')}
-            className="px-4 py-2.5 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold rounded-xl shadow-xs transition-all shrink-0 active:scale-[0.98] flex items-center gap-1.5"
+            className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold rounded-xl shadow-xs transition shrink-0 flex items-center gap-1.5 self-start sm:self-center"
           >
             <span>View Floor Queue</span>
-            <ChevronRight className="w-4 h-4" />
+            <ChevronRight className="w-3.5 h-3.5" />
           </button>
         </div>
       )}
 
       {/* Untagged Alert Banner if any exist */}
       {metrics.untaggedCount > 0 && (
-        <div className="bg-gradient-to-r from-amber-50 to-orange-50/60 border border-amber-200/90 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs animate-fadeIn">
+        <div className="bg-white border border-amber-200/90 rounded-2xl p-4 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
           <div className="flex items-start gap-3">
-            <div className="p-2.5 bg-amber-100/80 text-amber-800 rounded-xl shrink-0 mt-0.5 border border-amber-200">
-              <AlertTriangle className="w-5 h-5 text-amber-700" />
+            <div className="p-2 bg-amber-50 text-amber-700 rounded-xl shrink-0 border border-amber-200">
+              <AlertTriangle className="w-5 h-5 text-amber-600" />
             </div>
             <div>
-              <h2 className="text-sm font-bold text-amber-950 font-['Outfit'] flex items-center gap-2">
+              <h2 className="text-sm font-bold text-slate-900 font-['Outfit']">
                 {metrics.untaggedCount} Untagged Visitors Awaiting Purpose Assignment
-                <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
               </h2>
-              <p className="text-xs text-amber-800 mt-0.5">
-                Assign visit purposes (Test Ride, Vehicle Enquiry, Booking, Service) to ensure showroom leads are captured.
+              <p className="text-xs text-slate-600 mt-0.5">
+                Assign visit purposes to capture showroom leads and conversion metrics.
               </p>
             </div>
           </div>
           <button
+            type="button"
             onClick={() => onNavigateTab('visit-purpose')}
-            className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded-xl border border-amber-700 shadow-xs transition-all shrink-0 active:scale-[0.98]"
+            className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded-xl border border-amber-700 shadow-xs transition shrink-0 self-start sm:self-center"
           >
-            Review & Tag Visitors
+            Review &amp; Tag Visitors
           </button>
         </div>
       )}
 
-      {/* ========================================================================= */}
-      {/* SECTION A: VISITORS COUNT WITH IMPROVED INTERACTIVE BAR GRAPH */}
-      {/* ========================================================================= */}
-      <section className="bg-white rounded-3xl p-6 sm:p-7 border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.06)]">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-slate-100 gap-3 mb-6">
+      {/* SECTION A: VISITORS COUNT WITH INTERACTIVE HOURLY GRAPH */}
+      <section className="bg-white rounded-2xl p-5 sm:p-6 border border-slate-200/90 shadow-2xs">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-slate-100 gap-3 mb-5">
           <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-2xl bg-blue-50 text-blue-600 border border-blue-100 shadow-2xs">
+            <div className="p-2.5 rounded-xl bg-blue-50 text-blue-600 border border-blue-100">
               <Users className="w-5 h-5" />
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h2 className="text-lg font-bold text-slate-900 font-['Outfit']">
-                  A. Visitors Count
+                <h2 className="text-base sm:text-lg font-bold text-slate-900 font-['Outfit']">
+                  Visitors Count
                 </h2>
-                <span className="text-[10px] font-bold bg-blue-100/80 text-blue-800 px-2.5 py-0.5 rounded-full border border-blue-200/60">
-                  Real-time Tracking
+                <span className="text-[10px] font-bold bg-blue-50 text-blue-700 px-2 py-0.5 rounded-full border border-blue-200/70">
+                  Real-time
                 </span>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                Total footfall and interactive hourly distribution
+                Total footfall, live occupancy, wait SLA, and hourly distribution
               </p>
             </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
-            <div className="flex items-center gap-1.5 bg-white border border-slate-200 rounded-xl px-2 py-1 shadow-xs">
-              <Calendar className="w-3.5 h-3.5 text-blue-600" />
-              <select
-                value={dateFilter}
-                onChange={(e) => setDateFilter(e.target.value as DateFilterOption)}
-                className="text-xs font-semibold text-slate-700 bg-transparent outline-none cursor-pointer"
-                aria-label="Analytics period"
-              >
-                <option value="today">Today</option>
-                <option value="yesterday">Yesterday</option>
-                <option value="last7">Last 7 Days</option>
-                <option value="last30">Last 30 Days</option>
-                <option value="custom">Custom Range</option>
-              </select>
-              {dateFilter === 'custom' && (
-                <>
-                  <input
-                    type="date"
-                    value={customDateRange.start}
-                    max={customDateRange.end || undefined}
-                    onChange={(e) => setCustomDateRange({ ...customDateRange, start: e.target.value })}
-                    className="text-xs text-slate-700 bg-transparent outline-none border-l border-slate-200 pl-1.5"
-                  />
-                  <span className="text-xs text-slate-400">–</span>
-                  <input
-                    type="date"
-                    value={customDateRange.end}
-                    min={customDateRange.start || undefined}
-                    onChange={(e) => setCustomDateRange({ ...customDateRange, end: e.target.value })}
-                    className="text-xs text-slate-700 bg-transparent outline-none"
-                  />
-                </>
-              )}
-            </div>
-            <button
-              onClick={() => onNavigateTab('visitors')}
-              className="text-xs text-blue-600 hover:text-blue-800 font-bold flex items-center gap-1 px-3 py-1.5 rounded-xl hover:bg-blue-50 transition border border-transparent hover:border-blue-200"
-            >
-              <span>View Full Visitor Registry</span>
-              <ChevronRight className="w-4 h-4" />
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => onNavigateTab('visitors')}
+            className="text-xs text-blue-600 hover:text-blue-800 font-bold flex items-center gap-1 px-3 py-1.5 rounded-xl hover:bg-blue-50 transition border border-transparent hover:border-blue-200 self-start sm:self-auto"
+          >
+            <span>View Full Visitor Registry</span>
+            <ChevronRight className="w-4 h-4" />
+          </button>
         </div>
 
-        {/* 3 Elevated KPI Cards */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-4 mb-6">
-          {/* Total Visitors Today */}
-          <div className="p-5 rounded-2xl bg-gradient-to-br from-blue-50/70 via-slate-50/40 to-white border border-blue-200/70 shadow-xs hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 group">
-            <div className="flex items-center justify-between mb-3">
+        {/* 4 KPI Cards */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5 mb-6">
+          {/* Total Visitors */}
+          <div className="p-4 sm:p-5 rounded-2xl bg-slate-50/60 border border-slate-200/90 hover:border-blue-300 transition group">
+            <div className="flex items-center justify-between mb-2.5">
               <div className="flex items-center gap-1.5">
-                <span className="text-xs font-bold text-blue-900 uppercase tracking-wider">Total Visitors</span>
+                <span className="text-[11px] font-bold text-blue-900 uppercase tracking-wider">Total Visitors</span>
                 <MetricInfoTooltip
                   title="Total Visitors Today"
                   description="Total distinct customer walk-ins detected entering the showroom today during operational hours."
                 />
               </div>
-              <div className="p-2 rounded-xl bg-blue-100/70 text-blue-700 border border-blue-200/60 group-hover:scale-110 transition-transform">
+              <div className="p-2 rounded-xl bg-blue-100/80 text-blue-700">
                 <Users className="w-4 h-4" />
               </div>
             </div>
             <div className="flex items-baseline gap-2">
-              <span className="text-3xl sm:text-4xl font-extrabold text-slate-900 font-['Outfit'] tracking-tight">
+              <span className="text-3xl font-extrabold text-slate-900 font-['Outfit'] tracking-tight tabular-nums">
                 {metrics.totalVisitors}
               </span>
-              <span className="text-xs font-bold text-slate-600">walk-ins</span>
+              <span className="text-xs font-semibold text-slate-500">walk-ins</span>
             </div>
-            <div className="mt-3 flex items-center text-xs text-emerald-700 font-bold gap-1 bg-emerald-50 px-2 py-0.5 rounded-lg border border-emerald-200/60 w-fit">
+            <div className="mt-2.5 flex items-center text-[11px] text-emerald-700 font-bold gap-1 bg-emerald-50 px-2 py-0.5 rounded-lg border border-emerald-200/60 w-fit tabular-nums">
               <ArrowUpRight className="w-3.5 h-3.5" />
               <span>
                 {metrics.totalVisitors > 0
@@ -404,56 +433,56 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </div>
 
           {/* Currently In Showroom (live occupancy) */}
-          <div className="p-5 rounded-2xl bg-gradient-to-br from-purple-50/70 via-slate-50/40 to-white border border-purple-200/70 shadow-xs hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 group">
-            <div className="flex items-center justify-between mb-3">
+          <div className="p-4 sm:p-5 rounded-2xl bg-slate-50/60 border border-slate-200/90 hover:border-purple-300 transition group">
+            <div className="flex items-center justify-between mb-2.5">
               <div className="flex items-center gap-1.5">
-                <span className="text-xs font-bold text-purple-950 uppercase tracking-wider">In Showroom Now</span>
+                <span className="text-[11px] font-bold text-purple-950 uppercase tracking-wider">In Showroom Now</span>
                 <MetricInfoTooltip
                   title="Currently In Showroom"
                   description="Visitors who have entered and not yet been detected leaving. Also shows how many have already departed and the average time spent per visit."
                 />
               </div>
-              <div className="p-2 rounded-xl bg-purple-100/70 text-purple-700 border border-purple-200/60 group-hover:scale-110 transition-transform">
+              <div className="p-2 rounded-xl bg-purple-100/80 text-purple-700">
                 <Users className="w-4 h-4" />
               </div>
             </div>
             <div className="flex items-baseline gap-2">
-              <span className="text-3xl sm:text-4xl font-extrabold text-slate-900 font-['Outfit'] tracking-tight">
-                {visitors.filter((v) => !v.exitTime).length}
+              <span className="text-3xl font-extrabold text-slate-900 font-['Outfit'] tracking-tight tabular-nums">
+                {visitorsInsideCount}
               </span>
-              <span className="text-xs font-semibold text-slate-600">inside now</span>
+              <span className="text-xs font-semibold text-slate-500">inside now</span>
             </div>
-            <div className="mt-3 flex items-center justify-between text-[11px] text-slate-600 font-medium">
-              <span>{visitors.filter((v) => v.exitTime).length} departed</span>
+            <div className="mt-2.5 flex items-center justify-between text-[11px] text-slate-600 font-medium tabular-nums">
+              <span>{visitorsDepartedCount} departed</span>
               <span>Avg stay {Math.round(metrics.avgDurationMinutes || 0)}m</span>
             </div>
           </div>
 
-          {/* Customer Wait Time & Floor SLA (5th Card) */}
-          <div className="p-5 rounded-2xl bg-gradient-to-br from-amber-50/70 via-orange-50/30 to-white border border-amber-200/80 shadow-xs hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 group">
-            <div className="flex items-center justify-between mb-3">
+          {/* Customer Wait Time & Floor SLA */}
+          <div className="p-4 sm:p-5 rounded-2xl bg-slate-50/60 border border-slate-200/90 hover:border-amber-300 transition group">
+            <div className="flex items-center justify-between mb-2.5">
               <div className="flex items-center gap-1.5">
-                <span className="text-xs font-bold text-amber-950 uppercase tracking-wider">Avg Wait Time</span>
+                <span className="text-[11px] font-bold text-amber-950 uppercase tracking-wider">Avg Wait Time</span>
                 <MetricInfoTooltip
                   title="Customer Waiting Time & Floor SLA"
                   description="Average unassisted time before customer is greeted by sales staff. SLA target is response under 15 minutes."
                   alignRight={true}
                 />
               </div>
-              <div className="p-2 rounded-xl bg-amber-100/80 text-amber-800 border border-amber-300 group-hover:scale-110 transition-transform">
+              <div className="p-2 rounded-xl bg-amber-100/80 text-amber-800">
                 <Clock className="w-4 h-4" />
               </div>
             </div>
             <div className="flex items-baseline gap-2">
-              <span className="text-3xl sm:text-4xl font-extrabold text-slate-900 font-['Outfit'] tracking-tight">
+              <span className="text-3xl font-extrabold text-slate-900 font-['Outfit'] tracking-tight tabular-nums">
                 {metrics.avgWaitingFormatted}
               </span>
-              <span className="text-xs font-bold text-slate-500">avg wait</span>
+              <span className="text-xs font-semibold text-slate-500">avg wait</span>
             </div>
-            <div className="mt-3 flex items-center justify-between gap-1 text-[11px]">
+            <div className="mt-2.5 flex items-center justify-between gap-1 text-[11px] tabular-nums">
               {metrics.unattendedWaitingCount > 0 ? (
                 <span className="px-2 py-0.5 rounded-md font-bold bg-amber-100 text-amber-900 border border-amber-300 flex items-center gap-1">
-                  <span className="w-1.5 h-1.5 rounded-full bg-amber-600 animate-ping" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-600" />
                   {metrics.unattendedWaitingCount} unassisted now
                 </span>
               ) : (
@@ -467,7 +496,84 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               </span>
             </div>
           </div>
+
+          {/* Walk-in to Booking Conversion */}
+          <div className="p-4 sm:p-5 rounded-2xl bg-slate-50/60 border border-slate-200/90 hover:border-emerald-300 transition group">
+            <div className="flex items-center justify-between mb-2.5">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] font-bold text-emerald-950 uppercase tracking-wider">Bookings</span>
+                <MetricInfoTooltip
+                  title="Bookings"
+                  description="Visitors marked Booked (or tagged with a booking purpose) in the selected period. The percentage is out of sales visitors (tagged with a sales purpose such as Test Ride or Enquiry); service, spares and delivery visits are not counted. The tagged figure shows how many walk-ins were tagged at all: untagged visitors who booked are not counted. A booking on a later visit is not linked back yet."
+                  alignRight={true}
+                />
+              </div>
+              <div className="p-2 rounded-xl bg-emerald-100/80 text-emerald-700">
+                <TrendingUp className="w-4 h-4" />
+              </div>
+            </div>
+            <div className="flex items-baseline gap-2">
+              <span className="text-3xl font-extrabold text-slate-900 font-['Outfit'] tracking-tight tabular-nums">
+                {metrics.conversion.booked}
+              </span>
+              <span className="text-xs font-semibold text-slate-500 tabular-nums">
+                booked
+                {metrics.conversion.salesVisitors > 0 &&
+                  ` · ${metrics.conversion.conversionPct}% of ${metrics.conversion.salesVisitors}`}
+              </span>
+            </div>
+            <div className="mt-2.5 flex items-center justify-between gap-1 text-[11px] tabular-nums">
+              <span
+                className={`px-2 py-0.5 rounded-md font-bold border ${
+                  metrics.conversion.taggingCoveragePct >= 80
+                    ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                    : 'bg-amber-100 text-amber-900 border-amber-300'
+                }`}
+              >
+                {metrics.conversion.taggingCoveragePct}% tagged
+              </span>
+              <span className="text-slate-500 font-medium">
+                {metrics.conversion.outcomeMissing > 0
+                  ? `${metrics.conversion.outcomeMissing} outcome not set`
+                  : `${metrics.conversion.followUp} follow-up`}
+              </span>
+            </div>
+          </div>
         </div>
+
+        {/* Conversion by salesperson */}
+        {metrics.salespersonConversion.length > 0 && (
+          <div className="mb-6 p-4 sm:p-5 rounded-2xl bg-white border border-slate-200 shadow-xs">
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="text-sm font-bold text-slate-900">Booking conversion by salesperson</h3>
+              <span className="text-[11px] text-slate-500">Sales visits in the selected period</span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="text-left text-slate-500 border-b border-slate-200">
+                    <th className="py-2 pr-3 font-semibold">Salesperson</th>
+                    <th className="py-2 px-3 font-semibold text-right">Sales visits</th>
+                    <th className="py-2 px-3 font-semibold text-right">Booked</th>
+                    <th className="py-2 pl-3 font-semibold text-right">Conversion</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {metrics.salespersonConversion.map((row) => (
+                    <tr key={row.name} className="border-b border-slate-100 last:border-0">
+                      <td className={`py-2 pr-3 font-semibold ${row.name === 'Unassigned' ? 'text-slate-400 italic' : 'text-slate-800'}`}>
+                        {row.name}
+                      </td>
+                      <td className="py-2 px-3 text-right tabular-nums text-slate-700">{row.handled}</td>
+                      <td className="py-2 px-3 text-right tabular-nums text-slate-700">{row.booked}</td>
+                      <td className="py-2 pl-3 text-right tabular-nums font-bold text-slate-900">{row.conversionPct}%</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
 
         {/* Dynamic Multi-Zone Footfall & Section Analytics Banner */}
         <div className="mb-6 p-4 sm:p-5 rounded-2xl bg-gradient-to-r from-slate-900 via-slate-850 to-slate-900 border border-slate-700/80 shadow-md text-white">
@@ -481,7 +587,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   <h3 className="text-sm sm:text-base font-bold font-['Outfit'] text-white">
                     Multi-Zone Dynamic Footfall & Section Tracking
                   </h3>
-                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 animate-pulse">
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
                     LIVE EDGE AI
                   </span>
                 </div>
@@ -499,23 +605,6 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           <div className="mt-4">
             {/* Dynamic Section Metrics Cards */}
             {(() => {
-              const allTelemetryKeys = Array.from(
-                new Set([
-                  ...Object.keys(metrics.sectionCounts || {}),
-                  ...Object.keys(metrics.sectionOccupancy || {}),
-                ])
-              ).filter(Boolean);
-
-              // 1. Dynamically retrieve all active departments configured in Settings / database
-              const activeConfiguredDepts = (departments || []).filter((d) => d.is_active !== false);
-              const activeDeptIds = activeConfiguredDepts.map((d) => d.id);
-
-              // 2. Strictly display active configured departments from Settings & Cameras.
-              // Fallback to telemetry keys only if departments are still loading.
-              const displaySectionKeys = activeDeptIds.length > 0
-                ? activeDeptIds
-                : (allTelemetryKeys.length > 0 ? allTelemetryKeys : ['sales', 'accounts']);
-
               const getSectionTheme = (index: number) => {
                 const themes = [
                   { dot: 'bg-amber-400', text: 'text-amber-300', num: 'text-amber-400', active: 'text-amber-300', border: 'border-amber-500/30', iconBg: 'bg-amber-500/10 text-amber-400 border-amber-500/20' },
@@ -535,7 +624,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                         <span className="w-2 h-2 rounded-full bg-emerald-400" />
                         <span className="text-xs font-bold text-slate-300 uppercase tracking-wide">Main Entry Attendance</span>
                       </div>
-                      <div className="text-2xl sm:text-3xl font-extrabold font-['Outfit'] text-white mt-1">
+                      <div className="text-2xl sm:text-3xl font-extrabold font-['Outfit'] text-white mt-1 tabular-nums">
                         {metrics.virtualLineCrossings}
                       </div>
                       <div className="text-[11px] text-slate-400 mt-0.5">
@@ -548,7 +637,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   </div>
 
                   {/* Dynamic Section Cards */}
-                  {displaySectionKeys.map((secKey, idx) => {
+                  {activeSectionKeys.map((secKey, idx) => {
                     const theme = getSectionTheme(idx);
                     const deptObj = (departments || []).find((d) => d.id.toLowerCase() === secKey.toLowerCase());
                     const title = deptObj?.name ? deptObj.name.toUpperCase() : secKey.replace(/_/g, ' ').toUpperCase();
@@ -841,7 +930,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       {/* ========================================================================= */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* SECTION B: EMPLOYEE ATTENDANCE TODAY */}
-        <section className="lg:col-span-7 bg-white rounded-3xl p-6 sm:p-7 border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.06)] flex flex-col justify-between">
+        <section className="lg:col-span-7 bg-white rounded-2xl p-5 sm:p-6 border border-slate-200/90 shadow-2xs flex flex-col justify-between">
           <div>
             <div className="flex items-center justify-between pb-4 border-b border-slate-100 mb-5">
               <div className="flex items-center gap-3">
@@ -993,7 +1082,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         </section>
 
         {/* SECTION C: PEAK HOURS TODAY */}
-        <section className="lg:col-span-5 bg-white rounded-3xl p-6 sm:p-7 border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.06)] flex flex-col justify-between">
+        <section className="lg:col-span-5 bg-white rounded-2xl p-5 sm:p-6 border border-slate-200/90 shadow-2xs flex flex-col justify-between">
           <div>
             <div className="flex items-center justify-between pb-4 border-b border-slate-100 mb-5">
               <div className="flex items-center gap-3">
@@ -1100,20 +1189,20 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       {/* ========================================================================= */}
       {/* SECTION: LIVE CUSTOMER WAITING QUEUE & FLOOR SERVICE SLA */}
       {/* ========================================================================= */}
-      <section className="bg-white rounded-3xl p-6 sm:p-7 border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.06)]">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-slate-100 gap-3 mb-6">
+      <section className="bg-white rounded-2xl p-5 sm:p-6 border border-slate-200/90 shadow-2xs">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-slate-100 gap-3 mb-5">
           <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-2xl bg-amber-50 text-amber-600 border border-amber-200/80 shadow-2xs">
+            <div className="p-2.5 rounded-xl bg-amber-50 text-amber-600 border border-amber-200/80">
               <Clock className="w-5 h-5" />
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h2 className="text-lg font-bold text-slate-900 font-['Outfit']">
+                <h2 className="text-base sm:text-lg font-bold text-slate-900 font-['Outfit']">
                   Live Customer Waiting Queue &amp; Floor Service SLA
                 </h2>
                 {metrics.unattendedWaitingCount > 0 ? (
-                  <span className="text-[10px] font-black bg-amber-100 text-amber-800 px-2.5 py-0.5 rounded-full border border-amber-200 animate-pulse flex items-center gap-1">
-                    <span className="w-1.5 h-1.5 rounded-full bg-amber-600 animate-ping" />
+                  <span className="text-[10px] font-bold bg-amber-100 text-amber-800 px-2.5 py-0.5 rounded-full border border-amber-200 flex items-center gap-1.5">
+                    <span className="w-1.5 h-1.5 rounded-full bg-amber-600 animate-pulse" />
                     {metrics.unattendedWaitingCount} unassisted on floor
                   </span>
                 ) : (
@@ -1166,7 +1255,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             <span className={`text-[10px] font-bold uppercase tracking-wider ${metrics.waitingBreachCount > 0 ? 'text-red-700' : 'text-slate-500'}`}>
               SLA Breaches (&gt; 15m)
             </span>
-            <p className={`text-2xl font-extrabold font-['Outfit'] mt-1 ${metrics.waitingBreachCount > 0 ? 'text-red-700 animate-pulse' : 'text-slate-900'}`}>
+            <p className={`text-2xl font-extrabold font-['Outfit'] mt-1 tabular-nums ${metrics.waitingBreachCount > 0 ? 'text-red-700' : 'text-slate-900'}`}>
               {metrics.waitingBreachCount}
             </p>
             <span className={`text-[10px] ${metrics.waitingBreachCount > 0 ? 'text-red-600 font-bold' : 'text-slate-500'}`}>
@@ -1190,9 +1279,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               </div>
               <div>
                 <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900 flex items-center gap-2">
-                  <span>📸 Captured SLA Breach Snapshots (&gt; {waitingConfig?.slaCutoffMinutes || 15}m Cutoff)</span>
+                  <span>Captured SLA Breach Snapshots (&gt; {waitingConfig?.slaCutoffMinutes || 15}m Cutoff)</span>
                   <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${
-                    metrics.breachVisitors.length > 0 ? 'bg-red-600 text-white animate-pulse' : 'bg-slate-100 text-slate-600'
+                    metrics.breachVisitors.length > 0 ? 'bg-red-600 text-white' : 'bg-slate-100 text-slate-600'
                   }`}>
                     {metrics.breachVisitors.length} Captured
                   </span>
@@ -1228,6 +1317,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                       <img
                         src={vis.avatarUrl}
                         alt={vis.visitorId}
+                        loading="lazy"
                         className="w-full h-full object-cover object-top contrast-[1.05] brightness-95 group-hover/card:scale-105 transition-transform"
                       />
                     ) : (
@@ -1238,17 +1328,19 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                     )}
                     {/* Badge Overlay */}
                     <div className="absolute top-1.5 left-1.5 bg-red-600/90 text-white text-[8px] font-mono font-bold px-1.5 py-0.5 rounded shadow-xs flex items-center gap-1">
-                      <span className="w-1.5 h-1.5 rounded-full bg-white animate-ping" />
+                      <span className="w-1.5 h-1.5 rounded-full bg-white" />
                       SLA BREACH
                     </div>
-                    <div className="absolute bottom-1.5 right-1.5 bg-black/80 text-emerald-400 text-[8px] font-mono font-bold px-1.5 py-0.5 rounded">
-                      ⏱️ {vis.waitingFormatted || `${Math.round((vis.waitingSeconds || 0) / 60)}m`}
+                    <div className="absolute bottom-1.5 right-1.5 bg-black/80 text-emerald-400 text-[8px] font-mono font-bold px-1.5 py-0.5 rounded flex items-center gap-1">
+                      <Clock className="w-2.5 h-2.5" />
+                      {vis.waitingFormatted || `${Math.round((vis.waitingSeconds || 0) / 60)}m`}
                     </div>
                   </div>
                   <div className="p-2.5 bg-white border-t border-slate-100">
                     <p className="font-mono font-bold text-xs text-slate-900 truncate">{vis.visitorId}</p>
-                    <p className="text-[10px] text-slate-500 truncate mt-0.5">
-                      📍 {vis.zoneEntered || 'Showroom Floor'}
+                    <p className="text-[10px] text-slate-500 truncate mt-0.5 flex items-center gap-1">
+                      <MapPin className="w-2.5 h-2.5 shrink-0 text-slate-400" />
+                      <span className="truncate">{vis.zoneEntered || 'Showroom Floor'}</span>
                     </p>
                     <p className="text-[10px] text-red-600 font-bold mt-1">
                       Waited {vis.waitingFormatted || `${vis.waitingSeconds}s`}
@@ -1282,7 +1374,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       {/* ========================================================================= */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* SECTION D: STREAMLINED AVERAGE TIME PER VISITOR WITH PERIOD FILTERS (7 cols) */}
-        <section className="lg:col-span-7 bg-white rounded-3xl p-6 sm:p-7 border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.06)] flex flex-col justify-between">
+        <section className="lg:col-span-7 bg-white rounded-2xl p-5 sm:p-6 border border-slate-200/90 shadow-2xs flex flex-col justify-between">
           <div>
             <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-slate-100 gap-3 mb-5">
               <div className="flex items-center gap-3">
@@ -1411,7 +1503,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         </section>
 
         {/* SECTION E: STORE OPERATING HOURS (5 cols) */}
-        <section className="lg:col-span-5 bg-white rounded-3xl p-6 sm:p-7 border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.06)] flex flex-col justify-between">
+        <section className="lg:col-span-5 bg-white rounded-2xl p-5 sm:p-6 border border-slate-200/90 shadow-2xs flex flex-col justify-between">
           <div>
             <div className="flex items-center justify-between pb-4 border-b border-slate-100 mb-5">
               <div className="flex items-center gap-3">
@@ -1526,7 +1618,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       {/* ========================================================================= */}
       {/* SECTION F: TAG CUSTOMERS / VISIT PURPOSE MANAGEMENT (12 cols) */}
       {/* ========================================================================= */}
-      <section className="bg-white rounded-3xl p-6 sm:p-7 border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.06)]">
+      <section className="bg-white rounded-2xl p-5 sm:p-6 border border-slate-200/90 shadow-2xs">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-slate-100 gap-3 mb-5">
           <div className="flex items-center gap-3">
             <div className="p-2.5 rounded-2xl bg-red-50 text-red-600 border border-red-100 shadow-2xs">
@@ -1592,7 +1684,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 bg-white">
-                {visitors.slice(0, 6).map((vis) => {
+                {recentVisitors.map((vis) => {
                   const isTagged = vis.taggingStatus === 'Tagged' && vis.visitPurpose;
                   const purposeColor = vis.visitPurpose ? PURPOSE_COLORS[vis.visitPurpose] : '#94a3b8';
 
@@ -1614,6 +1706,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                               <img
                                 src={vis.avatarUrl}
                                 alt={vis.visitorId}
+                                loading="lazy"
                                 className="w-full h-full object-cover object-top contrast-[1.05] brightness-95 group-hover/cctv:scale-105 transition-transform"
                               />
                             ) : (
@@ -1621,15 +1714,8 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                                 <User className="w-5 h-5 text-slate-400" />
                               </div>
                             )}
-                            {/* CCTV Reticle & Corner Box */}
-                            <div className="absolute inset-0.5 border border-emerald-400/40 rounded-lg pointer-events-none" />
-                            <div className="absolute top-0.5 left-1 bg-black/80 px-1 py-0.2 rounded text-[7px] font-mono font-bold text-emerald-400 leading-tight">
-                              CAM-01
-                            </div>
-                            <div className="absolute bottom-0.5 right-1 flex items-center gap-0.5 bg-black/80 px-1 py-0.2 rounded leading-tight">
-                              <span className="w-1 h-1 rounded-full bg-red-500 animate-ping" />
-                              <span className="text-[7px] font-mono text-white/90 font-bold">REC</span>
-                            </div>
+                            {/* Subtle CCTV corner reticle */}
+                            <div className="absolute inset-0.5 border border-emerald-400/25 rounded-lg pointer-events-none" />
                           </div>
                           <div>
                             <span className="font-mono font-bold text-slate-900 block">{vis.visitorId}</span>
@@ -1658,7 +1744,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                             {vis.visitPurpose}
                           </span>
                         ) : (
-                          <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-300 inline-flex items-center gap-1 animate-pulse shadow-2xs">
+                          <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-300 inline-flex items-center gap-1 shadow-2xs">
                             <AlertTriangle className="w-3 h-3 text-amber-600" />
                             Untagged
                           </span>
@@ -1668,8 +1754,8 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                         {vis.assignedSalesperson || <span className="text-slate-400 font-normal">—</span>}
                       </td>
                       <td className="py-3 px-2 font-mono font-semibold text-slate-700">{vis.durationMinutes}m</td>
-                      <td className="py-3 px-3 text-slate-600 max-w-[200px] truncate" title={vis.notes}>
-                        {vis.notes}
+                      <td className="py-3 px-3 text-slate-600 max-w-[200px] truncate" title={vis.staffNotes || vis.notes}>
+                        {vis.staffNotes || vis.notes}
                       </td>
                       <td className="py-3 px-3.5 text-right">
                         <button
@@ -1827,9 +1913,16 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 </div>
               </div>
 
+              {inspectedVisitor.staffNotes && (
+                <div className="p-3 bg-slate-800/40 rounded-xl border border-slate-700/50 text-xs text-slate-200">
+                  <span className="text-[10px] text-slate-400 uppercase font-bold block mb-1">Staff Notes</span>
+                  {inspectedVisitor.staffNotes}
+                </div>
+              )}
+
               {inspectedVisitor.notes && (
                 <div className="p-3 bg-slate-800/40 rounded-xl border border-slate-700/50 text-xs text-slate-300">
-                  <span className="text-[10px] text-slate-400 uppercase font-bold block mb-1">Customer Session Notes</span>
+                  <span className="text-[10px] text-slate-400 uppercase font-bold block mb-1">System Notes</span>
                   {inspectedVisitor.notes}
                 </div>
               )}

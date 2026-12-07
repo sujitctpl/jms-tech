@@ -1,6 +1,9 @@
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
+
+# Sales result of a visit. "" in a request clears a recorded outcome.
+VisitOutcome = Literal["Booked", "Follow-up", "Not interested"]
 
 
 class VisitLogEntry(BaseModel):
@@ -20,9 +23,11 @@ class VisitorResponse(BaseModel):
     exitTime: Optional[str] = None
     visitorType: str = "New"
     visitPurpose: Optional[str] = None
+    visitOutcome: Optional[str] = None
     assignedSalesperson: Optional[str] = None
     durationMinutes: int = 1
-    notes: str = ""
+    notes: str = ""  # system notes (appearance, tracker tokens, exit-match evidence)
+    staffNotes: Optional[str] = None
     taggingStatus: str = "Untagged"
     date: str
     genderEstimated: Optional[str] = "Unspecified"
@@ -47,9 +52,18 @@ class VisitorListResponse(BaseModel):
 
 
 class VisitorTagRequest(BaseModel):
-    visit_purpose: str = Field(..., description="E.g. Test Ride, Vehicle Enquiry, Booking, Service, etc.")
+    # max_length mirrors the String(50) visit_purpose column (purposes are free-text, set in Settings)
+    visit_purpose: str = Field(
+        ..., min_length=1, max_length=50, description="E.g. Test Ride, Vehicle Enquiry, Booking, Service, etc."
+    )
     assigned_salesperson: Optional[str] = Field(None, description="Assigned staff name")
-    notes: Optional[str] = Field(None, description="Notes on the visit")
+    notes: Optional[str] = Field(
+        None, max_length=500,
+        description="Staff notes on the visit; omit to keep, '' to clear. System notes are never changed here.",
+    )
+    visit_outcome: Optional[VisitOutcome | Literal[""]] = Field(
+        None, description="Booked / Follow-up / Not interested; omit to keep the current value, '' to clear it"
+    )
 
 
 class VisitorMergeRequest(BaseModel):
@@ -108,9 +122,10 @@ class VisitorDetectResponse(BaseModel):
 
 
 class WalkInCreateRequest(BaseModel):
-    visit_purpose: Optional[str] = None
+    visit_purpose: Optional[str] = Field(None, max_length=50)
+    visit_outcome: Optional[VisitOutcome] = None
     assigned_salesperson: Optional[str] = None
-    notes: Optional[str] = None
+    notes: Optional[str] = Field(None, max_length=500, description="Staff notes typed at reception")
     zone_entered: Optional[str] = "Main Showroom"
     visitor_type: Optional[str] = "New"
 

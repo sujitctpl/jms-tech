@@ -33,8 +33,17 @@ const DashboardContent: React.FC = () => {
   const navigate = useNavigate();
   const pathTab = location.pathname.replace(/^\//, '').split('/')[0] as ActiveTab;
   const activeTab: ActiveTab = VALID_TABS.includes(pathTab) ? pathTab : 'overview';
-  // Keep the query string (e.g. ?range=last7) when switching pages
-  const setActiveTab = (tab: ActiveTab) => navigate({ pathname: `/${tab}`, search: location.search });
+  // Keep only shared analytics period params (?range, ?from, ?to) when switching pages
+  const setActiveTab = (tab: ActiveTab) => {
+    const current = new URLSearchParams(location.search);
+    const preserved = new URLSearchParams();
+    for (const key of ['range', 'from', 'to']) {
+      const val = current.get(key);
+      if (val) preserved.set(key, val);
+    }
+    const qs = preserved.toString();
+    navigate({ pathname: `/${tab}`, search: qs ? `?${qs}` : '' });
+  };
   const [isMobileOpen, setIsMobileOpen] = useState(false);
 
   // Modals state

@@ -1300,3 +1300,138 @@ def test_showroom_hours_drive_lateness(db_session, tmp_path, monkeypatch):
     att_repo.recompute_lateness(day)
     daily = att_repo._get_daily(daily.employee_id, day)
     assert daily.status == "PRESENT" and daily.is_late is False and daily.late_minutes == 0
+
+
+def test_position_only_staff_label_is_not_face_verified():
+    """A spatial-anchor (position) label marks a track as staff but is never face-verified, so it can't
+    punch attendance; a face match verifies it, and a clear non-matching face counts as a rejection."""
+    vector_mgr = PgVectorStoreManager(similarity_threshold=0.55)
+    recog_mgr = EmployeeRecognitionManager(vector_store=vector_mgr, similarity_threshold=0.55)
+    emp_emb = make_random_embedding(seed=501)
+    recog_mgr.register_employee("EMP-PV", emp_emb)
+
+    class MockEmbedder:
+        def __init__(self, emb):
+            self.emb = emb
+        def is_face_reliable(self, face_crop, face_conf, landmarks):
+            return True, "reliable"
+        def extract_embedding(self, face_crop, landmarks):
+            return self.emb
+
+    crop = np.zeros((100, 100, 3), dtype=np.uint8)
+
+    # Position guess: staff label, not verified.
+    recog_mgr.assign_track("t1", "EMP-PV", face_verified=False)
+    assert recog_mgr.is_track_employee("t1") and not recog_mgr.is_track_face_verified("t1")
+
+    # A stranger's face on that track is evaluated (not short-circuited by the cached label).
+    recog_mgr.embedder = MockEmbedder(make_random_embedding(seed=999))
+    assert recog_mgr.evaluate_track_face("t1", crop, 0.95) is None
+    assert recog_mgr.evaluate_track_face("t1", crop, 0.95) is None
+    assert recog_mgr.face_rejected("t1")
+    assert not recog_mgr.is_track_face_verified("t1")
+
+    # The real employee's face on another track: verified, and the guessed track loses the label.
+    recog_mgr.embedder = MockEmbedder(emp_emb)
+    assert recog_mgr.evaluate_track_face("t2", crop, 0.95)[0] == "EMP-PV"
+    assert recog_mgr.is_track_face_verified("t2")
+    assert not recog_mgr.is_track_employee("t1")
+
+    # A later position guess on t2 drops its verification; losing the track clears everything.
+    recog_mgr.assign_track("t2", "EMP-PV", face_verified=False)
+    assert not recog_mgr.is_track_face_verified("t2")
+    recog_mgr.assign_track("t2", "EMP-PV", face_verified=True)
+    recog_mgr.on_track_lost("t2")
+    assert not recog_mgr.is_track_employee("t2") and not recog_mgr.is_track_face_verified("t2")
+
+
+def test_owner_clearing_camera_checkout_removes_its_photo_and_allows_check_out(db_session, client, tmp_path, monkeypatch):
+    """Clearing a (wrong) camera check-out from the dashboard must drop that CHECK_OUT log and its photo,
+    so the row shows On Duty with no photo and a later Check Out press is recorded (not ignored)."""
+    monkeypatch.chdir(tmp_path)
+    EmployeeRepository(db_session).create(employee_id="EMP-CLR-01", name="Clear Out", department="Sales")
+    base = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=60)
+
+    def punch(minutes, event_type, shade=None):
+        body = {
+            "employee_id": "EMP-CLR-01",
+            "event_type": event_type,
+            "timestamp": (base + datetime.timedelta(minutes=minutes)).isoformat(),
+        }
+        if shade is not None:
+            body["snapshot_base64"] = _jpg_b64(shade)
+        res = client.post("/api/v1/attendance/punch", json=body)
+        assert res.status_code == 200, res.text
+        return res.json()
+
+    def record():
+        return next(
+            r for r in client.get("/api/v1/attendance/daily").json()["records"] if r["employee_id"] == "EMP-CLR-01"
+        )
+
+    punch(0, "CHECK_IN", 10)
+    wrong_out = punch(5, "CHECK_OUT", 200)["check_out_image_url"]  # someone else's photo
+    assert wrong_out and (tmp_path / wrong_out.lstrip("/")).exists()
+
+    rec = record()
+    res = client.post("/api/v1/attendance/override", json={
+        "employee_id": "EMP-CLR-01",
+        "date": rec["date"],
+        "status": "PRESENT",
+        "first_check_in": rec["first_check_in"],
+        "last_check_out": None,  # owner clears the wrong check-out
+    })
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["last_check_out"] is None
+    assert body["check_out_image_url"] is None
+    assert [s["check_out"] for s in body["segments"]] == [None]
+    assert [s["check_out_image_url"] for s in body["segments"]] == [None]
+    assert not (tmp_path / wrong_out.lstrip("/")).exists()  # stranger's photo deleted
+
+    # Dashboard Check Out now really checks out (no photo).
+    out = punch(30, "CHECK_OUT")
+    assert out["last_check_out"] is not None
+    assert out["check_out_image_url"] is None
+    rec = record()
+    assert rec["last_check_out"] is not None
+    assert rec["segments"][-1]["check_out"] is not None
+    assert rec["segments"][-1]["check_out_image_url"] is None
+
+
+def test_owner_editing_checkout_time_replaces_camera_photo(db_session, client, tmp_path, monkeypatch):
+    """Moving the check-out time drops the camera photo; keeping the same minute keeps it."""
+    monkeypatch.chdir(tmp_path)
+    EmployeeRepository(db_session).create(employee_id="EMP-CLR-02", name="Edit Out", department="Sales")
+    base = datetime.datetime.now(datetime.timezone.utc).replace(second=0, microsecond=0) - datetime.timedelta(minutes=60)
+
+    def punch(minutes, event_type, shade=None):
+        body = {
+            "employee_id": "EMP-CLR-02",
+            "event_type": event_type,
+            "timestamp": (base + datetime.timedelta(minutes=minutes)).isoformat(),
+        }
+        if shade is not None:
+            body["snapshot_base64"] = _jpg_b64(shade)
+        return client.post("/api/v1/attendance/punch", json=body).json()
+
+    punch(0, "CHECK_IN", 10)
+    cam_out = punch(20, "CHECK_OUT", 200)["check_out_image_url"]
+    rec = next(r for r in client.get("/api/v1/attendance/daily").json()["records"] if r["employee_id"] == "EMP-CLR-02")
+
+    def override(out_dt):
+        res = client.post("/api/v1/attendance/override", json={
+            "employee_id": "EMP-CLR-02", "date": rec["date"], "status": "PRESENT",
+            "first_check_in": rec["first_check_in"], "last_check_out": out_dt.isoformat(),
+        })
+        assert res.status_code == 200, res.text
+        return res.json()
+
+    same = override(base + datetime.timedelta(minutes=20))  # status-only edit, same minute
+    assert same["check_out_image_url"] == cam_out
+
+    moved = override(base + datetime.timedelta(minutes=40))
+    assert moved["check_out_image_url"] is None
+    assert len(moved["segments"]) == 1
+    assert moved["segments"][0]["check_out"] is not None
+    assert moved["segments"][0]["check_out_image_url"] is None

@@ -1795,19 +1795,23 @@ class VisitorZoneTracker:
                 if ret_e:
                     import base64
                     exit_b64 = base64.b64encode(buf_e).decode('utf-8')
-            except Exception as db_err:
-                print(f"[!] Direct DB attendance punch error: {db_err}")
+            except Exception as img_err:
+                print(f"[!] Exit snapshot encode error: {img_err}")
             try:
                 if hasattr(self, "identity_manager") and self.identity_manager and getattr(self.identity_manager, "embedder", None):
                     c_face, c_lms, raw_lms = self.identity_manager.embedder.detect_and_crop_face(exit_image)
                     if c_face is not None and c_face.size > 0 and c_lms is not None:
-                        eye_d = float(np.linalg.norm(raw_lms[0] - raw_lms[1])) if (raw_lms is not None and len(raw_lms) >= 2) else 0.0
+                        eye_d = (
+                            float(np.linalg.norm(np.array(raw_lms[0], dtype=np.float32) - np.array(raw_lms[1], dtype=np.float32)))
+                            if (raw_lms is not None and len(raw_lms) >= 2)
+                            else 0.0
+                        )
                         if eye_d >= 16.0 and c_face.shape[1] >= 42:
                             exit_face_emb = self.identity_manager.embedder.extract_embedding(
                                 c_face, c_lms, full_image=exit_image, raw_landmarks=raw_lms
                             )
-            except Exception as db_err:
-                print(f"[!] Direct DB attendance punch error: {db_err}")
+            except Exception as emb_err:
+                print(f"[!] Exit face embedding error: {emb_err}")
 
         matched_cand_tid = None
         # Biometric verification for unmapped turnaround tracks
@@ -2743,8 +2747,8 @@ class ZoneManager:
                     method="PATCH",
                 )
                 urllib.request.urlopen(req, timeout=1.5)
-            except Exception as db_err:
-                print(f"[!] Direct DB attendance punch error: {db_err}")
+            except Exception as sync_err:
+                print(f"[!] Department box sync error: {sync_err}")
         import threading
         threading.Thread(target=_bg_patch, daemon=True).start()
 
@@ -4537,6 +4541,9 @@ def run_local_detector(
     punched_employee_ids: Dict[str, float] = {}
     checked_out_employee_ids: Dict[str, float] = {}
     presence_employee_ids: Dict[str, float] = {}
+    # Tracks that crossed the entry line while labelled staff only by position: their CHECK_IN is
+    # held back until a face match on that same track confirms who it is.
+    withheld_staff_crossings: Set[str] = set()
 
     def _capture_employee_snapshot(
         clean_frame: Optional[np.ndarray],
@@ -4576,6 +4583,7 @@ def run_local_detector(
         box: Optional[Tuple[float, float, float, float]] = None,
         face_box: Optional[Tuple[float, float, float, float]] = None,
         crossed_entry_line: bool = False,
+        track_id: Any = None,
     ) -> None:
         """
         Records an attendance event for a recognized employee (cooldown 300 s per event kind):
@@ -4583,7 +4591,17 @@ def run_local_detector(
           - entry-line crossing        -> CHECK_IN (attendance starts only here)
           - any other sighting         -> PRESENCE (last-seen only; never a new entry or MISSING exit)
         The backend's state guard additionally turns a CHECK_IN while already checked in into PRESENCE.
+
+        When track_id is given, the track's employee label must come from a face match: a label
+        inherited from position (spatial anchor) is a guess, and at a doorway it lands on whoever
+        walks through next. Such punches are skipped (an entry crossing is remembered and punched
+        once the face confirms the same track).
         """
+        if track_id is not None and not employee_recognizer.is_track_face_verified(str(track_id)):
+            if crossed_entry_line:
+                withheld_staff_crossings.add(str(track_id))
+            print(f"[*] Staff punch for {emp_id} on Track #{track_id} withheld: label not face-verified.")
+            return
         exit_camera = bool(getattr(zone_manager, "is_exit", is_exit))
         in_exit_box = box is not None and zone_manager.is_box_in_exit_zone(box)
         effective_is_exit = exit_camera or in_exit_box
@@ -5002,6 +5020,7 @@ def run_local_detector(
                 inactive_sec = now_ts - track_last_seen.get(old_id, 0.0)
                 if inactive_sec > 25.0:
                     employee_recognizer.on_track_lost(str(old_id))
+                    withheld_staff_crossings.discard(str(old_id))
                     visitor_zone_tracker.on_visitor_lost(old_id, now_ts)
                 if inactive_sec > 30.0:
                     track_start_times.pop(old_id, None)
@@ -5029,7 +5048,10 @@ def run_local_detector(
                     confirmed_staff_crossings.add(crossed_id)
                     print(f"[*] Staff member {emp_label} (#{crossed_id}, EMP: {emp_id}) crossed Entry Line! Excluded from visitor footfall.")
                     if emp_id:
-                        record_staff_face_punch(emp_id, 0.95, now_ts, box=tracked_objects.get(crossed_id), crossed_entry_line=True)
+                        record_staff_face_punch(
+                            emp_id, 0.95, now_ts, box=tracked_objects.get(crossed_id),
+                            crossed_entry_line=True, track_id=crossed_id,
+                        )
                 else:
                     # Enqueue for identity resolution & minimum dwell confirmation
                     if crossed_id not in pending_line_crossings and crossed_id not in confirmed_visitor_tracks:
@@ -5042,25 +5064,13 @@ def run_local_detector(
                         }
 
             for exit_id in new_exits:
-                # Case 1: Showroom Employee leaving -> Record CHECK_OUT (only when an explicit entry/exit line is drawn)
+                # Case 1: Showroom Employee crossing the entry line backwards -> NOT a check-out.
+                # Staff check-out happens only on an exit camera or inside the drawn exit box
+                # (record_staff_face_punch / the exit-zone loop below). Just keep staff out of
+                # the visitor-departure path.
                 if employee_recognizer.is_track_employee(str(exit_id)) or exit_id in confirmed_staff_crossings:
-                    has_explicit_line = bool(
-                        zone_manager.entry_line
-                        and zone_manager.entry_line.get("enabled", True)
-                        and not zone_manager.entry_line.get("is_default", False)
-                    )
                     emp_id = employee_recognizer.get_employee_id(str(exit_id))
-                    emp_label = employee_names.get(emp_id, emp_id) if emp_id else "Staff"
-                    if emp_id and has_explicit_line:
-                        last_co = checked_out_employee_ids.get(emp_id, 0.0)
-                        if (now_ts - last_co) > 300.0:
-                            checked_out_employee_ids[emp_id] = now_ts
-                            b64_snap, _ = _capture_employee_snapshot(get_clean_frame(), tracked_objects.get(exit_id))
-                            sync_client.send_employee_punch_event(
-                                emp_id, event_type="CHECK_OUT", confidence=0.95, snapshot_base64=b64_snap
-                            )
-                            print(f"[<-- STAFF EXIT] Staff member {emp_label} (#{exit_id}, EMP: {emp_id}) clocked CHECK_OUT via reverse line crossing.")
-                    log_exit_debug({"stage": "edge_reverse_crossing", "track": exit_id, "branch": "staff_checkout", "employee": emp_id})
+                    log_exit_debug({"stage": "edge_reverse_crossing", "track": exit_id, "branch": "staff_reverse_crossing_ignored", "employee": emp_id})
                     continue
 
                 # Case 2: Exited within ENTRY_CONFIRM_SECONDS bounce window -> cancel immediately (entry & exit not logged)
@@ -5111,7 +5121,9 @@ def run_local_detector(
             # Employee-Only Exit Zone Check (works on every camera)
             if (zone_manager.exit_zone[2] - zone_manager.exit_zone[0]) > 15 and (zone_manager.exit_zone[3] - zone_manager.exit_zone[1]) > 15:
                 for obj_id, ez_box in tracked_objects.items():
-                    if not employee_recognizer.is_track_employee(str(obj_id)):
+                    # Only a face-verified staff label may check someone out (a position-only
+                    # label can belong to whoever is standing where the employee last was).
+                    if not employee_recognizer.is_track_face_verified(str(obj_id)):
                         continue
                     if zone_manager.is_box_in_exit_zone(ez_box):
                         emp_id = employee_recognizer.get_employee_id(str(obj_id))
@@ -5328,12 +5340,16 @@ def run_local_detector(
                             # 1. Check if recognized as Showroom Employee
                             tid = str(obj_id)
                             is_confirmed = employee_recognizer.is_track_employee(tid)
+                            face_verified = employee_recognizer.is_track_face_verified(tid)
                             last_attempt = track_last_recognition_attempt.get(tid, 0.0)
                             emp_match = None
+                            match_from_face = False
 
-                            # Spatial Continuity Check: If track ID changed (e.g. #34 -> #73), check if this person is sitting at a known staff location
+                            # Spatial Continuity Check: If track ID changed (e.g. #34 -> #73), check if this person is sitting at a known staff location.
+                            # This is only a position guess: it labels the track (so it isn't counted as a visitor) but never
+                            # punches attendance, and a track whose face already matched nobody on staff is never relabelled.
                             fcx, fcy = matched_face["center"]
-                            if not is_confirmed:
+                            if not is_confirmed and not employee_recognizer.face_rejected(tid):
                                 active_track_ids_str = {str(k) for k in tracked_objects.keys()}
                                 currently_active_staff = {
                                     employee_recognizer.get_employee_id(str(atid))
@@ -5348,23 +5364,24 @@ def run_local_detector(
                                         continue
                                     if (now_ts - anchor["last_seen"]) < 45.0:
                                         if math.hypot(fcx - anchor["center"][0], fcy - anchor["center"][1]) < 60.0:
-                                            # Enforce single physical body: clear previous track mappings for s_eid
-                                            for otid, oeid in list(employee_recognizer.track_to_employee.items()):
-                                                if oeid == s_eid and otid != tid:
-                                                    employee_recognizer.track_to_employee.pop(otid, None)
-                                            employee_recognizer.track_to_employee[tid] = s_eid
+                                            employee_recognizer.assign_track(tid, s_eid, face_verified=False)
                                             is_confirmed = True
                                             emp_match = (s_eid, 1.0)
-                                            anchor["last_seen"] = now_ts
-                                            anchor["center"] = (fcx, fcy)
-                                            anchor["body_center"] = ((ix1 + ix2) * 0.5, (iy1 + iy2) * 0.5)
-                                            anchor["last_track_id"] = tid
+                                            # At a doorway, refreshing the anchor from a guessed track lets the
+                                            # label hop from person to person indefinitely; only a face match
+                                            # (below) moves an entrance camera's anchor.
+                                            if not is_entrance:
+                                                anchor["last_seen"] = now_ts
+                                                anchor["center"] = (fcx, fcy)
+                                                anchor["body_center"] = ((ix1 + ix2) * 0.5, (iy1 + iy2) * 0.5)
+                                                anchor["last_track_id"] = tid
                                             break
 
-                            if not is_confirmed and (now_ts - last_attempt >= 0.45) and (embeddings_extracted_this_frame < 1):
+                            # Face check: for unlabelled tracks and for position-only labels (which a face confirms or rejects).
+                            if not face_verified and (now_ts - last_attempt >= 0.45) and (embeddings_extracted_this_frame < 1):
                                 embeddings_extracted_this_frame += 1
                                 track_last_recognition_attempt[tid] = now_ts
-                                emp_match = employee_recognizer.evaluate_track_face(
+                                face_res = employee_recognizer.evaluate_track_face(
                                     tracker_id=tid,
                                     face_crop=face_crop,
                                     face_conf=float(matched_face["conf"]),
@@ -5372,33 +5389,47 @@ def run_local_detector(
                                     full_image=frame,
                                     raw_landmarks=raw_lms,
                                 )
+                                if face_res:
+                                    emp_match = face_res
+                                    match_from_face = True
+                                    is_confirmed = True
+                                elif is_confirmed and employee_recognizer.face_rejected(tid):
+                                    # A clear face that matches nobody on staff: the position-only label was wrong.
+                                    print(f"[*] Track #{obj_id}: face matches no employee, dropping position-only staff label "
+                                          f"({employee_recognizer.get_employee_id(tid)}).")
+                                    employee_recognizer.release_track(tid)
+                                    withheld_staff_crossings.discard(tid)
+                                    is_confirmed = False
+                                    emp_match = None
 
                             if emp_match:
                                 emp_id, emp_conf = emp_match
-                                # Anchor physical location for spatial continuity across ByteTrack ID flips
-                                staff_spatial_anchors[emp_id] = {
-                                    "center": (fcx, fcy),
-                                    "body_center": ((ix1 + ix2) * 0.5, (iy1 + iy2) * 0.5),
-                                    "last_seen": now_ts,
-                                    "last_track_id": tid,
-                                }
-                                # Enforce single physical body: clear previous track mappings for emp_id
-                                for otid, oeid in list(employee_recognizer.track_to_employee.items()):
-                                    if oeid == emp_id and otid != tid:
-                                        employee_recognizer.track_to_employee.pop(otid, None)
-                                employee_recognizer.track_to_employee[tid] = emp_id
+                                if match_from_face:
+                                    # Anchor physical location for spatial continuity across ByteTrack ID flips
+                                    # (evaluate_track_face already mapped the track, face-verified).
+                                    staff_spatial_anchors[emp_id] = {
+                                        "center": (fcx, fcy),
+                                        "body_center": ((ix1 + ix2) * 0.5, (iy1 + iy2) * 0.5),
+                                        "last_seen": now_ts,
+                                        "last_track_id": tid,
+                                    }
                                 is_confirmed = True
 
                                 if obj_id not in announced_staff_tracks:
                                     announced_staff_tracks.add(obj_id)
                                     emp_label = employee_names.get(emp_id, emp_id)
-                                    print(f"[+] Biometrics: Verified Staff {emp_label} ({emp_id}) on Track #{obj_id} (conf: {emp_conf:.2f})")
+                                    how = "Verified" if match_from_face else "Position-linked (unverified)"
+                                    print(f"[+] Biometrics: {how} Staff {emp_label} ({emp_id}) on Track #{obj_id} (conf: {emp_conf:.2f})")
                                     employee_dept_tracker.promote_track_to_employee(tid, emp_id, emp_label, now_ts)
                                 else:
                                     emp_label = employee_names.get(emp_id, emp_id)
 
                                 # Did this track cross the entry line before its face was recognized?
                                 crossed_now = False
+                                if match_from_face and tid in withheld_staff_crossings:
+                                    # Crossed earlier while only position-labelled; the face now confirms it.
+                                    withheld_staff_crossings.discard(tid)
+                                    crossed_now = True
                                 if obj_id in pending_line_crossings:
                                     pending_line_crossings.pop(obj_id, None)
                                     zone_manager.mark_employee_crossing(obj_id)
@@ -5415,7 +5446,7 @@ def run_local_detector(
                                 record_staff_face_punch(
                                     emp_id, emp_conf, now_ts,
                                     box=tracked_objects.get(obj_id), face_box=(cx1, cy1, cx2, cy2),
-                                    crossed_entry_line=crossed_now,
+                                    crossed_entry_line=crossed_now, track_id=obj_id,
                                 )
                             elif not is_confirmed and not employee_recognizer.is_track_employee(tid):
                                 # 2. Process as customer visitor ONLY if definitively NOT a staff member
@@ -5584,10 +5615,10 @@ def run_local_detector(
                             if not face_tag:
                                 is_staff = False
                                 emp_id = None
-                                employee_recognizer.track_to_employee.pop(str(obj_id), None)
+                                employee_recognizer.release_track(str(obj_id))
                                 break
 
-                if not is_staff:
+                if not is_staff and not employee_recognizer.face_rejected(str(obj_id)):
                     # Spatial Continuity Fallback: Check if this body box is seated at an active staff anchor
                     bcx, bcy = (ix1 + ix2) * 0.5, (iy1 + iy2) * 0.5
                     active_track_ids_str = {str(k) for k in tracked_objects.keys()}
@@ -5607,15 +5638,14 @@ def run_local_detector(
                         if (now_ts - anchor["last_seen"]) < 45.0:
                             anchor_pos = anchor.get("body_center", anchor["center"])
                             if math.hypot(bcx - anchor_pos[0], bcy - anchor_pos[1]) < 50.0:
-                                # Enforce 1 physical body: clear any other tracks mapped to this employee
-                                for otid, oeid in list(employee_recognizer.track_to_employee.items()):
-                                    if oeid == s_eid and otid != str(obj_id):
-                                        employee_recognizer.track_to_employee.pop(otid, None)
+                                # Position-only label: excluded from visitor counts, but never punches attendance.
                                 is_staff = True
                                 emp_id = s_eid
-                                employee_recognizer.track_to_employee[str(obj_id)] = s_eid
-                                anchor["last_seen"] = now_ts
-                                anchor["last_track_id"] = str(obj_id)
+                                employee_recognizer.assign_track(str(obj_id), s_eid, face_verified=False)
+                                # Don't let a guessed track keep the anchor alive at a doorway (label hopping).
+                                if not is_entrance:
+                                    anchor["last_seen"] = now_ts
+                                    anchor["last_track_id"] = str(obj_id)
                                 emp_label = employee_names.get(s_eid, s_eid)
                                 employee_dept_tracker.promote_track_to_employee(str(obj_id), s_eid, emp_label, now_ts)
                                 break
@@ -5983,7 +6013,10 @@ def run_local_detector(
                     pending_line_crossings.pop(cid, None)
                     print(f"[*] Staff member {emp_label} (#{cid}, EMP: {emp_id}) crossed Entry Line! Excluded from visitor footfall.")
                     if emp_id:
-                        record_staff_face_punch(emp_id, 0.95, now_ts, box=tracked_objects.get(cid), crossed_entry_line=True)
+                        record_staff_face_punch(
+                            emp_id, 0.95, now_ts, box=tracked_objects.get(cid),
+                            crossed_entry_line=True, track_id=cid,
+                        )
                     continue
 
                 # Check B: Has the person sustained presence for >= ENTRY_CONFIRM_SECONDS? (Filtered bounce if exited sooner)

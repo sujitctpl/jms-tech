@@ -498,11 +498,13 @@ class EmployeeAttendanceRepository:
                     "check_out": None,
                     "check_in_image_url": lg.snapshot_url,
                     "check_out_image_url": None,
+                    "check_out_log_id": None,
                 }
                 segments.append(open_seg)
             elif open_seg is not None:
                 open_seg["check_out"] = ts
                 open_seg["check_out_image_url"] = lg.snapshot_url
+                open_seg["check_out_log_id"] = lg.id
                 open_seg = None
             else:
                 segments.append({
@@ -510,6 +512,7 @@ class EmployeeAttendanceRepository:
                     "check_out": ts,
                     "check_in_image_url": None,
                     "check_out_image_url": lg.snapshot_url,
+                    "check_out_log_id": lg.id,
                 })
         return segments
 
@@ -608,6 +611,65 @@ class EmployeeAttendanceRepository:
         self.db.refresh(daily)
         return daily
 
+    def _sync_manual_checkout(
+        self,
+        emp_obj: Employee,
+        daily: EmployeeDailyAttendance,
+        target_date: date,
+        new_out: Optional[datetime],
+    ) -> None:
+        """
+        Makes the day's punch logs agree with an owner-edited check-out. The segments (and the
+        punch state guard) are built from the logs, so editing only the daily row left the old
+        camera CHECK_OUT, and its photo, in place: the dashboard kept showing that photo and a
+        later Check Out press was treated as a repeat and ignored.
+
+        Unchanged (same minute; the form only carries minutes) -> keep the camera checkout and photo.
+        Cleared or moved -> drop the last visit's CHECK_OUT log and the checkout photo; a new time is
+        logged as a photo-less manual CHECK_OUT.
+        """
+        segments = self.get_day_segments(emp_obj.id, target_date)
+        last_seg = segments[-1] if segments else None
+        logged_out = last_seg["check_out"] if last_seg else None
+
+        unchanged = (
+            (logged_out is None and new_out is None)
+            or (
+                logged_out is not None
+                and new_out is not None
+                and abs((ensure_tz_aware(logged_out) - new_out).total_seconds()) < 60
+            )
+        )
+        if unchanged:
+            if new_out is None and daily.check_out_image_url:
+                # On duty: no checkout, so no checkout photo.
+                old_img = daily.check_out_image_url
+                daily.check_out_image_url = None
+                self.db.flush()
+                self._discard_unreferenced_snapshot(daily, old_img)
+            return
+
+        stale_photos = {daily.check_out_image_url}
+        log_id = last_seg.get("check_out_log_id") if last_seg else None
+        old_log = self.db.get(EmployeeAttendanceLog, log_id) if log_id is not None else None
+        if old_log is not None:
+            stale_photos.add(old_log.snapshot_url)
+            self.db.delete(old_log)
+        if new_out is not None:
+            self.db.add(
+                EmployeeAttendanceLog(
+                    employee_id=emp_obj.id,
+                    event_type="CHECK_OUT",
+                    confidence=1.0,
+                    timestamp=new_out,
+                    snapshot_url=None,
+                )
+            )
+        daily.check_out_image_url = None
+        self.db.flush()
+        for url in stale_photos - {None}:
+            self._discard_unreferenced_snapshot(daily, url)
+
     def override_daily_attendance(
         self,
         employee_id: str,
@@ -676,7 +738,9 @@ class EmployeeAttendanceRepository:
                 daily.entry_review = "CONFIRMED"
             if first_check_in is not None:
                 daily.first_check_in = ensure_tz_aware(first_check_in)
-            daily.last_check_out = ensure_tz_aware(last_check_out) if last_check_out is not None else None
+            new_out = ensure_tz_aware(last_check_out) if last_check_out is not None else None
+            self._sync_manual_checkout(emp_obj, daily, target_date, new_out)
+            daily.last_check_out = new_out
             daily.is_late = normalized_status == "LATE"
 
             first_in = ensure_tz_aware(daily.first_check_in)

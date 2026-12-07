@@ -1,32 +1,24 @@
 import React, { useState, useEffect } from 'react';
-import { VisitorRecord, VisitPurpose } from '../../types';
+import { VisitorRecord, VisitPurpose, VisitOutcome, VISIT_OUTCOMES } from '../../types';
+import { isSalesPurpose, isBookingPurpose } from '../../data/taggingPresets';
 import { useShowroom } from '../../context/ShowroomContext';
-import { X, Tag, UserCheck, FileText, CheckCircle2, Eye, ZoomIn, User } from 'lucide-react';
-import { PURPOSE_COLORS } from '../../data/seedData';
+import { X, UserCheck, CheckCircle2, ZoomIn, User } from 'lucide-react';
 
 interface TagVisitorModalProps {
   visitor: VisitorRecord | null;
   onClose: () => void;
 }
 
-const PURPOSES: VisitPurpose[] = [
-  'Test Ride',
-  'Vehicle Enquiry',
-  'Booking',
-  'Service',
-  'Vehicle Delivery',
-  'Spare Parts',
-  'General Enquiry',
-  'Other',
-];
-
 export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClose }) => {
-  const { tagVisitor, employees } = useShowroom();
+  const { tagVisitor, employees, activePurposes, purposeColorMap, taggingConfig } = useShowroom();
 
-  const [selectedPurpose, setSelectedPurpose] = useState<VisitPurpose>('Vehicle Enquiry');
+  const [selectedPurpose, setSelectedPurpose] = useState<VisitPurpose>('');
   const [selectedSalesperson, setSelectedSalesperson] = useState<string>('');
+  const [selectedOutcome, setSelectedOutcome] = useState<VisitOutcome | null>(null);
   const [notes, setNotes] = useState<string>('');
   const [isSaved, setIsSaved] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [isZoomed, setIsZoomed] = useState(false);
 
   const formatDate = (dateStr?: string) => {
@@ -57,29 +49,58 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
 
   useEffect(() => {
     if (visitor) {
-      setSelectedPurpose(visitor.visitPurpose || 'Vehicle Enquiry');
-      setSelectedSalesperson(visitor.assignedSalesperson || employees[0]?.name || '');
-
-      const currentZoneEntries = visitor.zoneDwell && Object.keys(visitor.zoneDwell).length > 0
-        ? Object.entries(visitor.zoneDwell)
-        : [[visitor.zoneEntered || 'Main Showroom', `${visitor.durationMinutes || 1} mins`]];
-      const zSummary = currentZoneEntries.map(([z, t]) => `${z} (${t})`).join(', ');
-
-      let initNotes = visitor.notes || '';
-      if (!initNotes || initNotes.includes('via CCTV AI Detection Line') || initNotes.includes('AI Face Detection')) {
-        initNotes = `Walk-in visitor tracked via CCTV AI Detection Line. Time spent in zone: ${zSummary}.`;
-      }
-      setNotes(initNotes);
+      const defaultPurpose = taggingConfig.requireManualPurpose
+        ? ''
+        : (activePurposes[0]?.label || '');
+      setSelectedPurpose(visitor.visitPurpose || defaultPurpose);
+      setSelectedSalesperson(visitor.assignedSalesperson || '');
+      setSelectedOutcome(visitor.visitOutcome ?? (isBookingPurpose(visitor.visitPurpose) ? 'Booked' : null));
+      // Staff notes only. The system notes (tracker tokens, exit-match scores) are read-only here:
+      // editing them broke exit attribution for tagged visitors.
+      setNotes(visitor.staffNotes || '');
       setIsSaved(false);
+      setIsSaving(false);
+      setSaveError(null);
       setIsZoomed(false);
     }
-  }, [visitor, employees]);
+  }, [visitor, taggingConfig.requireManualPurpose, activePurposes]);
 
   if (!visitor) return null;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const displayPurposes = activePurposes.some((p) => p.label === visitor.visitPurpose) || !visitor.visitPurpose
+    ? activePurposes
+    : [
+        ...activePurposes,
+        {
+          id: `legacy_${visitor.visitPurpose}`,
+          label: visitor.visitPurpose,
+          color: purposeColorMap[visitor.visitPurpose] || '#94a3b8',
+          isActive: true,
+        },
+      ];
+
+  // Outcome applies to sales visits only; after-sales purposes (service, spares, delivery) clear it.
+  const selectedPurposeOpt = displayPurposes.find((p) => p.label === selectedPurpose);
+  const showOutcome = !!selectedPurpose && isSalesPurpose(selectedPurposeOpt ?? { label: selectedPurpose });
+
+  const choosePurpose = (label: string) => {
+    setSelectedPurpose(label);
+    if (isBookingPurpose(label)) setSelectedOutcome('Booked');
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    tagVisitor(visitor.id, selectedPurpose, selectedSalesperson, notes);
+    if (!selectedPurpose || isSaving) return;
+    setSaveError(null);
+    setIsSaving(true);
+    const result = await tagVisitor(
+      visitor.id, selectedPurpose, selectedSalesperson, notes, showOutcome ? selectedOutcome : null,
+    );
+    setIsSaving(false);
+    if (!result.ok) {
+      setSaveError(result.error || 'Could not save the visitor tag.');
+      return;
+    }
     setIsSaved(true);
     setTimeout(() => {
       onClose();
@@ -234,14 +255,13 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
                 Select Visit Purpose
               </label>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                {PURPOSES.map((purpose) => {
-                  const isSelected = selectedPurpose === purpose;
-                  const color = PURPOSE_COLORS[purpose];
+                {displayPurposes.map((purposeOpt) => {
+                  const isSelected = selectedPurpose === purposeOpt.label;
                   return (
                     <button
-                      key={purpose}
+                      key={purposeOpt.id}
                       type="button"
-                      onClick={() => setSelectedPurpose(purpose)}
+                      onClick={() => choosePurpose(purposeOpt.label)}
                       className={`p-2.5 rounded-xl text-xs font-bold border text-center transition flex flex-col items-center justify-center gap-1.5 active:scale-95 ${
                         isSelected
                           ? 'border-blue-600 bg-blue-50/90 text-blue-900 shadow-xs ring-2 ring-blue-500/30'
@@ -250,19 +270,57 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
                     >
                       <span
                         className="w-2.5 h-2.5 rounded-full shrink-0"
-                        style={{ backgroundColor: color }}
+                        style={{ backgroundColor: purposeOpt.color }}
                       />
-                      <span className="truncate">{purpose}</span>
+                      <span className="truncate w-full">{purposeOpt.label}</span>
                     </button>
                   );
                 })}
               </div>
             </div>
 
+            {/* Visit Outcome (sales visits only) */}
+            {showOutcome && (
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-2">
+                  Did they book?
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  {VISIT_OUTCOMES.map((o) => {
+                    const isSelected = selectedOutcome === o;
+                    const tone =
+                      o === 'Booked'
+                        ? 'border-emerald-600 bg-emerald-50 text-emerald-900 ring-emerald-500/30'
+                        : o === 'Follow-up'
+                          ? 'border-amber-500 bg-amber-50 text-amber-900 ring-amber-500/30'
+                          : 'border-slate-500 bg-slate-100 text-slate-900 ring-slate-500/30';
+                    return (
+                      <button
+                        key={o}
+                        type="button"
+                        aria-pressed={isSelected}
+                        onClick={() => setSelectedOutcome(isSelected ? null : o)}
+                        className={`p-2.5 rounded-xl text-xs font-bold border text-center transition active:scale-95 ${
+                          isSelected
+                            ? `${tone} shadow-xs ring-2`
+                            : 'border-slate-200/80 bg-slate-50/70 text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        {o}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="text-[11px] text-slate-500 mt-1.5">
+                  Used for walk-in to booking conversion. Leave blank if not known yet.
+                </p>
+              </div>
+            )}
+
             {/* Assigned Salesperson */}
             <div>
               <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">
-                Assign Sales / Floor Consultant
+                {taggingConfig.staffFieldLabel}
               </label>
               <div className="relative">
                 <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
@@ -273,7 +331,7 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
                   onChange={(e) => setSelectedSalesperson(e.target.value)}
                   className="w-full pl-10 pr-3.5 py-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-blue-600 focus:ring-2 focus:ring-blue-100 outline-none transition font-semibold text-slate-800"
                 >
-                  {employees.length === 0 && <option value="">No registered staff available</option>}
+                  <option value="">Unassigned</option>
                   {employees.map((emp) => (
                     <option key={emp.id} value={emp.name}>
                       {emp.name} — {emp.role} ({emp.department})
@@ -286,14 +344,15 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
             {/* Visit Notes */}
             <div>
               <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">
-                Customer Notes / Model Inquired
+                {taggingConfig.notesFieldLabel}
               </label>
               <div className="relative">
                 <textarea
                   value={notes}
                   onChange={(e) => setNotes(e.target.value)}
                   rows={3}
-                  placeholder="e.g. Interested in Honda Activa 125 Disc. Requested loan quote with ₹20,000 down-payment."
+                  maxLength={500}
+                  placeholder={taggingConfig.notesPlaceholder}
                   className="w-full p-3 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-blue-600 focus:ring-2 focus:ring-blue-100 outline-none transition resize-none font-medium text-slate-800"
                 />
               </div>
@@ -331,6 +390,12 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
               </div>
             </div>
 
+            {saveError && (
+              <p className="text-xs text-rose-600 font-semibold bg-rose-50 border border-rose-200 rounded-xl px-3 py-2">
+                {saveError}
+              </p>
+            )}
+
             {/* Actions */}
             <div className="flex gap-2.5 pt-2">
               <button
@@ -342,9 +407,10 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
               </button>
               <button
                 type="submit"
-                className="flex-1 py-2.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white font-bold rounded-xl text-xs border border-blue-400/30 shadow-md shadow-blue-500/20 transition active:scale-95"
+                disabled={!selectedPurpose || isSaving}
+                className="flex-1 py-2.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 disabled:opacity-45 disabled:cursor-not-allowed text-white font-bold rounded-xl text-xs border border-blue-400/30 shadow-md shadow-blue-500/20 transition active:scale-95"
               >
-                Save & Assign Purpose
+                {isSaving ? 'Saving...' : 'Save & Assign Purpose'}
               </button>
             </div>
           </form>

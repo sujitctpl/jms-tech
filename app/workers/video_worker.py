@@ -413,28 +413,10 @@ class VideoWorker(threading.Thread):
 
                 for exit_person in new_exits:
                     tid_str = str(exit_person.tracker_id)
-                    # 1. Showroom Employee departure: Clock CHECK_OUT punch
+                    # 1. Showroom Employee crossing the entry line backwards: NOT a check-out.
+                    # Staff check-out happens only on an exit camera or inside the drawn exit box;
+                    # just keep staff out of the visitor-departure path.
                     if employee_recognizer.is_track_employee(tid_str):
-                        emp_id = employee_recognizer.get_employee_id(tid_str)
-                        try:
-                            from app.services.employee_service import save_attendance_snapshot_bytes
-                            snap_url = None
-                            ex1, ey1, ex2, ey2 = [int(v) for v in exit_person.box]
-                            e_crop = frame[max(0, ey1):min(frame.shape[0], ey2), max(0, ex1):min(frame.shape[1], ex2)]
-                            if e_crop.size > 0:
-                                ok_enc, buf_enc = cv2.imencode(".jpg", e_crop, [cv2.IMWRITE_JPEG_QUALITY, 90])
-                                if ok_enc:
-                                    snap_url = save_attendance_snapshot_bytes(emp_id, "CHECK_OUT", buf_enc.tobytes())
-                            emp_attendance_repo.record_attendance_event(
-                                employee_id=emp_id,
-                                camera_id=self.camera_id,
-                                event_type="CHECK_OUT",
-                                confidence=0.95,
-                                snapshot_url=snap_url,
-                            )
-                            logger.info("Staff member %s clocked CHECK_OUT on camera %s", emp_id, self.camera_id)
-                        except Exception as ex:
-                            logger.error("Failed to record employee checkout for %s: %s", emp_id, str(ex))
                         continue
 
                     # 2. Visitor departure: 4.0s minimum dwell verification ONLY for tracks that

@@ -2,29 +2,17 @@ import React, { useState } from 'react';
 import { useShowroom } from '../../context/ShowroomContext';
 import { VisitPurpose } from '../../types';
 import { X, UserPlus, Sparkles, CheckCircle2 } from 'lucide-react';
-import { PURPOSE_COLORS } from '../../data/seedData';
 
 interface QuickAddVisitorModalProps {
   isOpen: boolean;
   onClose: () => void;
 }
 
-const PURPOSES: VisitPurpose[] = [
-  'Test Ride',
-  'Vehicle Enquiry',
-  'Booking',
-  'Service',
-  'Vehicle Delivery',
-  'Spare Parts',
-  'General Enquiry',
-  'Other',
-];
-
 export const QuickAddVisitorModal: React.FC<QuickAddVisitorModalProps> = ({ isOpen, onClose }) => {
-  const { addNewVisitor, employees } = useShowroom();
+  const { addNewVisitor, employees, activePurposes, taggingConfig } = useShowroom();
 
-  const [purpose, setPurpose] = useState<VisitPurpose | ''>('Vehicle Enquiry');
-  const [salesperson, setSalesperson] = useState<string>('Rajesh Kumar');
+  const [purpose, setPurpose] = useState<VisitPurpose | ''>('');
+  const [salesperson, setSalesperson] = useState<string>('');
   const [notes, setNotes] = useState<string>('');
   const [zone, setZone] = useState<'Main Showroom' | 'Display Area' | 'Test Track' | 'Customer Lounge' | 'Service Bay'>(
     'Main Showroom'
@@ -38,7 +26,7 @@ export const QuickAddVisitorModal: React.FC<QuickAddVisitorModalProps> = ({ isOp
     addNewVisitor({
       visitPurpose: purpose ? (purpose as VisitPurpose) : null,
       assignedSalesperson: purpose ? salesperson : null,
-      notes: notes || 'Direct walk-in customer logged by front desk',
+      staffNotes: notes.trim() || null,
       zoneEntered: zone,
     });
 
@@ -88,9 +76,9 @@ export const QuickAddVisitorModal: React.FC<QuickAddVisitorModalProps> = ({ isOp
                 className="w-full px-3.5 py-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-blue-600 focus:ring-2 focus:ring-blue-100 outline-none transition font-semibold text-slate-800"
               >
                 <option value="">Leave Untagged (Tag Later)</option>
-                {PURPOSES.map((p) => (
-                  <option key={p} value={p}>
-                    {p}
+                {activePurposes.map((p) => (
+                  <option key={p.id} value={p.label}>
+                    {p.label}
                   </option>
                 ))}
               </select>
@@ -100,13 +88,14 @@ export const QuickAddVisitorModal: React.FC<QuickAddVisitorModalProps> = ({ isOp
             {purpose && (
               <div>
                 <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">
-                  Assign Salesperson
+                  {taggingConfig.staffFieldLabel}
                 </label>
                 <select
                   value={salesperson}
                   onChange={(e) => setSalesperson(e.target.value)}
                   className="w-full px-3.5 py-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-blue-600 focus:ring-2 focus:ring-blue-100 outline-none transition font-semibold text-slate-800"
                 >
+                  <option value="">Unassigned</option>
                   {employees.map((e) => (
                     <option key={e.id} value={e.name}>
                       {e.name} ({e.role})
