@@ -89,13 +89,13 @@ Detailed architectural flows, mathematical models, and sequence diagrams are doc
   - **Automatic Clothing Appearance Tagging**: Pose-located torso colour generates human-readable attire badges (e.g. *Blue / Navy Top*, *White / Light Shirt*, *Green / Olive Top*, *Checked / Patterned Shirt*).
   - **High-Resolution Departure Snapshot (`exit_avatar_url`) & Turnaround Departure Forwarding**: Grabs an un-annotated high-resolution exit crop when visitors cross the entrance line in reverse (after dwell $\ge 4.0$s). If a visitor was assigned a fresh turnaround track ID ($< 4.0$s), it is forwarded to the backend appearance engine so active showroom visitors are properly departed.
   - **Exact Tracker Token Lookup & Edge Exclusion Propagation**: Resolves `tracker_id` with strict regex word boundaries against `Tracker #N` notes, ensuring `Tracker #4` never mistakenly matches `Tracker #42`. If the edge detector's exit face contradicts the local track ($< 0.40$), it drops local fallback and transmits `exclude_person_id` to prevent the backend from incorrectly re-attaching that candidate.
-  - **Evidence-Gated Edge Exit IDs**: An exit only attaches to a visitor still inside today (not departed, not from a previous day). A `person_id` / tracker sent by the edge is trusted outright only when it is the visitor's own registration tracker (the first `Tracker #N` in notes). Any other edge-supplied ID (face re-ID, handoff) needs the exit photo to back it (body `is_match` or reliable face $\ge 0.52$); otherwise the exit goes to the normal search over all active visitors.
+  - **Evidence-Gated Edge Exit IDs & Track Reuse Guard**: An exit only attaches to a visitor still inside today (not departed, not from a previous day). A `person_id` / tracker sent by the edge is trusted outright only when it is the visitor's current visit-start tracker (`visit_start_tracker`, i.e., latest re-entry or registration `Tracker #N`) AND `same_track_as_entry` is not `false` (tracker IDs are reused after resets, and `IdentityRecoveryManager.forget_track` drops stale mappings). Any other edge-supplied ID (face re-ID, handoff) needs the exit photo to back it (body `is_match` or reliable face $\ge 0.52$ without clothing contradiction); otherwise the exit goes to the normal search over all active visitors.
   - **Edge Turnaround Face Match**: When the exiting track has no local session, the edge compares a reliable exit face against the other active sessions and against the visitor vector store, both at cosine $\ge 0.65$. If neither matches, it sends `person_id: null` and leaves the match to the backend.
-  - **Direct-Path Vetoes**: A directly addressed visitor (by `person_id` or tracker token) is rejected when a reliable exit face scores $< 0.40$, or when the body clearly contradicts ($\text{ReID} < 0.45$ and clothing $< 0.15$). The visitor is then excluded from the fallback search.
-  - **Fallback Search Order**: (1) reliable face $\ge 0.52$ with margin $\ge 0.035$, rejected only if the body clearly contradicts ($\text{ReID} < 0.40$ and clothing $< 0.20$); (2) body search, where `verify_appearance` must pass, time in store must be $\ge 7$ s and the combined score $\ge 0.48$; (3) the weak Re-ID band. If nothing passes, the exit is not attached.
+  - **Direct-Path & Face-Exit Clothing Vetoes**: A directly addressed visitor (by `person_id` or tracker token) is rejected when a reliable exit face scores $< 0.40$, when a reliable exit face $\ge 0.52$ contradicts the stored clothing (`_face_exit_clothing_veto`), or when the body clearly contradicts ($\text{ReID} < 0.45$ and clothing $< 0.15$). The visitor is then excluded from the fallback search.
+  - **Fallback Search Order**: (1) reliable face $\ge 0.52$ with margin $\ge 0.035$, rejected if the clothing contradicts (`_face_exit_clothing_veto`) or the body clearly contradicts ($\text{ReID} < 0.40$ and clothing $< 0.20$); (2) body search, where `verify_appearance` must pass, time in store must be $\ge 7$ s and the combined score $\ge 0.48$; (3) the weak Re-ID band. If nothing passes, the exit photo is saved to `unmatched_exits` for delayed recheck.
   - **Re-ID Override in Body Search**: Candidates rank by combined score, but an eligible visitor whose Re-ID beats every other eligible one by $\ge 0.08$ wins (clothing histograms are weak on the washed-out doorway camera). A smaller lead of $\ge 0.04$ (`REID_DISAGREE_MARGIN`) still wins, but the exit is flagged `Needs Review`. An override skips the $0.03$ ambiguity guard. When that guard suppresses a match, the weak band is not tried.
-  - **Grey-Zone Exit Recheck, Human Review & Undo/Merge**: Body-matched exits scoring below `EXIT_CONFIDENT_SCORE` ($0.85$)—as well as any ViT review-band match or `0.60`–`0.75` grey-zone recheck failure—are flagged `Needs Review` in notes. On an exit tie between two open records whose entry photos match at `EXIT_DUPLICATE_REID_MIN` ($0.86$), the newer visit departs and is flagged `"possible duplicate"`. Staff can **Confirm exit** (`POST /api/v1/visitors/{person_id}/confirm-exit`), **Undo exit** (`POST /api/v1/visitors/{person_id}/undo-exit`), or **Merge duplicate records** (`POST /api/v1/visitors/{person_id}/merge`) in the Visitors table. See `flow.md`.
-  - **Exit Debug Logs**: Every entry and exit decision is appended as one JSON line to `logs/exit_debug_edge.jsonl` (edge stages such as `edge_entry_confirmed`, `edge_reverse_crossing`, `edge_exit_resolved`, `edge_send_dropped`) and to `logs/exit_debug_backend.jsonl` (candidate scores, `reid_override`, `ambiguous`, `weak_band`, `resolved_to`). Crops of unresolved exits are saved to `logs/exit_debug/`. Backend logging is disabled when `APP_ENV=testing`.
+  - **Grey-Zone Exit Recheck, Delayed Recheck, Human Review & Undo/Merge**: Body-matched exits scoring below `EXIT_CONFIDENT_SCORE` ($0.85$)—as well as any ViT review-band match or `0.60`–`0.75` grey-zone recheck failure—are flagged `Needs Review` in notes. `ExitRecheckScheduler` (`app/services/exit_recheck_service.py`) also re-examines **"Likely"** exits 30 and 60 minutes later (`EXIT_DELAYED_RECHECK_MINUTES`) against `unmatched_exits` photos, replacing a misattributed exit when a later photo leads by `EXIT_DELAYED_RECHECK_MARGIN` ($0.06$) and flagging it `Needs Review` (logged to `logs/exit_recheck.jsonl`). On an exit tie between two open records whose entry photos match at `EXIT_DUPLICATE_REID_MIN` ($0.86$), the newer visit departs and is flagged `"possible duplicate"`. Staff can **Confirm exit** (`POST /api/v1/visitors/{person_id}/confirm-exit`), **Undo exit** (`POST /api/v1/visitors/{person_id}/undo-exit`), **Merge duplicate records** (`POST /api/v1/visitors/{person_id}/merge`), or **Mark as Employee** (`POST /api/v1/visitors/{person_id}/mark-employee`) in the Visitors table. See `flow.md`.
+  - **Exit Debug Logs**: Every entry and exit decision is appended as one JSON line to `logs/exit_debug_edge.jsonl` (edge stages such as `edge_entry_confirmed`, `edge_reverse_crossing`, `edge_exit_resolved`, `edge_send_dropped`), `logs/exit_debug_backend.jsonl` (candidate scores, `reid_override`, `ambiguous`, `weak_band`, `resolved_to`), and `logs/exit_recheck.jsonl` (delayed recheck outcomes). Crops of unresolved exits are saved to `logs/exit_debug/`. Backend logging is disabled when `APP_ENV=testing`.
   - **Edge-Supplied IDs on `/visitors/detect`**: The edge links tracks to visitors at face cosine $0.55$. Before the backend reuses that `person_id` and overwrites the stored entry photo, it checks the new crop against the stored entry photo with `verify_appearance`. On a mismatch, the track is treated as a separate person.
   - **Stale Prior-Day Visit Auto-Closure**: Visitors with unclosed visits from previous calendar days are automatically marked as `"Timed out"` (`is_expired = True`) before matching today's exits, eliminating false departure attachments to legacy records.
   - **Safe Collision-Resistant Visitor ID Minting**: Sequential count-based ID minting (`VIS-2026-XXXX`) performs database uniqueness collision checks (`_mint_person_id`) to prevent silent ID collisions and record overwrites.
@@ -184,7 +184,9 @@ jms/
 │   ├── main.py                          # FastAPI entrypoint, lifespan & static mount
 │   ├── core/
 │   │   ├── config.py                    # Pydantic BaseSettings environment config
-│   │   └── logging.py                   # Masked logging (sanitizes RTSP credentials)
+│   │   ├── config_file.py               # Cross-process lock & atomic JSON writes for camera_config.json
+│   │   ├── logging.py                   # Masked logging (sanitizes RTSP credentials)
+│   │   └── zone_coords.py               # Normalized (0..1) & legacy pixel zone/line coordinate helpers
 │   ├── api/
 │   │   ├── routes.py                    # Centralized endpoint path constants
 │   │   └── v1/
@@ -203,13 +205,14 @@ jms/
 │   │       ├── employee.py              # Employee entity & gallery embeddings
 │   │       ├── employee_attendance.py   # Raw punches & daily attendance roll
 │   │       ├── person_identity.py       # 7-day rolling biometric identity (pgvector 512 face + 512 body Re-ID, exit_avatar_url)
+│   │       ├── unmatched_exit.py        # Unmatched entrance exit snapshots queued for delayed recheck
 │   │       ├── visitor_track.py         # Visitor tracklets
 │   │       ├── footfall_event.py        # Footfall events (UNIQUE constraint)
 │   │       ├── detection_event.py       # Frame-by-frame detections
 │   │       └── processing_run.py        # Edge worker session telemetry
 │   ├── repositories/                    # Database repositories
 │   ├── schemas/                         # Pydantic validation schemas (camera, visitor, employee, etc.)
-│   ├── services/                        # Business logic (camera, visitor, analytics, employee, retention)
+│   ├── services/                        # Business logic (camera, visitor, analytics, employee, retention, exit_recheck)
 │   ├── vision/                          # Vision pipeline (shared by backend and local_detector.py)
 │   │   ├── detector.py                  # RF-DETR & YOLO model wrapper
 │   │   ├── tracker.py                   # Multi-object tracker integration
@@ -266,8 +269,9 @@ jms/
 │   └── uploads/
 │       ├── employee_attendance/         # Employee check-in & check-out punch snapshots
 │       ├── employees/                   # Registered employee gallery photos
+│       ├── reclassified_staff/          # Archived photos of visitors reclassified as employees
 │       └── visitors/                    # 320x320 retina visitor portrait crops & SLA breach captures
-├── logs/                                # exit_debug_edge.jsonl, exit_debug_backend.jsonl, exit_debug/ crops
+├── logs/                                # exit_debug_edge.jsonl, exit_debug_backend.jsonl, exit_recheck.jsonl, visitor_reclassified.jsonl, exit_debug/ crops
 ├── tests/                               # pytest suites (in-memory SQLite via conftest.py)
 │   ├── conftest.py                      # Test DB & client fixtures
 │   ├── test_waiting_timer.py            # Waiting timer, handoff, SLA breach & monotonic bounds
@@ -276,10 +280,17 @@ jms/
 │   ├── test_identity_and_retention.py   # Rolling retention & biometric purge
 │   ├── test_entry_exit_fixes.py         # Exit matching, visitor ID minting & body-only retention regressions
 │   ├── test_exit_attribution.py         # Evidence-gated edge exit IDs, Re-ID override, latest exit score
+│   ├── test_exit_delayed_recheck.py     # Delayed recheck of Likely exits against unmatched_exits
 │   ├── test_exit_duplicate_record.py    # Duplicate open-record exit tie detection & flagging
 │   ├── test_exit_review_band.py         # ViT-B/16 review-band exit matching & Needs Review flagging
 │   ├── test_exit_review_undo.py         # Confirm exit, undo exit & review verdict logging
+│   ├── test_face_exit_clothing.py       # Face-exit clothing contradiction veto
+│   ├── test_mark_visitor_employee.py    # Reclassifying a visitor record as an employee + audit log
 │   ├── test_merge_visitors.py           # Admin visitor record merging & visit_log consolidation
+│   ├── test_track_id_reuse.py           # Track ID reuse protection (same_track_as_entry, forget_track)
+│   ├── test_departed_zone_update.py     # Zone update handling on already-departed visitors
+│   ├── test_visitor_delete.py           # Single & date-scoped visitor deletion
+│   ├── test_zone_config.py              # Normalized (0..1) zone coordinates & atomic config locking
 │   ├── test_body_reentry.py             # Same-day body-only re-entry & recent exit window
 │   ├── test_open_record_reentry.py      # Strict body re-entry onto open visitor records
 │   ├── test_same_day_reentry.py         # Same-day re-entry visit_log & duration summing
@@ -438,9 +449,9 @@ Copy `camera_config.example.json` to `camera_config.json` (or configure via the 
       "min_feet_y": 0.08,
       "entry_line": {
         "enabled": true,
-        "p1": [389, 250],
-        "p2": [551, 113],
-        "direction": "top_to_bottom"
+        "p1": [0.3039, 0.3472],
+        "p2": [0.4305, 0.1569],
+        "direction": "forward"
       }
     },
     "201": {
@@ -453,6 +464,8 @@ Copy `camera_config.example.json` to `camera_config.json` (or configure via the 
   }
 }
 ```
+
+Line points, department boxes and the exit zone are fractions of the frame (`0.0`–`1.0`), so they stay put if the stream resolution changes. Older configs with pixel values still load (see [config.md](config.md)).
 
 ### Starting the Detector (Single Camera)
 On Windows, you can start the detector for your default channel with a single click using:
@@ -743,15 +756,17 @@ All registered endpoints exposed by the FastAPI backend:
 ### Visitors & Visit Purpose Tagging
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/api/v1/visitors` | List detected visitors with photos (`avatarUrl`, `exitAvatarUrl`), timestamps, dwell times, `exitMatchConfidence`, and tagging statuses |
+| `GET` | `/api/v1/visitors` | List detected visitors with photos (`avatarUrl`, `exitAvatarUrl`), timestamps (`latestEntryAt`), dwell times, `exitMatchConfidence`, and tagging statuses |
 | `POST` | `/api/v1/visitors/detect` | Ingest edge face and body detection with best-shot snapshot, clothing appearance, and 512-D OSNet Re-ID vector |
 | `PATCH` | `/api/v1/visitors/{person_id}/tag` | Tag visitor with visit purpose (Test Ride, Vehicle Enquiry, Booking, etc.), salesperson, staff `notes` (stored in `staff_notes`, returned as `staffNotes`; omit to keep, `""` to clear; the system `notes` with tracker tokens and exit-match scores are never changed), and optional `visit_outcome` (`Booked` / `Follow-up` / `Not interested`; omit to keep, `""` to clear) |
-| `POST` | `/api/v1/visitors/update-zone` | Update live visitor zone dwell times, departure timestamp, exit portrait crop (`exit_image_base64`), multi-factor departure verification, and department |
+| `POST` | `/api/v1/visitors/update-zone` | Update live visitor zone dwell times, departure timestamp, exit portrait crop (`exit_image_base64`), `same_track_as_entry` flag, multi-factor departure verification, and department |
 | `POST` | `/api/v1/visitors/{person_id}/confirm-exit` | Staff confirms a flagged exit is the right person: clears the `Needs Review` flag, keeps the exit, appends `Exit confirmed by staff`. Verdicts (confirm and undo) are logged to `logs/exit_review_labels.jsonl` (file names and score only, no images) |
 | `POST` | `/api/v1/visitors/{person_id}/undo-exit` | Undo a wrongly recorded exit: reopens the visit, clears `exit_time`, deletes the exit photo and the review flag |
 | `POST` | `/api/v1/visitors/{person_id}/merge` | Merge two visitor records that belong to the same person (`{"merge_with": "VIS-..."}`), keeping the earlier record, absorbing `visit_log` segments, and removing the duplicate |
+| `POST` | `/api/v1/visitors/{person_id}/mark-employee` | Staff correction: reclassify a visitor record as an employee (`{"employee_id": "EMP-..."}`), removing it from visitor counts/reports, archiving photos to `static/uploads/reclassified_staff/`, and logging to `logs/visitor_reclassified.jsonl` (without creating an attendance punch) |
 | `POST` | `/api/v1/visitors/walk-in` | Manually register a walk-in visitor from showroom reception |
 | `DELETE` | `/api/v1/visitors/{person_id}` | Delete a single bounced or cancelled visitor record and purge its stored portrait snapshot |
+| `POST` | `/api/v1/visitors/clear-day` | Delete all visitor records, tracks, footfall events, `unmatched_exits`, and snapshots for a specific IST date (`?date=YYYY-MM-DD`) |
 | `POST` | `/api/v1/visitors/clear` | Clear all visitor records and purge stored visitor snapshot images |
 | `DELETE` | `/api/v1/visitors` | Reset all visitor records and purge image cache |
 
@@ -786,7 +801,7 @@ All registered endpoints exposed by the FastAPI backend:
 | Method | Endpoint | Description |
 |---|---|---|
 | `POST` | `/api/v1/attendance/punch` | Record employee check-in, check-out, or presence punch (supports optional `snapshot_base64` saved to `static/uploads/employee_attendance/`) |
-| `GET` | `/api/v1/attendance/daily` | Retrieve daily employee attendance roll, hours worked, and check-in/check-out snapshot URLs |
+| `GET` | `/api/v1/attendance/daily` | Retrieve daily employee attendance roll (or multi-day range via `?start_date=&end_date=`), hours worked, and check-in/check-out snapshot URLs |
 | `POST` | `/api/v1/attendance/override` | Manually override an employee's daily attendance status and check-in/check-out timestamps |
 
 ### Biometric Privacy & Data Retention

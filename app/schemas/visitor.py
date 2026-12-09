@@ -42,6 +42,8 @@ class VisitorResponse(BaseModel):
     waitingBreach: bool = False
     waitingFormatted: Optional[str] = None
     visitLog: List[VisitLogEntry] = Field(default_factory=list)
+    # ISO time of the most recent entry (the latest re-entry, else the first entry). The dashboard sorts on it.
+    latestEntryAt: Optional[str] = None
 
 
 class VisitorListResponse(BaseModel):
@@ -68,6 +70,10 @@ class VisitorTagRequest(BaseModel):
 
 class VisitorMergeRequest(BaseModel):
     merge_with: str = Field(..., description="Visitor ID of the other record that is the SAME person")
+
+
+class VisitorMarkEmployeeRequest(BaseModel):
+    employee_id: str = Field(..., description="Employee ID (e.g. EMP-102) this visitor record actually is")
 
 
 class VisitorDetectRequest(BaseModel):
@@ -107,6 +113,7 @@ class VisitorZoneUpdateRequest(BaseModel):
     exit_extra_images_base64: Optional[List[str]] = Field(None, description="Optional additional Base64 snapshots from the exiting track for multi-frame verification")
     body_embedding: Optional[List[float]] = Field(None, description="Optional 512-dim OSNet body ReID embedding vector")
     exclude_person_id: Optional[str] = Field(None, description="Visitor the edge already ruled out for this exit (face contradiction); never attach the exit to it")
+    same_track_as_entry: Optional[bool] = Field(None, description="Edge: the exiting track is the same unbroken track that crossed in (tracker numbers get reused after a reset, so a matching number alone is not proof). None from older edges")
 
 
 

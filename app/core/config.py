@@ -93,6 +93,14 @@ class Settings(BaseSettings):
     EXIT_RECHECK_BAND_LOW: float = 0.60# Exit matches scoring in [LOW, HIGH) get a stricter second clothing check
     EXIT_RECHECK_BAND_HIGH: float = 0.75
     EXIT_RECHECK_TORSO_MIN: float = 0.60  # Min shirt similarity (and same colour tag) for a grey-zone match to pass
+    # Delayed recheck of "Likely" exits (app/services/exit_recheck_service.py). A Likely exit is re-examined
+    # this many minutes after it happened, against exit photos that matched nobody. A later photo replaces
+    # the exit only when its Re-ID beats the current exit photo by EXIT_DELAYED_RECHECK_MARGIN and no other
+    # visitor inside at the time fits it within that margin.
+    EXIT_DELAYED_RECHECK_ENABLED: bool = True
+    EXIT_DELAYED_RECHECK_MINUTES: str = "30,60"
+    EXIT_DELAYED_RECHECK_MARGIN: float = 0.06
+    EXIT_DELAYED_RECHECK_POLL_SECONDS: int = 300
     FACE_MATCH_MARGIN: float = 0.030  # Minimum difference between Top-1 and Top-2 distinct candidate matches
     FACE_MIN_SIZE: int = 16  # Minimum face width/height in pixels (calibrated for seated/back-row staff)
     FACE_MIN_CONFIDENCE: float = 0.36  # Minimum face detector confidence to reject ears/hair/monitors

@@ -3,7 +3,7 @@ from datetime import date, datetime, timezone, timedelta
 import json
 import os
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import uuid
 import cv2
 import numpy as np
@@ -15,9 +15,10 @@ from app.db.models.person_identity import PersonIdentity
 from app.db.models.footfall_event import FootfallEvent
 from app.db.models.visitor_track import VisitorTrack
 from app.db.models.processing_run import ProcessingRun
+from app.db.models.unmatched_exit import UnmatchedExit
 from app.repositories.employee_attendance_repo import EmployeeAttendanceRepository
 from app.repositories.employee_repo import EmployeeRepository
-from app.repositories.person_identity_repo import PersonIdentityRepository
+from app.repositories.person_identity_repo import DuplicatePersonIdError, PersonIdentityRepository
 from app.schemas.visitor import (
     VisitorDetectRequest,
     VisitorDetectResponse,
@@ -77,6 +78,24 @@ def exit_dwell_implausible(zone_dwell: Optional[Dict[str, str]], created_at: Opt
 
 
 EXIT_DEBUG_DIR = os.path.join("logs", "exit_debug")
+# Exit photos that matched no visitor, kept for the delayed recheck. Inside the visitors folder so the
+# retention job purges them by age like every other snapshot.
+UNMATCHED_EXIT_DIR = os.path.join("static", "uploads", "visitors")
+
+
+def exit_time_to_datetime(exit_time: Optional[str], now: Optional[datetime] = None) -> datetime:
+    """The edge's "11:18 AM" exit time as an IST datetime on today's date (yesterday if that is in the future,
+    i.e. an exit replayed after midnight). Falls back to now. Replayed events arrive late, so the edge's time
+    is the real exit time, not the time the backend processed it."""
+    now_ist = to_ist(now) if now else datetime.now(IST)
+    try:
+        t = datetime.strptime((exit_time or "").strip(), "%I:%M %p").time()
+    except Exception:
+        return now_ist
+    dt = datetime.combine(now_ist.date(), t, tzinfo=IST)
+    if dt > now_ist + timedelta(minutes=5):
+        dt -= timedelta(days=1)
+    return dt
 
 # Exit attribution for a person_id/tracker supplied by the edge that is NOT the visitor's own registration
 # track: the edge's face re-ID (single frame, cosine >= 0.55) labelled strangers with "hub" faces, and every
@@ -99,6 +118,65 @@ def registration_tracker(notes: Optional[str]) -> Optional[str]:
     """The tracker that minted the visitor: the first 'Tracker #N' token, written at registration."""
     m = _TRACKER_TOKEN_RE.search(notes or "")
     return m.group(1) if m else None
+
+
+NOTES_MAX_LEN = 500  # the model declares notes as String(500); older databases enforce it
+NOTES_KEEP_RECENT_TRACKERS = 6
+_PURE_TRACKER_PART_RE = re.compile(r"Tracker #\d+")
+
+
+def has_tracker_token(notes: Optional[str], tracker_id: Any) -> bool:
+    """Exact 'Tracker #N' token test ('Tracker #4' must not match inside 'Tracker #42')."""
+    return bool(re.search(rf"Tracker #{re.escape(str(tracker_id))}(?!\d)", notes or ""))
+
+
+def append_note(notes: Optional[str], part: str) -> str:
+    """Appends one ' | '-separated part to system notes, always keeping it.
+
+    Long visits collect one 'Tracker #N' token per tracker switch (2,334 characters on VIS-2026-1054), and the
+    old callers skipped the write once notes passed 500 characters, silently dropping 'Needs Review' flags and
+    'Re-entry' markers. Instead, old tracker tokens are dropped first (the registration token and the latest few
+    stay), then, if still too long, the oldest middle parts; the first part and the newest parts always survive.
+    """
+    if not part:
+        return notes or ""
+    parts = [p for p in (notes or "").split(" | ") if p] + [part]
+    text = " | ".join(parts)
+    if len(text) <= NOTES_MAX_LEN:
+        return text
+    tracker_idx = [i for i, p in enumerate(parts) if _PURE_TRACKER_PART_RE.fullmatch(p)]
+    drop = set(tracker_idx[1:-NOTES_KEEP_RECENT_TRACKERS]) if len(tracker_idx) > NOTES_KEEP_RECENT_TRACKERS + 1 else set()
+    parts = [p for i, p in enumerate(parts) if i not in drop]
+    text = " | ".join(parts)
+    if len(text) <= NOTES_MAX_LEN:
+        return text
+    # Keep the first part (appearance / registration tracker) plus the newest parts that fit.
+    head = [parts[0]]
+    if len(parts) > 1 and registration_tracker(parts[0]) is None and _PURE_TRACKER_PART_RE.fullmatch(parts[1]):
+        head.append(parts[1])
+    tail: List[str] = []
+    budget = NOTES_MAX_LEN - len(" | ".join(head))
+    for p in reversed(parts[len(head):]):
+        cost = len(p) + 3
+        if cost > budget:
+            break
+        tail.insert(0, p)
+        budget -= cost
+    return " | ".join(head + tail)[:NOTES_MAX_LEN]
+
+
+_REENTRY_TRACKER_RE = re.compile(r"Re-entry #\d+ \(Tracker #(\d+)\)")
+
+
+def visit_start_tracker(notes: Optional[str]) -> Optional[str]:
+    """The tracker that started the CURRENT visit: the latest re-entry's tracker, else the registration one.
+
+    After a re-entry the registration tracker belongs to an earlier, finished visit, and tracker numbers are
+    reused (2026-12-07 18:54: VIS-2026-1075 registered on #24 at 15:53, re-entered on #1363, and a different
+    person exiting on a new #24 was trusted as the same continuous track at 45%).
+    """
+    found = _REENTRY_TRACKER_RE.findall(notes or "")
+    return found[-1] if found else registration_tracker(notes)
 
 
 def latest_exit_match_pct(notes: Optional[str]) -> Optional[float]:
@@ -284,6 +362,77 @@ class VisitorService:
             return None
         return (rec_a, rec_b, float(reid)) if t_a >= t_b else (rec_b, rec_a, float(reid))
 
+    def _face_exit_clothing_veto(
+        self,
+        cand: PersonIdentity,
+        exit_crop_img: Optional[np.ndarray],
+        exit_body_emb: Optional[np.ndarray],
+        extra_exit_crops: Optional[List[np.ndarray]],
+    ) -> Optional[dict]:
+        """Clothing check for an exit about to be attached by face alone.
+
+        ArcFace on this CCTV is weak: some stored faces look like many people (2026-12-08: VIS-2026-1062's
+        face scored 0.69 against a different man), so a cream-shirt visitor got a stranger's exit at face
+        0.545 with no clothing comparison. The face match stands unless verify_appearance vetoes the pair
+        (clearly different shirt, trousers or hair). Returns the body comparison when it vetoed, else None.
+        With no entry photo there is no clothing evidence, so nothing is vetoed.
+        """
+        if exit_crop_img is None:
+            return None
+        c_path = (getattr(cand, "avatar_url", None) or "").lstrip("/").split("?")[0]
+        cand_crop = cv2.imread(c_path) if c_path and os.path.isfile(c_path) else None
+        if cand_crop is None:
+            return None
+        try:
+            reid_s, cloth_s, _, _ = self.body_embedder.verify_appearance(
+                crop1=exit_crop_img,
+                crop2=cand_crop,
+                emb1=exit_body_emb,
+                emb2=None,
+                extra_crops1=extra_exit_crops or None,
+            )
+        except Exception as e:
+            logger.warning("Clothing check for face exit match %s failed: %s", cand.person_id, e)
+            return None
+        veto = getattr(self.body_embedder, "last_veto", None)
+        # face_conflict re-runs a face comparison; the face decision was already made by the caller.
+        if not veto or veto.startswith("face_conflict"):
+            return None
+        return {"pid": cand.person_id, "reid": round(float(reid_s), 3), "cloth": round(float(cloth_s), 3),
+                "veto": veto}
+
+    def _continuous_track_note(
+        self, reid: float, cloth: float, score: float, is_match: bool, veto: Optional[str]
+    ) -> Tuple[str, Optional[str]]:
+        """Exit note for the visit's own unbroken track, plus a review reason when its photos disagree.
+
+        verify_appearance caps non-matches at 0.45 (and penalises vetoes) so they never pass the search's
+        0.48 bar. That cap is not a similarity: on a continuous track it showed a real match (Re-ID 82%,
+        cloth 97%, VIS-2026-1065) as "45% low confidence". Report the uncapped photo score instead.
+        The track stays the evidence, but when the photos clearly disagree (a veto, or Re-ID below the band
+        where same-person front/back views fall) a tracker ID swap between two people is possible, so staff
+        confirm it.
+        """
+        if veto:
+            # The veto zeroed/clamped clothing; Re-ID is the only undistorted number.
+            pct = reid
+            note = f"Exit Match: {pct*100:.1f}% (Re-ID: {reid*100:.0f}%, Continuous Track)"
+        else:
+            pct = score if is_match else 0.60 * reid + 0.40 * cloth
+            note = f"Exit Match: {pct*100:.1f}% (Re-ID: {reid*100:.0f}%, Cloth: {cloth*100:.0f}%, Continuous Track)"
+        review_cfg = getattr(self.body_embedder, "review_band", None)
+        weak_reid = float(review_cfg["reid_min"]) if review_cfg else clothing_color.WEAK_REID_MIN
+        review = None
+        if veto and veto.startswith("face_conflict"):
+            review = f"continuous track {reid*100:.0f}% Re-ID, face angle differed, please confirm"
+        elif veto:
+            what = {"incompatible_torso": "shirt colour differs", "legs_contradict": "trousers differ",
+                    "head_contradiction": "hair/headwear differs"}.get(veto.split("(")[0], "appearance differs")
+            review = f"continuous track, but {what}, please confirm"
+        elif not is_match and reid < weak_reid:
+            review = f"continuous track, but appearance differs (Re-ID {reid*100:.0f}%), please confirm"
+        return note, review
+
     def _recheck_exit_match(
         self, record: PersonIdentity, exit_crop: Optional[np.ndarray], trusted: bool = False
     ) -> Optional[str]:
@@ -366,9 +515,7 @@ class VisitorService:
             note += f" (Tracker #{req.tracker_id})"
         if similarity and similarity > 0:
             note += f" | Entry Match: {similarity*100:.1f}%"
-        new_notes = f"{record.notes} | {note}" if record.notes else note
-        if len(new_notes) <= 500:
-            record.notes = new_notes
+        record.notes = append_note(record.notes, note)
         self.db.add(record)
         self.db.commit()
         self.db.refresh(record)
@@ -482,7 +629,9 @@ class VisitorService:
             for r_crop, r_emb, is_latest_exit in refs:
                 res = tuple(self.body_embedder.verify_appearance(crop1=crop, crop2=r_crop, emb1=curr_emb, emb2=r_emb))
                 res = (float(res[0]), float(res[1]), float(res[2]), bool(res[3]))
-                if best is None or res[0] > best[0]:
+                # A photo that matches beats a higher-Re-ID photo that was vetoed (e.g. a jacket taken off
+                # since the entry photo): otherwise the veto hides a genuine match on the latest exit photo.
+                if best is None or (res[3], res[0]) > (best[3], best[0]):
                     best = res
                 if is_latest_exit and res[3] and since_exit is not None and 0 <= since_exit <= recent_window:
                     recent_exit = True
@@ -621,6 +770,14 @@ class VisitorService:
                         pass
 
         visit_segs = self._load_visit_log(record)
+        latest_entry_at = None
+        if visit_segs:
+            try:
+                latest_entry_at = datetime.fromisoformat(visit_segs[-1]["in"]).astimezone(IST).isoformat()
+            except Exception:
+                latest_entry_at = None
+        if latest_entry_at is None and created_ist:
+            latest_entry_at = created_ist.isoformat()
         visit_log_out = []
         for idx, seg in enumerate(visit_segs):
             out_str = self._fmt_clock(seg["out"])
@@ -749,8 +906,9 @@ class VisitorService:
                         im1 = cv2.imread(clean_c1)
                         im2 = cv2.imread(clean_c2)
                         if im1 is not None and im2 is not None:
-                            _, _, score, _ = self.body_embedder.verify_appearance(im1, im2)
-                            exit_match_conf = round(score, 3)
+                            _, _, score, same = self.body_embedder.verify_appearance(im1, im2)
+                            # A non-match score is capped at 0.45 and is not a similarity: show nothing.
+                            exit_match_conf = round(score, 3) if same else None
                 except Exception:
                     pass
 
@@ -787,6 +945,7 @@ class VisitorService:
             waitingBreach=waiting_breach,
             waitingFormatted=waiting_formatted,
             visitLog=visit_log_out,
+            latestEntryAt=latest_entry_at,
         )
 
     def list_visitors(
@@ -1055,12 +1214,45 @@ class VisitorService:
         except Exception:
             pass
 
+    def _store_unmatched_exit(
+        self, payload: VisitorZoneUpdateRequest, exit_crop: Optional[np.ndarray], now_utc: datetime
+    ) -> bool:
+        """Keep an exit that matched nobody, so the delayed recheck can give it to the right visitor later."""
+        if exit_crop is None or exit_crop.size == 0:
+            return False
+        try:
+            exit_at = exit_time_to_datetime(payload.exit_time, now_utc)
+            os.makedirs(UNMATCHED_EXIT_DIR, exist_ok=True)
+            filename = f"UNMATCHED_{int(now_utc.timestamp() * 1000)}_t{payload.tracker_id or 'x'}.jpg"
+            cv2.imwrite(os.path.join(UNMATCHED_EXIT_DIR, filename), exit_crop, [cv2.IMWRITE_JPEG_QUALITY, 95])
+            self.db.add(UnmatchedExit(
+                exit_at=exit_at, exit_time=exit_at.strftime("%I:%M %p"), tracker_id=payload.tracker_id,
+                image_url=f"/{UNMATCHED_EXIT_DIR.replace(os.sep, '/')}/{filename}", source="suppressed",
+            ))
+            self.db.commit()
+            return True
+        except Exception as e:
+            self.db.rollback()
+            logger.warning("Could not store unmatched exit for tracker %s: %s", payload.tracker_id, e)
+            return False
+
     def update_visitor_zone(self, payload: VisitorZoneUpdateRequest) -> Optional[VisitorResponse]:
         """Updates real-time zone dwell durations, active zone, and departure time for a visitor."""
         record = None
         excluded_pid = getattr(payload, "exclude_person_id", None)
         if payload.person_id and payload.person_id != excluded_pid:
             record = self.repo.get_by_person_id(payload.person_id)
+            # A routine (non-exit) update for a visitor who already left is stale: the edge re-linked a new
+            # track to them (2026-12-08: VIS-2026-1041 picked up Tracker #58 after departing, and 1046 picked
+            # up #121/#154, the tracks of other visitors). Applying it would add another person's tracker
+            # token, zone dwell and waiting time, and could replace the entry photo. Re-entry goes through
+            # /detect; here, fall back to the tracker lookup over visitors still inside.
+            if record and not payload.exit_time and (record.exit_time is not None or record.is_expired):
+                logger.info(
+                    "Ignoring zone update for departed visitor %s from tracker %s.",
+                    record.person_id, payload.tracker_id,
+                )
+                record = None
         now_utc = datetime.now(timezone.utc)
         if not record and payload.tracker_id:
             # LIKE alone is a substring match ("Tracker #4" also hits "Tracker #42"),
@@ -1173,9 +1365,16 @@ class VisitorService:
                 dbg["direct_rejected"] = "visitor not inside today"
                 record = None
             else:
-                # Same continuous track that registered the visitor: the tracker itself is the evidence.
-                direct_trusted = bool(payload.tracker_id) and registration_tracker(record.notes) == str(payload.tracker_id)
+                # Same continuous track that started this visit: the tracker itself is the evidence. A matching
+                # number is not enough on its own (numbers are reused after a tracker reset), so the edge must
+                # also confirm the track is unbroken since the entry; older edges send None.
+                direct_trusted = (
+                    bool(payload.tracker_id)
+                    and visit_start_tracker(record.notes) == str(payload.tracker_id)
+                    and payload.same_track_as_entry is not False
+                )
                 dbg["direct_trusted"] = direct_trusted
+                dbg["same_track_as_entry"] = payload.same_track_as_entry
 
         direct_face_sim: Optional[float] = None
         direct_body_match = False
@@ -1192,6 +1391,17 @@ class VisitorService:
                         record.person_id,
                         sim,
                     )
+                    vetoed_pids.add(record.person_id)
+                    record = None
+                elif sim >= DIRECT_EXIT_FACE_EVIDENCE and (clothing_veto := self._face_exit_clothing_veto(
+                        record, exit_crop_img, exit_body_emb, extra_exit_crops)):
+                    # Face alone would accept this ID, but the clothes clearly differ: not face evidence.
+                    logger.warning(
+                        "Face exit match for %s (sim %.3f) rejected: clothing contradicts (%s).",
+                        record.person_id, sim, clothing_veto["veto"],
+                    )
+                    dbg["direct_face_clothing_veto"] = clothing_veto
+                    direct_face_sim = None
                     vetoed_pids.add(record.person_id)
                     record = None
                 else:
@@ -1236,30 +1446,30 @@ class VisitorService:
                     vetoed_pids.add(record.person_id)
                     record = None
                     exit_match_note = None
-                elif exit_match_note is None:
-                    if not is_match and _direct_veto:
-                        # verify_appearance penalized app_score (e.g. reid * 0.15) and zeroed/clamped cloth;
-                        # on a trusted continuous track, report the unpenalized Re-ID score instead of e.g. 12%.
-                        exit_match_note = f"Exit Match: {reid_s*100:.1f}% (Re-ID: {reid_s*100:.0f}%, Continuous Track)"
-                        if _direct_veto.startswith("face_conflict"):
-                            forced_review_reason = (
-                                f"continuous track {reid_s*100:.0f}% Re-ID, face angle differed — please confirm"
-                            )
-                    else:
-                        exit_match_note = f"Exit Match: {app_score*100:.1f}% (Re-ID: {reid_s*100:.0f}%, Cloth: {clothing_s*100:.0f}%)"
+                elif direct_trusted:
+                    # The unbroken track is the evidence; the photo comparison is reported alongside it.
+                    exit_match_note, track_review = self._continuous_track_note(
+                        reid_s, clothing_s, app_score, bool(is_match), _direct_veto)
+                    forced_review_reason = forced_review_reason or track_review
 
-        # An ID the edge supplied from anything other than the registering track (face re-ID, handoff)
-        # must be backed by the exit photo. Without that, fall through to the normal search over everyone
-        # still inside, where this visitor is scored by the same rules as the others (no veto).
+        # An ID the edge supplied from anything other than the registering track (face re-ID, handoff,
+        # a tracker token) is only a hint unless a reliable face backs it. Fall through to the normal search
+        # over everyone still inside, where this visitor is scored by the same rules as the others (no veto)
+        # and the ambiguity guard and Re-ID override apply. Accepting a lone body is_match here skipped both:
+        # a similar-looking visitor who scored higher never got compared.
         if (record and payload.exit_time and not direct_trusted and exit_crop_img is not None
-                and not direct_body_match
                 and not (direct_face_sim is not None and direct_face_sim >= DIRECT_EXIT_FACE_EVIDENCE)):
             logger.info(
-                "Edge-supplied exit ID %s (tracker %s) not supported by the exit photo; searching all active visitors.",
+                "Edge-supplied exit ID %s (tracker %s) is not the visit's own track and has no face evidence; "
+                "searching all active visitors (body match %s).",
                 record.person_id,
                 payload.tracker_id,
+                direct_body_match,
             )
-            dbg["direct_rejected"] = "no matching evidence for edge-supplied ID"
+            dbg["direct_rejected"] = (
+                "edge-supplied ID scored in the full search" if direct_body_match
+                else "no matching evidence for edge-supplied ID"
+            )
             record = None
             exit_match_note = None
 
@@ -1337,11 +1547,21 @@ class VisitorService:
                         elif sim > second_sim:
                             second_sim = sim
                 if best_match and best_sim >= 0.52:
-                    if len(active_cands) == 1 or (best_sim - second_sim >= 0.035):
+                    clothing_veto = self._face_exit_clothing_veto(
+                        best_match, exit_crop_img, exit_body_emb, extra_exit_crops)
+                    if clothing_veto:
+                        # Left to the body search below, which applies the same veto to this visitor.
+                        logger.warning(
+                            "Face exit match for %s (sim %.3f) rejected: clothing contradicts (%s).",
+                            best_match.person_id, best_sim, clothing_veto["veto"],
+                        )
+                        dbg["face_clothing_veto"] = {**clothing_veto, "face_sim": round(float(best_sim), 3)}
+                    elif len(active_cands) == 1 or (best_sim - second_sim >= 0.035):
                         record = best_match
-                        match_note = f"Exit Match: {best_sim*100:.1f}% (Face Sim: {best_sim*100:.1f}%)"
-                        if match_note not in (record.notes or ""):
-                            record.notes = f"{record.notes} | {match_note}" if record.notes else match_note
+                        # Always written: readers take the latest score, so a repeat of an earlier exit's
+                        # identical text must still mark THIS exit.
+                        record.notes = append_note(
+                            record.notes, f"Exit Match: {best_sim*100:.1f}% (Face Sim: {best_sim*100:.1f}%)")
                         logger.info(
                             "Resolved entrance exit event to active showroom visitor %s via biometric face match (sim=%.3f, margin=%.3f).",
                             record.person_id,
@@ -1364,6 +1584,12 @@ class VisitorService:
                 review_cfg = getattr(self.body_embedder, "review_band", None)
                 review_band = []
                 rival_reids = {}  # person_id -> reid of plausible alternatives (no veto, clothing not contradicting)
+                # Same rule for every match path: who else inside could have been the exiting person. With
+                # nobody, the winner was picked by elimination (2026-12-08 11:08: a man whose entry was missed
+                # left last and was attached to VIS-2026-1041, the only visitor still inside).
+                plausible_pids = set()
+                plausible_cloth_min = (float(review_cfg.get("rival_cloth_min", 0.60)) if review_cfg
+                                       else float(getattr(settings, "VIT_REVIEW_RIVAL_CLOTH_MIN", 0.60)))
                 cand_crops = {}  # person_id -> entry photo, for the duplicate-record check in the ambiguity guard
                 for active_cand in active_cands:
                     if active_cand.person_id in vetoed_pids:
@@ -1437,6 +1663,8 @@ class VisitorService:
                         if _veto:
                             dbg["candidates"][-1]["veto"] = _veto
                         all_reids[active_cand.person_id] = float(reid_s)
+                        if not _veto and clothing_s >= plausible_cloth_min:
+                            plausible_pids.add(active_cand.person_id)
                         if (getattr(self.body_embedder, "allow_weak_band", True)
                                 and not is_match and time_in_store >= 7.0 and cand_crop is not None
                                 and clothing_color.WEAK_REID_MIN <= reid_s < 0.70):
@@ -1567,9 +1795,19 @@ class VisitorService:
 
                 if best_body_match:
                     record = best_body_match
-                    match_note = f"Exit Match: {best_body_sim*100:.1f}% (Re-ID: {best_reid_score*100:.0f}%, Cloth: {best_color_sim*100:.0f}%)"
-                    if match_note not in (record.notes or ""):
-                        record.notes = f"{record.notes} | {match_note}" if record.notes else match_note
+                    # "Only Candidate": no other visitor inside was a plausible alternative, so the score was
+                    # never compared against anyone. A person whose entry was missed would land here too.
+                    only_candidate = not (plausible_pids - {record.person_id})
+                    dbg["only_candidate"] = only_candidate
+                    record.notes = append_note(
+                        record.notes,
+                        f"Exit Match: {best_body_sim*100:.1f}% (Re-ID: {best_reid_score*100:.0f}%, "
+                        f"Cloth: {best_color_sim*100:.0f}%{', Only Candidate' if only_candidate else ''})",
+                    )
+                    if only_candidate and not forced_review_reason:
+                        forced_review_reason = (
+                            "no other visitor inside looked similar, so this match could not be compared, please confirm"
+                        )
                     logger.info(
                         "Resolved entrance exit event to active showroom visitor %s via Dual-Factor Re-ID & Clothing Match (score=%.3f, reid=%.3f, color=%.3f).",
                         record.person_id,
@@ -1587,6 +1825,7 @@ class VisitorService:
                 )
                 dbg["active_candidates"] = len(active_cands)
                 dbg["resolved_to"] = None
+                dbg["stored_unmatched"] = self._store_unmatched_exit(payload, exit_crop_img, now_utc)
                 _write_exit_debug(dbg, exit_crop_img)
                 return None
 
@@ -1598,8 +1837,8 @@ class VisitorService:
             _write_exit_debug(dbg)
 
         record.last_seen_at = now_utc
-        if payload.tracker_id and f"Tracker #{payload.tracker_id}" not in (record.notes or ""):
-            record.notes = f"{record.notes} | Tracker #{payload.tracker_id}" if record.notes else f"Tracker #{payload.tracker_id}"
+        if payload.tracker_id and not has_tracker_token(record.notes, payload.tracker_id):
+            record.notes = append_note(record.notes, f"Tracker #{payload.tracker_id}")
         if payload.current_zone:
             record.zone_entered = payload.current_zone
         if payload.exit_time:
@@ -1610,8 +1849,8 @@ class VisitorService:
             # instead of re-running OSNet on both photos for every departed visitor on each poll.
             # Always record THIS exit's score: a visitor can carry an older one from an exit that was later
             # re-opened, and readers take the latest (latest_exit_match_pct / VisitorsView).
-            if exit_match_note and exit_match_note not in (record.notes or ""):
-                record.notes = f"{record.notes} | {exit_match_note}" if record.notes else exit_match_note
+            if exit_match_note:
+                record.notes = append_note(record.notes, exit_match_note)
             # Grey-zone recheck: a doubtful body match is re-verified with stricter clothing evidence.
             # The exit is still recorded, but a failed recheck is flagged so staff can confirm or undo it.
             review_reason = forced_review_reason or self._recheck_exit_match(record, exit_crop_img, trusted=direct_trusted)
@@ -1622,11 +1861,7 @@ class VisitorService:
                 # not suppress it, or the dashboard shows the new exit as confirmed.
                 current_exit_notes = (record.notes or "").rsplit("Exit Match:", 1)[-1]
                 if "Needs Review" not in current_exit_notes:
-                    new_notes = f"{record.notes} | {review_note}" if record.notes else review_note
-                    if len(new_notes) > 500:  # notes column is String(500)
-                        new_notes = f"{record.notes} | Needs Review"
-                    if len(new_notes) <= 500:
-                        record.notes = new_notes
+                    record.notes = append_note(record.notes, review_note)
         if payload.zone_dwell:
             record.zone_dwell = json.dumps(payload.zone_dwell)
 
@@ -1709,7 +1944,7 @@ class VisitorService:
             if not record.notes:
                 record.notes = payload.notes_append
             elif payload.notes_append not in record.notes:
-                record.notes = f"{record.notes} | {payload.notes_append}"
+                record.notes = append_note(record.notes, payload.notes_append)
 
         self.db.add(record)
         self.db.commit()
@@ -1722,6 +1957,7 @@ class VisitorService:
         track_count = self.db.query(VisitorTrack).delete()
         run_count = self.db.query(ProcessingRun).delete()
         count = self.db.query(PersonIdentity).delete()
+        self.db.query(UnmatchedExit).delete()  # their photos are in vis_dir, removed below
         self.db.commit()
 
         # Clear edge telemetry in-memory cache
@@ -1751,7 +1987,85 @@ class VisitorService:
             "message": "All visitor records, footfall events, tracks, and face snapshots cleared successfully.",
         }
 
-    def     delete_visitor(self, person_id: str) -> bool:
+    def delete_visitors_by_date(self, day: date) -> dict:
+        """Deletes the visitors whose visit started on `day` (IST calendar date), with their tracks,
+        footfall events and snapshot files. Unlinked tracks/footfall from that day are removed too,
+        so the day's footfall counts reset the same way "clear all" resets everything."""
+        start_utc = datetime.combine(day, datetime.min.time(), tzinfo=IST).astimezone(timezone.utc)
+        end_utc = start_utc + timedelta(days=1)
+        # SQLite (tests) stores naive UTC; compare with naive bounds there.
+        naive = self.db.bind is not None and self.db.bind.dialect.name == "sqlite"
+        lo = start_utc.replace(tzinfo=None) if naive else start_utc
+        hi = end_utc.replace(tzinfo=None) if naive else end_utc
+
+        records = (
+            self.db.query(PersonIdentity)
+            .filter(PersonIdentity.created_at >= lo, PersonIdentity.created_at < hi)
+            .all()
+        )
+        deleted_files = 0
+        deleted_tracks = 0
+        deleted_footfall = 0
+        for record in records:
+            for url in (record.avatar_url, record.exit_avatar_url):
+                if not url:
+                    continue
+                try:
+                    rel_path = url.lstrip("/").split("?")[0]
+                    if os.path.exists(rel_path):
+                        os.remove(rel_path)
+                        deleted_files += 1
+                except Exception:
+                    pass
+            for t in self.db.query(VisitorTrack).filter(VisitorTrack.person_identity_id == record.id).all():
+                deleted_footfall += self.db.query(FootfallEvent).filter(FootfallEvent.visitor_track_id == t.id).delete()
+                self.db.delete(t)
+                deleted_tracks += 1
+            self.db.delete(record)
+        self.db.flush()
+
+        # Footfall/tracks from that day that were never linked to a visitor record.
+        deleted_footfall += (
+            self.db.query(FootfallEvent)
+            .filter(FootfallEvent.occurred_at >= lo, FootfallEvent.occurred_at < hi)
+            .delete(synchronize_session=False)
+        )
+        orphan_tracks = (
+            self.db.query(VisitorTrack)
+            .filter(
+                VisitorTrack.first_seen_at >= lo,
+                VisitorTrack.first_seen_at < hi,
+                VisitorTrack.person_identity_id.is_(None),
+            )
+            .all()
+        )
+        for t in orphan_tracks:
+            deleted_footfall += self.db.query(FootfallEvent).filter(FootfallEvent.visitor_track_id == t.id).delete()
+            self.db.delete(t)
+            deleted_tracks += 1
+        # Unmatched exit photos from that day (kept for the delayed recheck).
+        for u in self.db.query(UnmatchedExit).filter(UnmatchedExit.exit_at >= lo, UnmatchedExit.exit_at < hi).all():
+            try:
+                rel_path = u.image_url.lstrip("/").split("?")[0]
+                if os.path.exists(rel_path):
+                    os.remove(rel_path)
+                    deleted_files += 1
+            except Exception:
+                pass
+            self.db.delete(u)
+        self.db.commit()
+        logger.info("Deleted %d visitor records for %s.", len(records), day.isoformat())
+        return {
+            "status": "SUCCESS",
+            "date": day.isoformat(),
+            "deleted_count": len(records),
+            "deleted_tracks": deleted_tracks,
+            "deleted_footfall": deleted_footfall,
+            "deleted_files": deleted_files,
+            "message": f"Deleted {len(records)} visitor record(s) from {day.isoformat()}.",
+        }
+
+    def delete_visitor(self, person_id: str) -> bool:
         """Deletes a single visitor record, its tracks, footfall events, and snapshot image (used for bounce cancellations)."""
         record = self.repo.get_by_person_id(person_id)
         if not record:
@@ -1773,6 +2087,64 @@ class VisitorService:
         self.db.commit()
         logger.info("Deleted bounced/cancelled visitor record %s and associated footfall events.", person_id)
         return True
+
+    RECLASSIFIED_DIR = os.path.join("static", "uploads", "reclassified_staff")
+    RECLASSIFIED_LOG = os.path.join("logs", "visitor_reclassified.jsonl")
+
+    def mark_as_employee(self, person_id: str, employee_id: str) -> dict:
+        """Staff correction: this "visitor" was really an employee whose face wasn't recognised.
+
+        The visitor record, its tracks and footfall events are removed (same as delete_visitor), so the
+        person drops out of every visitor count and report and can no longer be picked as an exit match.
+        Before that, the photos are moved to static/uploads/reclassified_staff/ and the record is written to
+        logs/visitor_reclassified.jsonl, so the correction can be audited or undone by hand. No attendance
+        punch is created: the entry/exit line must never produce staff CHECK_IN/CHECK_OUT."""
+        record = self.repo.get_by_person_id(person_id)
+        if not record:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visitor '{person_id}' not found.")
+        emp = self.emp_repo.get_by_employee_id(employee_id)
+        if not emp:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Employee '{employee_id}' not found.")
+
+        os.makedirs(self.RECLASSIFIED_DIR, exist_ok=True)
+        kept_photos: Dict[str, Optional[str]] = {}
+        for key, url in (("entry_photo", record.avatar_url), ("exit_photo", record.exit_avatar_url)):
+            kept_photos[key] = None
+            if not url:
+                continue
+            src = url.lstrip("/").split("?")[0]
+            if not os.path.exists(src):
+                continue
+            dst = os.path.join(self.RECLASSIFIED_DIR, f"{emp.employee_id}_{os.path.basename(src)}")
+            try:
+                os.replace(src, dst)
+                kept_photos[key] = "/" + dst.replace(os.sep, "/")
+            except OSError as e:
+                logger.warning("Could not keep photo %s for reclassified visitor %s: %s", src, person_id, e)
+
+        audit = {
+            "ts": datetime.now(IST).isoformat(timespec="seconds"),
+            "person_id": record.person_id,
+            "employee_id": emp.employee_id,
+            "employee_name": emp.name,
+            "entered_at": to_ist(record.created_at).isoformat(timespec="seconds") if record.created_at else None,
+            "exit_time": record.exit_time,
+            "camera_source": record.camera_source,
+            "notes": record.notes,
+            "visit_log": record.visit_log,
+            **kept_photos,
+        }
+        try:
+            os.makedirs(os.path.dirname(self.RECLASSIFIED_LOG), exist_ok=True)
+            with open(self.RECLASSIFIED_LOG, "a", encoding="utf-8") as f:
+                f.write(json.dumps(audit, default=str) + "\n")
+        except OSError as e:
+            logger.warning("Could not write reclassification audit for %s: %s", person_id, e)
+
+        self.delete_visitor(person_id)
+        logger.info("Visitor %s marked as employee %s (%s) by staff; removed from visitor counts.",
+                    person_id, emp.employee_id, emp.name)
+        return {"success": True, "person_id": person_id, "employee_id": emp.employee_id, "employee_name": emp.name}
 
     APPEARANCE_REFINE_SECONDS = 60.0
 
@@ -1803,11 +2175,24 @@ class VisitorService:
             new_pid = f"VIS-2026-{candidate_num}"
         return new_pid
 
-    def create_walk_in(self, payload: WalkInCreateRequest) -> VisitorResponse:
-        new_pid = self._mint_person_id()
+    # Two requests minting at the same instant (two entrance cameras, or a camera plus a reception
+    # walk-in) can pick the same number; the loser re-mints. More than a few rounds means something else.
+    _MINT_ATTEMPTS = 5
 
-        record = self.repo.create_or_update(
-            person_id=new_pid,
+    def _create_new_visitor(self, **fields: Any) -> PersonIdentity:
+        """Mints an ID and inserts a new visitor with it, re-minting if another request took that ID first.
+        Never updates or merges into an existing visitor (create_or_update would)."""
+        for attempt in range(1, self._MINT_ATTEMPTS + 1):
+            new_pid = self._mint_person_id()
+            try:
+                return self.repo.create_new(person_id=new_pid, **fields)
+            except DuplicatePersonIdError:
+                logger.warning("Visitor ID %s was taken concurrently; minting another (attempt %d/%d).",
+                               new_pid, attempt, self._MINT_ATTEMPTS)
+        raise RuntimeError(f"Could not mint a free visitor ID after {self._MINT_ATTEMPTS} attempts")
+
+    def create_walk_in(self, payload: WalkInCreateRequest) -> VisitorResponse:
+        record = self._create_new_visitor(
             embedding=None,
             avatar_url=None,
             camera_source="Reception Manual Walk-In",
@@ -2254,8 +2639,8 @@ class VisitorService:
                     if last_seen_ist:
                         rec.exit_time = last_seen_ist.strftime("%I:%M %p")
                     note = "Exit not seen, closed at re-entry"
-                    if note not in (rec.notes or "") and len(f"{rec.notes} | {note}") <= 480:
-                        rec.notes = f"{rec.notes} | {note}" if rec.notes else note
+                    if note not in (rec.notes or ""):
+                        rec.notes = append_note(rec.notes, note)
                     rec.is_waiting = False
                 return self._reopen_visit(rec, req, now_utc, score, face_img)
 
@@ -2313,8 +2698,8 @@ class VisitorService:
                     record.camera_source = req.camera_name
                 if req.zone:
                     record.zone_entered = req.zone
-                if req.tracker_id and f"Tracker #{req.tracker_id}" not in (record.notes or ""):
-                    record.notes = f"{record.notes} | Tracker #{req.tracker_id}" if record.notes else f"Tracker #{req.tracker_id}"
+                if req.tracker_id and not has_tracker_token(record.notes, req.tracker_id):
+                    record.notes = append_note(record.notes, f"Tracker #{req.tracker_id}")
                 # Only set avatar_url if the record doesn't have one yet (preserve original clean entrance portrait)
                 if not record.avatar_url and face_img is not None and face_img.size > 0:
                     try:
@@ -2348,25 +2733,6 @@ class VisitorService:
         # ---------------------------------------------------------------------
         # 3. New Customer Arrival -> Mint ID, Save Crisp Snapshot, Add to Visit Purpose
         # ---------------------------------------------------------------------
-        new_person_id = self._mint_person_id()
-
-        # Save full-body portrait snapshot to disk with high quality (quality 95)
-        avatar_url = None
-        if face_img is not None and face_img.size > 0:
-            try:
-                os.makedirs("static/uploads/visitors", exist_ok=True)
-                now_epoch = int(datetime.now(timezone.utc).timestamp())
-                filename = f"{new_person_id}_{now_epoch}.jpg"
-                filepath = os.path.join("static", "uploads", "visitors", filename)
-                cv2.imwrite(filepath, face_img, [cv2.IMWRITE_JPEG_QUALITY, 95])
-                avatar_url = f"/static/uploads/visitors/{filename}"
-            except Exception as e:
-                logger.error("Failed to write visitor body snapshot: %s", str(e))
-
-        # If no face image was written, leave avatar_url as None so frontend displays a clean placeholder
-        if not avatar_url:
-            avatar_url = None
-
         note_text = f"AI Face Detection walk-in (Tracker #{req.tracker_id or 'auto'})"
         if getattr(req, "appearance", None):
             note_text = f"Appearance: {req.appearance} | Tracker #{req.tracker_id or 'auto'}"
@@ -2380,16 +2746,33 @@ class VisitorService:
         elif face_img is not None and face_img.size > 0:
             body_embedding = self.body_embedder.extract_embedding(face_img)
 
-        new_record = self.repo.create_or_update(
-            person_id=new_person_id,
+        # Insert first so the ID is final (it may be re-minted if another request took it), then name the
+        # snapshot after it.
+        new_record = self._create_new_visitor(
             embedding=embedding,
             body_embedding=body_embedding,
             timestamp=now_utc,
-            avatar_url=avatar_url,
+            avatar_url=None,
             camera_source=req.camera_name or "Entrance Camera",
             zone_entered=req.zone or "Main Showroom",
             notes=note_text,
         )
+        new_person_id = new_record.person_id
+
+        # Save full-body portrait snapshot to disk with high quality (quality 95). Without one, avatar_url
+        # stays None so the frontend shows a clean placeholder.
+        avatar_url = None
+        if face_img is not None and face_img.size > 0:
+            try:
+                os.makedirs("static/uploads/visitors", exist_ok=True)
+                now_epoch = int(datetime.now(timezone.utc).timestamp())
+                filename = f"{new_person_id}_{now_epoch}.jpg"
+                filepath = os.path.join("static", "uploads", "visitors", filename)
+                cv2.imwrite(filepath, face_img, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                avatar_url = f"/static/uploads/visitors/{filename}"
+            except Exception as e:
+                logger.error("Failed to write visitor body snapshot: %s", str(e))
+        new_record.avatar_url = avatar_url
         new_record.visitor_type = "New"
         new_record.exit_time = None
 
@@ -2410,7 +2793,8 @@ class VisitorService:
         if getattr(req, "waiting_breach", None) is not None:
             new_record.waiting_breach = bool(req.waiting_breach or ((new_record.waiting_seconds or 0) >= 900))
         if (
-            getattr(req, "zone_dwell", None)
+            avatar_url
+            or getattr(req, "zone_dwell", None)
             or getattr(req, "exit_time", None)
             or getattr(req, "waiting_seconds", None) is not None
         ):

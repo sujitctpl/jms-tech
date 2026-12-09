@@ -73,3 +73,80 @@ def test_visitor_cross_camera_maintains_id_and_timer():
         # Verified: Camera 2 maintains track ID #12 and continuous start time t0!
         assert id_2 == 12
         assert abs(start_2 - t0) < 0.01
+
+
+def _disk(state_file):
+    import json
+    with open(state_file, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def test_a_stale_camera_does_not_erase_another_cameras_entry():
+    # Each camera process keeps its own copy and only re-reads the file every sync_interval. Saving that
+    # whole stale copy used to erase entries other cameras had written in between.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        state_file = os.path.join(tmpdir, "s.json")
+        cam1 = CrossCameraTracker(state_file=state_file, sync_interval=3600.0)
+        cam2 = CrossCameraTracker(state_file=state_file, sync_interval=3600.0)  # never re-reads
+        now = time.time()
+        cam1.get_or_register_visitor("VIS-2026-1", 3, now, "101", now)
+        cam2.get_or_register_visitor("VIS-2026-2", 9, now, "C6", now)
+        assert set(_disk(state_file)) == {"visitor:VIS-2026-1", "visitor:VIS-2026-2"}
+
+
+def test_an_older_copy_of_the_same_person_never_replaces_a_newer_one():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        state_file = os.path.join(tmpdir, "s.json")
+        cam1 = CrossCameraTracker(state_file=state_file, sync_interval=0.0)
+        cam2 = CrossCameraTracker(state_file=state_file, sync_interval=0.0)
+        t = time.time()
+        cam1.get_or_register_visitor("VIS-2026-1", 3, t - 60, "101", t - 60)
+        cam2.get_or_register_visitor("VIS-2026-1", 9, t - 60, "201", t - 30)  # same visit, seen later
+        cam2.update_visitor_waiting("VIS-2026-1", 120.0, True, t)
+        # cam1 still holds its older copy in memory; writing it back must not undo cam2's update.
+        cam1._mark("visitor:VIS-2026-1")
+        assert cam1.flush()
+        entry = _disk(state_file)["visitor:VIS-2026-1"]
+        assert entry["last_camera"] == "201"
+        assert entry["waiting_breach"] is True
+        assert entry["last_seen_ts"] == t
+
+
+def test_a_busy_lock_delays_the_save_instead_of_losing_it():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        state_file = os.path.join(tmpdir, "s.json")
+        cam = CrossCameraTracker(state_file=state_file, sync_interval=0.0)
+        lock = state_file + ".lock"
+        with open(lock, "w") as f:
+            f.write("other camera")
+        now = time.time()
+        cam.get_or_register_visitor("VIS-2026-7", 4, now, "101", now)
+        assert not os.path.exists(state_file)  # skipped quickly, not written unlocked
+        assert cam._dirty
+        os.remove(lock)
+        assert cam.flush()
+        assert not cam._dirty
+        assert "visitor:VIS-2026-7" in _disk(state_file)
+
+
+def test_save_while_locked_does_not_stall_the_caller():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        state_file = os.path.join(tmpdir, "s.json")
+        cam = CrossCameraTracker(state_file=state_file, sync_interval=0.0)
+        with open(state_file + ".lock", "w") as f:
+            f.write("other camera")
+        started = time.perf_counter()
+        now = time.time()
+        cam.get_or_register_staff("EMP-1", "A", 1, now, "101", now)
+        assert time.perf_counter() - started < 0.5
+
+
+def test_a_corrupt_file_is_replaced_not_left_blocking_saves():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        state_file = os.path.join(tmpdir, "s.json")
+        with open(state_file, "w") as f:
+            f.write('{"visitor:VIS-2026-1": {"last_seen')
+        cam = CrossCameraTracker(state_file=state_file, sync_interval=0.0)
+        now = time.time()
+        cam.get_or_register_visitor("VIS-2026-2", 4, now, "101", now)
+        assert "visitor:VIS-2026-2" in _disk(state_file)

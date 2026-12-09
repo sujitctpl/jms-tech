@@ -7,6 +7,7 @@ from app.schemas.visitor import (
     VisitorDetectRequest,
     VisitorDetectResponse,
     VisitorListResponse,
+    VisitorMarkEmployeeRequest,
     VisitorMergeRequest,
     VisitorResponse,
     VisitorTagRequest,
@@ -125,6 +126,21 @@ def merge_visitors(
 
 
 @router.post(
+    "/{person_id}/mark-employee",
+    status_code=status.HTTP_200_OK,
+    summary="Mark a visitor record as an employee (face wasn't recognised at the entry line)",
+)
+def mark_visitor_as_employee(
+    person_id: str,
+    payload: VisitorMarkEmployeeRequest,
+    db: Session = Depends(get_db),
+):
+    """Removes the record from visitor counts; photos and details are kept in an audit log."""
+    service = VisitorService(db)
+    return service.mark_as_employee(person_id=person_id, employee_id=payload.employee_id)
+
+
+@router.post(
     "/update-zone",
     response_model=Optional[VisitorResponse],
     status_code=status.HTTP_200_OK,
@@ -171,6 +187,20 @@ def clear_all_visitors(
     """Deletes all visitor records and cleans up stored visitor snapshot images."""
     service = VisitorService(db)
     return service.clear_all_visitors()
+
+
+@router.post(
+    "/clear-day",
+    status_code=status.HTTP_200_OK,
+    summary="Delete visitors whose visit started on a given IST date",
+)
+def clear_visitors_for_day(
+    day: date = Query(..., alias="date", description="IST calendar date, YYYY-MM-DD"),
+    db: Session = Depends(get_db),
+):
+    """Deletes one day's visitor records, their tracks/footfall and snapshot images."""
+    service = VisitorService(db)
+    return service.delete_visitors_by_date(day)
 
 
 @router.delete(

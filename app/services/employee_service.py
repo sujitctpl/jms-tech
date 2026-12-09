@@ -452,27 +452,18 @@ class EmployeeService:
             message=msg,
         )
 
-    def get_daily_report(
+    def _build_report_response(
         self,
         report_date: date,
-        department: Optional[str] = None,
-        auto_mark_absent: bool = True,
+        rows: List[Any],
     ) -> DailyAttendanceReportResponse:
-        if auto_mark_absent:
-            self.attendance_repo.mark_absences(report_date)
-
-        rows = self.attendance_repo.get_daily_attendance(
-            target_date=report_date,
-            department=department,
-        )
-
         items: List[DailyAttendanceItem] = []
         present_cnt = 0
         late_cnt = 0
         absent_cnt = 0
         half_day_cnt = 0
-
         entry_review_cnt = 0
+
         for r in rows:
             items.append(self._daily_item(r.employee, r))
             if r.status == "PRESENT":
@@ -498,6 +489,35 @@ class EmployeeService:
             entry_not_captured_count=entry_review_cnt,
             records=items,
         )
+
+    def get_daily_report(
+        self,
+        report_date: date,
+        department: Optional[str] = None,
+        auto_mark_absent: bool = True,
+    ) -> DailyAttendanceReportResponse:
+        if auto_mark_absent:
+            self.attendance_repo.mark_absences(report_date)
+
+        rows = self.attendance_repo.get_daily_attendance(
+            target_date=report_date,
+            department=department,
+        )
+        return self._build_report_response(report_date, rows)
+
+    def get_attendance_range_report(
+        self,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
+        department: Optional[str] = None,
+    ) -> DailyAttendanceReportResponse:
+        """Return aggregated attendance records for an inclusive date range."""
+        rows = self.attendance_repo.get_attendance_range(
+            start_date=start_date,
+            end_date=end_date,
+            department=department,
+        )
+        return self._build_report_response(end_date or start_date or date.today(), rows)
 
     def override_attendance(self, payload: AttendanceOverrideRequest) -> DailyAttendanceItem:
         allowed = {"PRESENT", "LATE", "ABSENT", "ON_LEAVE", "HALF_DAY"}

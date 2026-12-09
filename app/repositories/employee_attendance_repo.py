@@ -432,6 +432,26 @@ class EmployeeAttendanceRepository:
     ) -> List[EmployeeDailyAttendance]:
         return self.get_daily_attendance(target_date, department=department, status=status)
 
+    def get_attendance_range(
+        self,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
+        department: Optional[str] = None,
+    ) -> List[EmployeeDailyAttendance]:
+        """Fetch daily attendance rows across an inclusive date range."""
+        query = (
+            self.db.query(EmployeeDailyAttendance)
+            .join(Employee, EmployeeDailyAttendance.employee_id == Employee.id)
+        )
+        if start_date:
+            query = query.filter(EmployeeDailyAttendance.date >= start_date)
+        if end_date:
+            query = query.filter(EmployeeDailyAttendance.date <= end_date)
+        if department:
+            query = query.filter(Employee.department == department)
+
+        return query.order_by(EmployeeDailyAttendance.date.desc(), Employee.employee_id.asc()).all()
+
     def get_employee_history(
         self,
         employee_uuid: uuid.UUID,

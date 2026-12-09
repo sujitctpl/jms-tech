@@ -37,7 +37,7 @@ export const SectionCard: React.FC<{
   notice?: React.ReactNode;
   children: React.ReactNode;
 }> = ({ title, description, actions, notice, children }) => (
-  <section className="rounded-2xl border border-slate-200 bg-white" aria-labelledby={`settings-${title}`}>
+  <section className="rounded-2xl border border-slate-200 bg-white transition-[border-color,box-shadow] duration-200 ease-out hover:border-blue-300 hover:shadow-[0_4px_20px_-8px_rgba(37,99,235,0.25)]" aria-labelledby={`settings-${title}`}>
     <header className="flex flex-col gap-3 border-b border-slate-100 px-5 py-5 sm:flex-row sm:items-start sm:justify-between sm:px-7">
       <div className="min-w-0">
         <h2 id={`settings-${title}`} className="font-['Outfit'] text-xl font-semibold text-slate-900">
@@ -58,9 +58,9 @@ export const SettingRow: React.FC<{
   description?: React.ReactNode;
   children: React.ReactNode;
 }> = ({ title, description, children }) => (
-  <div className="grid gap-4 py-6 lg:grid-cols-[minmax(0,15rem)_minmax(0,1fr)] lg:gap-10">
+  <div className="group/row -mx-5 last:rounded-b-2xl grid gap-4 px-5 py-6 sm:-mx-7 sm:px-7 lg:grid-cols-[minmax(0,15rem)_minmax(0,1fr)] lg:gap-10 transition-colors duration-200 ease-out hover:bg-blue-50/40">
     <div>
-      <h3 className="text-sm font-semibold text-slate-900">{title}</h3>
+      <h3 className="text-sm font-semibold text-slate-900 transition-colors duration-200 ease-out group-hover/row:text-blue-800">{title}</h3>
       {description && <p className="mt-1 text-[13px] leading-relaxed text-slate-500">{description}</p>}
     </div>
     <div className="min-w-0 space-y-4">{children}</div>
@@ -130,7 +130,7 @@ export function ChoiceChips<T extends string | number>({
   label: string;
 }) {
   return (
-    <div role="group" aria-label={label} className="flex flex-wrap gap-1.5">
+    <div role="group" aria-label={label} className="flex flex-wrap gap-2">
       {options.map((o) => {
         const on = o === value;
         return (
@@ -139,10 +139,10 @@ export function ChoiceChips<T extends string | number>({
             type="button"
             aria-pressed={on}
             onClick={() => onChange(o)}
-            className={`rounded-md border px-2.5 py-1 text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+            className={`rounded-lg border px-3 py-1.5 text-[13px] font-medium tabular-nums transition-colors duration-200 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
               on
                 ? 'border-blue-600 bg-blue-50 text-blue-700'
-                : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:bg-slate-50'
+                : 'border-slate-200 bg-white text-slate-600 hover:border-blue-400 hover:bg-blue-50 hover:text-blue-700'
             }`}
           >
             {format(o)}

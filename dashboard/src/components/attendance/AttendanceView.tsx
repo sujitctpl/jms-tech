@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useCallback } from 'react';
 import { useShowroom } from '../../context/ShowroomContext';
 import { useAuth } from '../../context/AuthContext';
+import { PageTitle } from '../layout/PageTitle';
 import { AttendanceRecord, AttendanceStatus, Employee } from '../../types';
 import {
   UserCheck,
@@ -42,6 +43,7 @@ export const AttendanceView: React.FC = () => {
   const {
     employees,
     attendance,
+    fetchAttendanceForRange,
     markAttendance,
     reviewEntry,
     quickCheckInEmployee,
@@ -58,6 +60,8 @@ export const AttendanceView: React.FC = () => {
   const [departmentFilter, setDepartmentFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
   const [dateFilter, setDateFilter] = useState('');
+  const [selectedDateAttendance, setSelectedDateAttendance] = useState<AttendanceRecord[] | null>(null);
+  const [isLoadingDateAttendance, setIsLoadingDateAttendance] = useState(false);
   const [dirSearch, setDirSearch] = useState('');
   const [dirDepartment, setDirDepartment] = useState('all');
   const [isAddEmployeeModalOpen, setIsAddEmployeeModalOpen] = useState(false);
@@ -84,16 +88,43 @@ export const AttendanceView: React.FC = () => {
 
   const isOwner = user?.role === 'owner';
 
+  const refreshSelectedDate = React.useCallback(async (targetDate: string) => {
+    if (!targetDate) {
+      setSelectedDateAttendance(null);
+      return;
+    }
+    setIsLoadingDateAttendance(true);
+    try {
+      const rows = await fetchAttendanceForRange({ date: targetDate });
+      setSelectedDateAttendance(rows);
+    } finally {
+      setIsLoadingDateAttendance(false);
+    }
+  }, [fetchAttendanceForRange]);
+
+  React.useEffect(() => {
+    if (!dateFilter) {
+      setSelectedDateAttendance(null);
+      return;
+    }
+    refreshSelectedDate(dateFilter);
+  }, [dateFilter, refreshSelectedDate]);
+
+  const activeAttendance = useMemo(
+    () => (dateFilter ? (selectedDateAttendance ?? []) : attendance),
+    [dateFilter, selectedDateAttendance, attendance],
+  );
+
   const departmentOptions = useMemo(() => {
     const set = new Set<string>(['Sales', 'Service', 'Customer Relations', 'Finance & Insurance', 'Accessories & Spares']);
-    for (const a of attendance) {
+    for (const a of activeAttendance) {
       if (a.department) set.add(a.department);
     }
     for (const e of employees) {
       if (e.department) set.add(e.department);
     }
     return ['all', ...Array.from(set)];
-  }, [attendance, employees]);
+  }, [activeAttendance, employees]);
 
   const filteredEmployees = useMemo(() => {
     const q = dirSearch.trim().toLowerCase();
@@ -121,7 +152,7 @@ export const AttendanceView: React.FC = () => {
 
   const filteredAttendance = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return attendance.filter((a) => {
+    return activeAttendance.filter((a) => {
       if (q) {
         const empName = (a.employeeName || '').toLowerCase();
         const role = (a.role || '').toLowerCase();
@@ -137,7 +168,7 @@ export const AttendanceView: React.FC = () => {
       if (dateFilter && (!a.date || !a.date.startsWith(dateFilter))) return false;
       return true;
     });
-  }, [attendance, searchQuery, departmentFilter, statusFilter, dateFilter]);
+  }, [activeAttendance, searchQuery, departmentFilter, statusFilter, dateFilter]);
 
   const hasActiveFilters = Boolean(
     searchQuery.trim() || departmentFilter !== 'all' || statusFilter !== 'all' || dateFilter,
@@ -151,8 +182,8 @@ export const AttendanceView: React.FC = () => {
   }, []);
 
   const entryReviewCount = useMemo(
-    () => attendance.filter((a) => a.status === 'Entry Not Captured').length,
-    [attendance],
+    () => activeAttendance.filter((a) => a.status === 'Entry Not Captured').length,
+    [activeAttendance],
   );
 
   const deptsToDisplay = useMemo(() => {
@@ -167,7 +198,7 @@ export const AttendanceView: React.FC = () => {
   }, [configuredDepartments]);
 
   const { punctualityStats, biometricStats } = useMemo(() => {
-    const total = attendance.length;
+    const total = activeAttendance.length;
     let onTime = 0;
     let late = 0;
     let absentOrLeave = 0;
@@ -175,7 +206,7 @@ export const AttendanceView: React.FC = () => {
     let enrolled = 0;
     let totalPhotos = 0;
 
-    for (const rec of attendance) {
+    for (const rec of activeAttendance) {
       if (rec.status === 'Present') onTime++;
       else if (rec.status === 'Late') late++;
       else if (rec.status === 'Absent' || rec.status === 'On Leave') absentOrLeave++;
@@ -209,7 +240,7 @@ export const AttendanceView: React.FC = () => {
         enrolledPct: pct(enrolled),
       },
     };
-  }, [attendance]);
+  }, [activeAttendance]);
 
   const handleEmployeeAdded = (name: string) => {
     setAddedEmployeeNotification(name);
@@ -238,6 +269,7 @@ export const AttendanceView: React.FC = () => {
     try {
       const result = await reviewEntry(rec.id, 'REJECT');
       if (!result.ok) window.alert(result.error || 'Could not save the review. Please try again.');
+      else if (dateFilter) await refreshSelectedDate(dateFilter);
     } finally {
       setReviewingId(null);
     }
@@ -290,6 +322,7 @@ export const AttendanceView: React.FC = () => {
       const result = await reviewEntry(rec.id, 'CONFIRM', checkInIso);
       if (result.ok) {
         setConfirmingRecord(null);
+        if (dateFilter) await refreshSelectedDate(dateFilter);
       } else {
         setConfirmError(result.error || 'Could not save the review. Please try again.');
       }
@@ -336,6 +369,7 @@ export const AttendanceView: React.FC = () => {
       );
       if (result.ok) {
         setEditingRecord(null);
+        if (dateFilter) await refreshSelectedDate(dateFilter);
       } else {
         setEditError(result.error || 'Could not save attendance override.');
       }
@@ -348,19 +382,11 @@ export const AttendanceView: React.FC = () => {
     <div className="space-y-5 pb-12 relative">
       {/* Header */}
       <div className="page-header flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <h1 className="text-xl sm:text-2xl font-bold font-['Outfit'] text-slate-900 tracking-tight">
-              Employee Attendance &amp; Floor Duty
-            </h1>
-            <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200/80 tabular-nums">
-              {metrics.employeesOnDuty} / {metrics.employeesTotal} On Duty Today
-            </span>
-          </div>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Real-time staff check-ins, departmental shifts, and verified manual attendance overrides.
-          </p>
-        </div>
+        <PageTitle
+          icon={UserCheck}
+          title="Attendance"
+          subtitle={`${metrics.employeesOnDuty} of ${metrics.employeesTotal} staff on duty today`}
+        />
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
@@ -375,7 +401,7 @@ export const AttendanceView: React.FC = () => {
           <button
             type="button"
             onClick={exportAttendanceCSV}
-            className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 hover:border-slate-300 rounded-xl text-xs font-semibold shadow-2xs flex items-center gap-1.5 transition"
+            className="px-3 py-2 bg-white hover:bg-blue-50 text-slate-700 border border-slate-200 hover:border-blue-400 rounded-xl text-xs font-semibold shadow-2xs flex items-center gap-1.5 transition"
           >
             <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
             <span>Export CSV</span>
@@ -479,15 +505,15 @@ export const AttendanceView: React.FC = () => {
         <button
           type="button"
           onClick={() => { resetFilters(); setActiveView('directory'); }}
-          className={`text-left p-4 sm:p-5 bg-white rounded-2xl border transition group ${
+          className={`text-left p-4 sm:p-5 bg-white rounded-2xl border transition-[border-color,background-color,box-shadow] duration-200 ease-out group ${
             activeView === 'directory'
               ? 'border-indigo-500 ring-2 ring-indigo-100 shadow-xs'
-              : 'border-slate-200/90 hover:border-slate-300 shadow-2xs'
+              : 'border-slate-200/90 hover:border-blue-400 hover:bg-blue-50/50 hover:shadow-[0_2px_12px_-4px_rgba(37,99,235,0.25)] shadow-2xs'
           }`}
         >
           <div className="flex items-center justify-between mb-2">
             <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Total Staff</span>
-            <div className="p-2 rounded-xl bg-slate-100 text-slate-700 group-hover:bg-slate-200/70 transition-colors">
+            <div className="p-2 rounded-xl bg-slate-100 text-slate-700 group-hover:bg-blue-100 group-hover:text-blue-700 transition-colors duration-200">
               <UserCheck className="w-4 h-4" />
             </div>
           </div>
@@ -498,15 +524,15 @@ export const AttendanceView: React.FC = () => {
         <button
           type="button"
           onClick={() => { setActiveView('attendance'); setStatusFilter(statusFilter === 'Present' ? 'all' : 'Present'); }}
-          className={`text-left p-4 sm:p-5 bg-white rounded-2xl border transition group ${
+          className={`text-left p-4 sm:p-5 bg-white rounded-2xl border transition-[border-color,background-color,box-shadow] duration-200 ease-out group ${
             activeView === 'attendance' && statusFilter === 'Present'
               ? 'border-emerald-500 ring-2 ring-emerald-100 shadow-xs'
-              : 'border-slate-200/90 hover:border-emerald-300 shadow-2xs'
+              : 'border-slate-200/90 hover:border-blue-400 hover:bg-blue-50/50 hover:shadow-[0_2px_12px_-4px_rgba(37,99,235,0.25)] shadow-2xs'
           }`}
         >
           <div className="flex items-center justify-between mb-2">
             <span className="text-[11px] font-bold text-emerald-700 uppercase tracking-wider">Present &amp; Active</span>
-            <div className="p-2 rounded-xl bg-emerald-50 text-emerald-600 group-hover:bg-emerald-100 transition-colors">
+            <div className="p-2 rounded-xl bg-emerald-50 text-emerald-600 group-hover:bg-blue-100 group-hover:text-blue-700 transition-colors duration-200">
               <CheckCircle className="w-4 h-4" />
             </div>
           </div>
@@ -519,15 +545,15 @@ export const AttendanceView: React.FC = () => {
         <button
           type="button"
           onClick={() => { setActiveView('attendance'); setStatusFilter(statusFilter === 'Late' ? 'all' : 'Late'); }}
-          className={`text-left p-4 sm:p-5 bg-white rounded-2xl border transition group ${
+          className={`text-left p-4 sm:p-5 bg-white rounded-2xl border transition-[border-color,background-color,box-shadow] duration-200 ease-out group ${
             activeView === 'attendance' && statusFilter === 'Late'
               ? 'border-amber-500 ring-2 ring-amber-100 shadow-xs'
-              : 'border-slate-200/90 hover:border-amber-300 shadow-2xs'
+              : 'border-slate-200/90 hover:border-blue-400 hover:bg-blue-50/50 hover:shadow-[0_2px_12px_-4px_rgba(37,99,235,0.25)] shadow-2xs'
           }`}
         >
           <div className="flex items-center justify-between mb-2">
             <span className="text-[11px] font-bold text-amber-700 uppercase tracking-wider">Late Arrivals</span>
-            <div className="p-2 rounded-xl bg-amber-50 text-amber-600 group-hover:bg-amber-100 transition-colors">
+            <div className="p-2 rounded-xl bg-amber-50 text-amber-600 group-hover:bg-blue-100 group-hover:text-blue-700 transition-colors duration-200">
               <Clock className="w-4 h-4" />
             </div>
           </div>
@@ -538,15 +564,15 @@ export const AttendanceView: React.FC = () => {
         <button
           type="button"
           onClick={() => { setActiveView('attendance'); setStatusFilter(statusFilter === 'absent_or_leave' ? 'all' : 'absent_or_leave'); }}
-          className={`text-left p-4 sm:p-5 bg-white rounded-2xl border transition group ${
+          className={`text-left p-4 sm:p-5 bg-white rounded-2xl border transition-[border-color,background-color,box-shadow] duration-200 ease-out group ${
             activeView === 'attendance' && statusFilter === 'absent_or_leave'
               ? 'border-rose-500 ring-2 ring-rose-100 shadow-xs'
-              : 'border-slate-200/90 hover:border-rose-300 shadow-2xs'
+              : 'border-slate-200/90 hover:border-blue-400 hover:bg-blue-50/50 hover:shadow-[0_2px_12px_-4px_rgba(37,99,235,0.25)] shadow-2xs'
           }`}
         >
           <div className="flex items-center justify-between mb-2">
             <span className="text-[11px] font-bold text-rose-700 uppercase tracking-wider">Absent / On Leave</span>
-            <div className="p-2 rounded-xl bg-rose-50 text-rose-600 group-hover:bg-rose-100 transition-colors">
+            <div className="p-2 rounded-xl bg-rose-50 text-rose-600 group-hover:bg-blue-100 group-hover:text-blue-700 transition-colors duration-200">
               <AlertCircle className="w-4 h-4" />
             </div>
           </div>
@@ -560,7 +586,7 @@ export const AttendanceView: React.FC = () => {
       </div>
 
       {/* Tab Switcher + Biometric Coverage Strip */}
-      <div className="bg-white rounded-2xl p-2.5 sm:px-4 sm:py-2.5 border border-slate-200/90 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="bg-white rounded-2xl p-2.5 sm:px-4 sm:py-2.5 border border-slate-200/90 shadow-2xs transition-colors duration-200 hover:border-blue-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="inline-flex items-center p-1 rounded-xl bg-slate-100 border border-slate-200/80 self-start sm:self-auto">
           <button
             type="button"
@@ -568,7 +594,7 @@ export const AttendanceView: React.FC = () => {
             className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
               activeView === 'attendance'
                 ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
+                : 'text-slate-600 hover:text-blue-700'
             }`}
           >
             <Clock className="w-3.5 h-3.5 text-blue-600" />
@@ -583,7 +609,7 @@ export const AttendanceView: React.FC = () => {
             className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
               activeView === 'directory'
                 ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
+                : 'text-slate-600 hover:text-blue-700'
             }`}
           >
             <Users className="w-3.5 h-3.5 text-indigo-600" />
@@ -604,7 +630,7 @@ export const AttendanceView: React.FC = () => {
           <button
             type="button"
             onClick={() => handleOpenAddPhotos()}
-            className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-[11px] font-bold transition shrink-0"
+            className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-blue-100 text-indigo-700 border border-indigo-200 text-[11px] font-bold transition shrink-0"
           >
             Enroll Photos
           </button>
@@ -682,7 +708,7 @@ export const AttendanceView: React.FC = () => {
             </div>
 
             {/* Shift Punctuality Breakdown */}
-            <div className="lg:col-span-5 p-4 sm:p-5 bg-white rounded-2xl border border-slate-200/90 shadow-2xs flex flex-col justify-between gap-3">
+            <div className="lg:col-span-5 p-4 sm:p-5 bg-white rounded-2xl border border-slate-200/90 shadow-2xs transition-colors duration-200 hover:border-blue-300 flex flex-col justify-between gap-3">
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-bold text-slate-900 font-['Outfit']">Shift Punctuality</h3>
@@ -742,7 +768,7 @@ export const AttendanceView: React.FC = () => {
           </div>
 
           {/* Filter and Search Bar */}
-      <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200/90 shadow-2xs flex flex-col md:flex-row gap-3">
+      <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200/90 shadow-2xs transition-colors duration-200 hover:border-blue-300 flex flex-col md:flex-row gap-3">
         <div className="flex-1 relative">
           <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
           <input
@@ -757,7 +783,7 @@ export const AttendanceView: React.FC = () => {
               type="button"
               onClick={() => setSearchQuery('')}
               aria-label="Clear search"
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-blue-700"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -776,11 +802,14 @@ export const AttendanceView: React.FC = () => {
               title="Filter attendance by date"
               aria-label="Filter attendance by date"
             />
+            {isLoadingDateAttendance && (
+              <span className="text-[10px] text-blue-600 font-medium">Loading...</span>
+            )}
             {dateFilter && (
               <button
                 type="button"
                 onClick={() => setDateFilter('')}
-                className="p-0.5 text-slate-400 hover:text-slate-600 rounded-full hover:bg-slate-200 transition"
+                className="p-0.5 text-slate-400 hover:text-blue-700 rounded-full hover:bg-blue-100 transition"
                 title="Clear date filter"
               >
                 <X className="w-3 h-3" />
@@ -820,7 +849,7 @@ export const AttendanceView: React.FC = () => {
             <button
               type="button"
               onClick={resetFilters}
-              className="px-3 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200/80 rounded-xl transition flex items-center gap-1"
+              className="px-3 py-2 text-xs font-semibold text-slate-600 hover:text-blue-700 bg-slate-100 hover:bg-blue-100 rounded-xl transition flex items-center gap-1"
             >
               <X className="w-3.5 h-3.5" />
               <span>Reset</span>
@@ -856,7 +885,7 @@ export const AttendanceView: React.FC = () => {
       )}
 
       {/* Attendance Records Table */}
-      <div className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs overflow-hidden">
+      <div className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs overflow-hidden transition-colors duration-200 hover:border-blue-300">
         <div className="overflow-x-auto">
           <table className="w-full min-w-[880px] text-left text-xs">
             <thead className="bg-slate-50/90 border-b border-slate-200 text-slate-600 uppercase text-[10px] tracking-wider font-bold">
@@ -882,7 +911,7 @@ export const AttendanceView: React.FC = () => {
                       <button
                         type="button"
                         onClick={resetFilters}
-                        className="mt-3 px-3.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition"
+                        className="mt-3 px-3.5 py-1.5 rounded-xl bg-slate-100 hover:bg-blue-100 text-slate-700 text-xs font-semibold transition"
                       >
                         Clear active filters
                       </button>
@@ -898,7 +927,7 @@ export const AttendanceView: React.FC = () => {
                 const isReview = rec.status === 'Entry Not Captured';
 
                 return (
-                  <tr key={rec.id} className="hover:bg-slate-50/80 transition-colors">
+                  <tr key={rec.id} className="hover:bg-blue-50/70 transition-colors duration-200">
                     <td className="py-3 px-4">
                       <div className="flex items-center gap-3">
                         <div className="relative shrink-0">
@@ -1225,7 +1254,7 @@ export const AttendanceView: React.FC = () => {
                         ) : !rec.checkOutTime ? (
                           <button
                             onClick={() => quickCheckOutEmployee(rec.employeeId)}
-                            className="px-3 py-1.5 bg-white hover:bg-slate-100 text-slate-700 rounded-xl text-xs font-bold border border-slate-300 shadow-2xs transition active:scale-95"
+                            className="px-3 py-1.5 bg-white hover:bg-blue-50 text-slate-700 rounded-xl text-xs font-bold border border-slate-300 shadow-2xs transition active:scale-95"
                           >
                             Check Out
                           </button>
@@ -1234,7 +1263,7 @@ export const AttendanceView: React.FC = () => {
                         <button
                           onClick={() => handleOpenAddPhotos(rec.employeeId)}
                           title={`Add more photos for ${rec.employeeName}`}
-                          className="px-2 py-1.5 bg-slate-100 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 rounded-xl text-xs font-semibold border border-slate-200 hover:border-indigo-200 transition active:scale-95 flex items-center gap-1"
+                          className="px-2 py-1.5 bg-slate-100 hover:bg-blue-50 text-slate-700 hover:text-blue-700 rounded-xl text-xs font-semibold border border-slate-200 hover:border-blue-300 transition active:scale-95 flex items-center gap-1"
                         >
                           <Camera className="w-3.5 h-3.5 text-indigo-600" />
                           <span className="hidden xl:inline">Add Photos</span>
@@ -1244,7 +1273,7 @@ export const AttendanceView: React.FC = () => {
                           <button
                             onClick={() => handleOpenEdit(rec)}
                             title="Edit attendance record"
-                            className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-xl transition border border-transparent hover:border-blue-200"
+                            className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-xl transition border border-transparent hover:border-blue-300"
                           >
                             <Edit className="w-3.5 h-3.5" />
                           </button>
@@ -1263,7 +1292,7 @@ export const AttendanceView: React.FC = () => {
         /* Employee Directory Tab */
         <div className="space-y-4">
           {/* Directory Search & Filter */}
-          <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200/90 shadow-2xs flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
+          <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200/90 shadow-2xs transition-colors duration-200 hover:border-blue-300 flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
             <div className="flex-1 relative">
               <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
               <input
@@ -1278,7 +1307,7 @@ export const AttendanceView: React.FC = () => {
                   type="button"
                   onClick={() => setDirSearch('')}
                   aria-label="Clear search"
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-blue-700"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -1303,7 +1332,7 @@ export const AttendanceView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => { setDirSearch(''); setDirDepartment('all'); }}
-                  className="px-3 py-2.5 text-xs font-semibold text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200/80 rounded-xl transition flex items-center gap-1"
+                  className="px-3 py-2.5 text-xs font-semibold text-slate-600 hover:text-blue-700 bg-slate-100 hover:bg-blue-100 rounded-xl transition flex items-center gap-1"
                 >
                   <X className="w-3.5 h-3.5" />
                   <span>Reset</span>
@@ -1313,7 +1342,7 @@ export const AttendanceView: React.FC = () => {
           </div>
 
           {/* Employee Directory List */}
-          <div className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs overflow-hidden">
+          <div className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs overflow-hidden transition-colors duration-200 hover:border-blue-300">
             <div className="overflow-x-auto">
               <table className="w-full min-w-[780px] text-left text-xs">
                 <thead className="bg-slate-50/90 border-b border-slate-200 text-slate-600 uppercase text-[10px] tracking-wider font-bold">
@@ -1341,7 +1370,7 @@ export const AttendanceView: React.FC = () => {
                       const photoCount = emp.facePhotosCount ?? 0;
 
                       return (
-                        <tr key={emp.id} className="hover:bg-slate-50/80 transition-colors">
+                        <tr key={emp.id} className="hover:bg-blue-50/70 transition-colors duration-200">
                           <td className="py-3 px-4">
                             <div className="flex items-center gap-3">
                               {emp.avatarUrl && !emp.avatarUrl.includes('unsplash.com') ? (
@@ -1383,7 +1412,7 @@ export const AttendanceView: React.FC = () => {
                               <button
                                 type="button"
                                 onClick={() => handleOpenAddPhotos(emp.id)}
-                                className="text-[11px] font-semibold text-indigo-600 hover:text-indigo-800 hover:underline"
+                                className="text-[11px] font-semibold text-indigo-600 hover:text-blue-800 hover:underline"
                               >
                                 + Add
                               </button>
@@ -1414,7 +1443,7 @@ export const AttendanceView: React.FC = () => {
                             <button
                               type="button"
                               onClick={() => setEditingEmployee(emp)}
-                              className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-blue-50 text-slate-700 hover:text-blue-700 border border-slate-200 hover:border-blue-200 text-xs font-semibold inline-flex items-center gap-1.5 transition"
+                              className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-blue-50 text-slate-700 hover:text-blue-700 border border-slate-200 hover:border-blue-300 text-xs font-semibold inline-flex items-center gap-1.5 transition"
                               title={`Edit settings for ${emp.name}`}
                             >
                               <Settings className="w-3.5 h-3.5" />
@@ -1489,7 +1518,7 @@ export const AttendanceView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setConfirmingRecord(null)}
-                  className="flex-1 py-2 border border-slate-200 text-slate-600 font-semibold rounded-xl text-xs hover:bg-slate-50"
+                  className="flex-1 py-2 border border-slate-200 text-slate-600 font-semibold rounded-xl text-xs hover:bg-blue-50"
                 >
                   Cancel
                 </button>
@@ -1560,7 +1589,7 @@ export const AttendanceView: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => setEditCheckOut('')}
-                          className="px-2.5 py-2 text-[11px] font-semibold text-slate-500 hover:text-slate-700 border border-slate-200 rounded-xl hover:bg-slate-50"
+                          className="px-2.5 py-2 text-[11px] font-semibold text-slate-500 hover:text-blue-700 border border-slate-200 rounded-xl hover:bg-blue-50"
                           title="Clear check-out time (mark On Duty)"
                         >
                           Clear
@@ -1582,7 +1611,7 @@ export const AttendanceView: React.FC = () => {
                   type="button"
                   onClick={() => setEditingRecord(null)}
                   disabled={isSavingEdit}
-                  className="flex-1 py-2 border border-slate-200 text-slate-600 font-semibold rounded-xl text-xs hover:bg-slate-50 disabled:opacity-60"
+                  className="flex-1 py-2 border border-slate-200 text-slate-600 font-semibold rounded-xl text-xs hover:bg-blue-50 disabled:opacity-60"
                 >
                   Cancel
                 </button>
@@ -1645,7 +1674,7 @@ export const AttendanceView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setPreviewImage(null)}
-                className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition"
+                className="p-1.5 text-slate-400 hover:text-blue-700 hover:bg-blue-50 rounded-lg transition"
               >
                 <X className="w-4 h-4" />
               </button>

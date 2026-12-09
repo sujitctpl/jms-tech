@@ -14,6 +14,10 @@ DirectionLiteral = Literal[
     "negative_to_positive",
     "inward",
     "outward",
+    # Names the edge detector writes to camera_config.json (forward = negative cross-product side)
+    "forward",
+    "backward",
+    "both",
 ]
 
 
@@ -22,7 +26,7 @@ class EntryLineConfig(BaseModel):
 
     line: List[List[float]] = Field(
         ...,
-        description="Two 2D points defining the entry line: [[x1, y1], [x2, y2]]",
+        description="Two 2D points defining the entry line: [[x1, y1], [x2, y2]], as 0..1 fractions of the frame or pixels",
         min_length=2,
         max_length=2,
     )

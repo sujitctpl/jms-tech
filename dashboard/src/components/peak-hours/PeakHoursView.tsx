@@ -1,31 +1,40 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { useShowroom } from '../../context/ShowroomContext';
-import type { DateFilterOption } from '../../types';
-import { TrendingUp, Clock, Info, Flame, Users, Calendar, ArrowUpRight } from 'lucide-react';
+import { PageTitle } from '../layout/PageTitle';
+import { PeriodPicker } from '../layout/PeriodPicker';
+import { Info, TrendingUp, Users } from 'lucide-react';
+
+/** Hour slots in the context start at 9 AM, one per hour. */
+const hourName = (h: number) => (h === 12 ? '12 PM' : h === 24 || h === 0 ? '12 AM' : h < 12 ? `${h} AM` : `${h - 12} PM`);
+const slotStart = (i: number) => hourName(9 + i);
+const slotRange = (i: number) => `${hourName(9 + i)} to ${hourName(10 + i)}`;
+
+const DAY_PARTS = [
+  { key: 'morning', label: 'Morning', range: '9 AM to 1 PM' },
+  { key: 'afternoon', label: 'Afternoon', range: '1 PM to 5 PM' },
+  { key: 'evening', label: 'Evening', range: '5 PM to 9 PM' },
+] as const;
+
+const T = 'transition-[border-color,background-color,box-shadow,color] duration-200 ease-out';
 
 export const PeakHoursView: React.FC = () => {
-  const { metrics, dateFilter, setDateFilter, customDateRange, setCustomDateRange } = useShowroom();
+  const { metrics, dateFilter, customDateRange } = useShowroom();
 
-  const [chartMode, setChartMode] = useState<'comparative' | 'walkins'>('walkins');
-  const [userSelectedIdx, setUserSelectedIdx] = useState<number | null>(null);
-  const last7AvgBySlot = metrics.last7HourlyAvg || [];
-  const busiestIdx = metrics.busiestHourCount > 0
-    ? metrics.hourlyChartData.findIndex((d) => d.visitors === metrics.busiestHourCount)
-    : -1;
-  const selectedHourIdx = userSelectedIdx !== null ? userSelectedIdx : (busiestIdx !== -1 ? busiestIdx : 0);
-  const selectedLast7Avg = last7AvgBySlot[selectedHourIdx] ?? 0;
-  const selectedSlot = metrics.hourlyChartData[selectedHourIdx] || {
-    hour: '09:00 - 10:00 AM',
-    visitors: 0,
-    testRides: 0,
-    deliveries: 0,
-    salesVisitors: 0,
-    booked: 0,
-  };
+  const [compare, setCompare] = useState(false);
+  const [pickedIdx, setPickedIdx] = useState<number | null>(null);
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
-  // Hourly counts are totals over the selected period, while the 7-day line is a per-day average.
-  // For multi-day periods compare per-day averages so the two are like for like.
-  const rangeDays = (() => {
+  const data = metrics.hourlyChartData;
+  const avg = metrics.last7HourlyAvg || [];
+  const hasAvg = metrics.last7ActiveDays > 0;
+
+  const busiestIdx = metrics.busiestHourCount > 0 ? data.findIndex((d) => d.visitors === metrics.busiestHourCount) : -1;
+  const shownIdx = hoverIdx ?? pickedIdx ?? (busiestIdx >= 0 ? busiestIdx : null);
+  const shown = shownIdx != null ? data[shownIdx] : null;
+
+  // Hourly counts are totals over the period; the 7-day line is a per-day average.
+  // For multi-day periods compare per-day values so the two are like for like.
+  const rangeDays = useMemo(() => {
     if (dateFilter === 'last7') return 7;
     if (dateFilter === 'last30') return 30;
     if (dateFilter === 'custom' && customDateRange.start && customDateRange.end) {
@@ -33,564 +42,266 @@ export const PeakHoursView: React.FC = () => {
       return Number.isFinite(ms) ? Math.max(1, Math.round(ms / 86_400_000) + 1) : 1;
     }
     return 1;
-  })();
+  }, [dateFilter, customDateRange.start, customDateRange.end]);
   const isMultiDay = rangeDays > 1;
-  const perDay = (count: number) => (isMultiDay ? Math.round((count / rangeDays) * 10) / 10 : count);
-  const selectedPerDay = perDay(selectedSlot.visitors);
-  const periodLabel =
-    dateFilter === 'yesterday'
-      ? 'yesterday'
-      : dateFilter === 'last7'
-      ? 'over the last 7 days'
-      : dateFilter === 'last30'
-      ? 'over the last 30 days'
-      : dateFilter === 'custom'
-      ? 'in the selected range'
-      : 'today';
+  const perDay = (n: number) => (isMultiDay ? Math.round((n / rangeDays) * 10) / 10 : n);
 
-  const maxVal = Math.max(...metrics.hourlyChartData.map((d) => d.visitors), 1);
-  const totalDayTraffic = metrics.morningTraffic + metrics.afternoonTraffic + metrics.eveningTraffic;
-  const peakShift: 'morning' | 'afternoon' | 'evening' | null =
-    totalDayTraffic === 0
-      ? null
-      : metrics.morningTraffic >= metrics.afternoonTraffic && metrics.morningTraffic >= metrics.eveningTraffic
-      ? 'morning'
-      : metrics.afternoonTraffic >= metrics.eveningTraffic
-      ? 'afternoon'
-      : 'evening';
+  const periodText =
+    dateFilter === 'yesterday' ? 'yesterday'
+    : dateFilter === 'last7' ? 'in the last 7 days'
+    : dateFilter === 'last30' ? 'in the last 30 days'
+    : dateFilter === 'custom' ? 'in the selected dates'
+    : 'today';
+
+  const total = metrics.morningTraffic + metrics.afternoonTraffic + metrics.eveningTraffic;
+  const partCounts = { morning: metrics.morningTraffic, afternoon: metrics.afternoonTraffic, evening: metrics.eveningTraffic };
+  const busiestPart = total === 0 ? null : (Object.entries(partCounts).sort((a, b) => b[1] - a[1])[0][0] as keyof typeof partCounts);
+  const share = (n: number) => (total > 0 ? Math.round((n / total) * 100) : 0);
+
+  // Chart scale: in compare mode both series are per-day values.
+  const chart = useMemo(() => {
+    const vals = data.map((d) => (compare ? perDay(d.visitors) : d.visitors));
+    const rawMax = Math.max(1, ...vals, ...(compare && hasAvg ? avg : []));
+    const step = rawMax <= 4 ? 1 : rawMax <= 10 ? 2 : rawMax <= 25 ? 5 : rawMax <= 50 ? 10 : 20;
+    const top = Math.ceil(rawMax / step) * step;
+    const ticks: number[] = [];
+    for (let t = top; t >= 0; t -= step) ticks.push(t);
+    return { vals, top, ticks };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data, avg, compare, hasAvg, rangeDays]);
+
+  const vsUsual = (i: number) => {
+    const usual = avg[i] ?? 0;
+    if (!hasAvg || usual <= 0) return null;
+    return Math.round(((perDay(data[i].visitors) - usual) / usual) * 100);
+  };
 
   return (
-    <div className="space-y-6 pb-12">
-      {/* Header */}
-      <div className="page-header flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-2xl font-bold font-['Outfit'] text-slate-900">Peak Hours & Footfall Analytics</h1>
-            <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800 flex items-center gap-1">
-              <Flame className="w-3.5 h-3.5 text-amber-600" />
-              Peak: {metrics.busiestHourCount > 0 ? metrics.busiestHour : 'None yet'}
-            </span>
-          </div>
-          <p className="text-xs text-slate-500 mt-1">
-            Analyzing customer arrival patterns across morning, afternoon, and evening showroom hours.
-          </p>
-        </div>
-
-        <div className="p-2 bg-slate-100 rounded-xl text-xs font-medium text-slate-600 flex items-center gap-1.5 self-start sm:self-auto">
-          <Calendar className="w-3.5 h-3.5 text-slate-400" />
-          <span>
-            Showing Data:{' '}
-            <strong>
-              {dateFilter === 'yesterday'
-                ? 'Yesterday'
-                : dateFilter === 'last7'
-                ? 'Last 7 Days'
-                : dateFilter === 'last30'
-                ? 'Last 30 Days'
-                : dateFilter === 'custom'
-                ? `${customDateRange.start || '...'} to ${customDateRange.end || '...'}`
-                : 'Today (Active Real-Time)'}
-            </strong>
-          </span>
-        </div>
+    <div className="space-y-4 pb-12">
+      <div className="page-header flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <PageTitle
+          icon={TrendingUp}
+          title="Peak hours"
+          subtitle={busiestIdx >= 0 ? `Busiest ${periodText}: ${slotRange(busiestIdx)}` : `No visitors ${periodText} yet`}
+        />
+        <PeriodPicker onChange={() => setPickedIdx(null)} />
       </div>
 
-      {/* Hero Peak Hour Banner */}
-      <div className="bg-gradient-to-r from-red-600 via-rose-600 to-amber-500 rounded-3xl p-6 sm:p-8 text-white shadow-xl shadow-red-500/20 relative overflow-hidden">
-        <div className="absolute right-0 top-0 w-80 h-full bg-white/10 blur-3xl pointer-events-none" />
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-6 relative z-10">
-          <div>
-            <div className="flex items-center gap-2 mb-2.5">
-              <span className="px-3 py-1 rounded-full text-[10px] font-extrabold bg-white/20 backdrop-blur-md text-white uppercase tracking-wider border border-white/25">
-                Prime Footfall Window
-              </span>
-              <span className="text-xs text-white/90 font-medium">• Verified Arrival Peak</span>
-            </div>
-            <h2 className="text-3xl sm:text-4xl font-black font-['Outfit']">{metrics.busiestHourCount > 0 ? metrics.busiestHour : 'No Peak Window Yet'}</h2>
-            <p className="text-xs sm:text-sm text-white/90 mt-1.5 max-w-xl leading-relaxed">
-              {metrics.busiestHourCount > 0
-                ? 'During this window, customer footfall surges with visitors browsing collections and consulting with showroom staff.'
-                : "Awaiting today's showroom visitors to establish verified footfall peak."}
-            </p>
-          </div>
-
-          <div className="flex items-center gap-5 shrink-0 bg-white/15 backdrop-blur-md p-5 rounded-2xl border border-white/25 shadow-lg">
-            <div>
-              <span className="text-[11px] font-bold text-white/80 block uppercase tracking-wider">Peak Hour Footfall</span>
-              <span className="text-3xl sm:text-4xl font-black font-['Outfit'] text-white">{metrics.busiestHourCount}</span>
-              <span className="text-xs text-white/80 block font-medium">visitors / hour</span>
-            </div>
-            <div className="h-12 w-px bg-white/25" />
-            <div>
-              <span className="text-[11px] font-bold text-white/80 block uppercase tracking-wider">Share of Day</span>
-              <span className="text-3xl sm:text-4xl font-black font-['Outfit'] text-white">
-                {totalDayTraffic > 0 ? Math.round((metrics.busiestHourCount / totalDayTraffic) * 100) : 0}%
-              </span>
-              <span className="text-xs text-white/80 block font-medium">traffic concentration</span>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Day-Part Breakdown: Morning vs Afternoon vs Evening */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-        {/* Morning */}
-        <div
-          className={`p-6 rounded-3xl border hover:shadow-md transition relative overflow-hidden ${
-            peakShift === 'morning'
-              ? 'bg-gradient-to-br from-red-50/50 via-white to-amber-50/30 border-red-200/80 shadow-[0_4px_24px_-4px_rgba(239,68,68,0.1)]'
-              : 'bg-white border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.06)]'
-          }`}
-        >
-          <div className="flex items-center justify-between mb-3">
-            <span className={`text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 ${peakShift === 'morning' ? 'text-red-950' : 'text-slate-500'}`}>
-              <span>Morning Shift</span>
-              {peakShift === 'morning' && <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse" />}
-            </span>
-            <span className={`text-[10px] px-2.5 py-1 rounded-lg font-mono font-bold border ${
-              peakShift === 'morning'
-                ? 'bg-red-100/90 text-red-800 border-red-200/60'
-                : 'bg-slate-100 text-slate-700 border-slate-200/80'
-            }`}>
-              09:00 AM - 01:00 PM
-            </span>
-          </div>
-          <div className="flex items-baseline gap-2 mb-2">
-            <span className={`text-3xl sm:text-4xl font-extrabold font-['Outfit'] ${peakShift === 'morning' ? 'text-red-950' : 'text-slate-900'}`}>{metrics.morningTraffic}</span>
-            <span className="text-xs font-semibold text-slate-500">visitors</span>
-            {peakShift === 'morning' && (
-              <span className="text-xs font-bold text-red-700 bg-red-100/80 px-2 py-0.5 rounded-full">Peak Density</span>
-            )}
-          </div>
-          <p className={`text-xs mb-4 leading-relaxed ${peakShift === 'morning' ? 'text-red-900/80' : 'text-slate-600'}`}>
-            Opening-hour walk-ins, early browsing, and scheduled client appointments.
+      {/* Busiest hour banner */}
+      <section className="rounded-2xl bg-gradient-to-r from-blue-800 via-blue-600 to-sky-500 text-white px-6 py-5 sm:px-7 sm:py-6 flex flex-col md:flex-row md:items-center justify-between gap-5 shadow-lg shadow-blue-600/20 transition-shadow duration-200 ease-out hover:shadow-blue-600/35">
+        <div className="min-w-0">
+          <p className="text-sm font-medium text-blue-100">Busiest hour {periodText}</p>
+          <h2 className="mt-1 text-3xl sm:text-4xl font-bold font-['Outfit'] tracking-tight">
+            {busiestIdx >= 0 ? slotRange(busiestIdx) : 'No visitors yet'}
+          </h2>
+          <p className="mt-1.5 text-sm text-blue-50/90 max-w-xl">
+            {busiestIdx >= 0
+              ? `Plan the most staff on the floor for this hour.`
+              : 'The busiest hour appears once visitors start arriving.'}
           </p>
-          <div className={`w-full h-2.5 rounded-full overflow-hidden ${peakShift === 'morning' ? 'bg-red-100' : 'bg-slate-100'}`}>
-            <div
-              className={`h-full rounded-full transition-all ${peakShift === 'morning' ? 'bg-red-600' : 'bg-blue-600'}`}
-              style={{
-                width: `${totalDayTraffic > 0 ? Math.round((metrics.morningTraffic / totalDayTraffic) * 100) : 0}%`,
-              }}
-            />
-          </div>
-          <span className={`text-[11px] block mt-2 text-right ${peakShift === 'morning' ? 'font-bold text-red-700' : 'font-semibold text-slate-500'}`}>
-            {totalDayTraffic > 0 ? Math.round((metrics.morningTraffic / totalDayTraffic) * 100) : 0}% of total
-          </span>
         </div>
+        <dl className="grid grid-cols-2 gap-px rounded-xl overflow-hidden bg-white/20 shrink-0">
+          <div className="bg-white/10 px-5 py-3">
+            <dt className="text-xs text-blue-100">Visitors that hour</dt>
+            <dd className="text-3xl font-bold font-['Outfit'] tabular-nums">
+              {isMultiDay ? perDay(metrics.busiestHourCount) : metrics.busiestHourCount}
+              {isMultiDay && <span className="text-sm font-medium text-blue-100"> / day</span>}
+            </dd>
+          </div>
+          <div className="bg-white/10 px-5 py-3">
+            <dt className="text-xs text-blue-100">Share of all visitors</dt>
+            <dd className="text-3xl font-bold font-['Outfit'] tabular-nums">{share(metrics.busiestHourCount)}%</dd>
+          </div>
+        </dl>
+      </section>
 
-        {/* Afternoon */}
-        <div
-          className={`p-6 rounded-3xl border hover:shadow-md transition relative overflow-hidden ${
-            peakShift === 'afternoon'
-              ? 'bg-gradient-to-br from-red-50/50 via-white to-amber-50/30 border-red-200/80 shadow-[0_4px_24px_-4px_rgba(239,68,68,0.1)]'
-              : 'bg-white border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.06)]'
-          }`}
-        >
-          <div className="flex items-center justify-between mb-3">
-            <span className={`text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 ${peakShift === 'afternoon' ? 'text-red-950' : 'text-slate-500'}`}>
-              <span>Afternoon Shift</span>
-              {peakShift === 'afternoon' && <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse" />}
-            </span>
-            <span className={`text-[10px] px-2.5 py-1 rounded-lg font-mono font-bold border ${
-              peakShift === 'afternoon'
-                ? 'bg-red-100/90 text-red-800 border-red-200/60'
-                : 'bg-slate-100 text-slate-700 border-slate-200/80'
-            }`}>
-              01:00 PM - 05:00 PM
-            </span>
-          </div>
-          <div className="flex items-baseline gap-2 mb-2">
-            <span className={`text-3xl sm:text-4xl font-extrabold font-['Outfit'] ${peakShift === 'afternoon' ? 'text-red-950' : 'text-slate-900'}`}>{metrics.afternoonTraffic}</span>
-            <span className="text-xs font-semibold text-slate-500">visitors</span>
-            {peakShift === 'afternoon' && (
-              <span className="text-xs font-bold text-red-700 bg-red-100/80 px-2 py-0.5 rounded-full">Peak Density</span>
-            )}
-          </div>
-          <p className={`text-xs mb-4 leading-relaxed ${peakShift === 'afternoon' ? 'text-red-900/80' : 'text-slate-600'}`}>
-            Midday walk-ins, extended product consultations, and family showroom visits.
-          </p>
-          <div className={`w-full h-2.5 rounded-full overflow-hidden ${peakShift === 'afternoon' ? 'bg-red-100' : 'bg-slate-100'}`}>
-            <div
-              className={`h-full rounded-full transition-all ${peakShift === 'afternoon' ? 'bg-red-600' : 'bg-indigo-600'}`}
-              style={{
-                width: `${totalDayTraffic > 0 ? Math.round((metrics.afternoonTraffic / totalDayTraffic) * 100) : 0}%`,
-              }}
-            />
-          </div>
-          <span className={`text-[11px] block mt-2 text-right ${peakShift === 'afternoon' ? 'font-bold text-red-700' : 'font-semibold text-slate-500'}`}>
-            {totalDayTraffic > 0 ? Math.round((metrics.afternoonTraffic / totalDayTraffic) * 100) : 0}% of total
-          </span>
-        </div>
-
-        {/* Evening */}
-        <div
-          className={`p-6 rounded-3xl border hover:shadow-md transition relative overflow-hidden ${
-            peakShift === 'evening'
-              ? 'bg-gradient-to-br from-red-50/50 via-white to-amber-50/30 border-red-200/80 shadow-[0_4px_24px_-4px_rgba(239,68,68,0.1)]'
-              : 'bg-white border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.06)]'
-          }`}
-        >
-          <div className="flex items-center justify-between mb-3">
-            <span className={`text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 ${peakShift === 'evening' ? 'text-red-950' : 'text-slate-500'}`}>
-              <span>Evening Shift</span>
-              {peakShift === 'evening' && <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse" />}
-            </span>
-            <span className={`text-[10px] px-2.5 py-1 rounded-lg font-mono font-bold border ${
-              peakShift === 'evening'
-                ? 'bg-red-100/90 text-red-800 border-red-200/60'
-                : 'bg-slate-100 text-slate-700 border-slate-200/80'
-            }`}>
-              05:00 PM - 09:00 PM
-            </span>
-          </div>
-          <div className="flex items-baseline gap-2 mb-2">
-            <span className={`text-3xl sm:text-4xl font-extrabold font-['Outfit'] ${peakShift === 'evening' ? 'text-red-950' : 'text-slate-900'}`}>{metrics.eveningTraffic}</span>
-            <span className="text-xs font-semibold text-slate-500">visitors</span>
-            {peakShift === 'evening' && (
-              <span className="text-xs font-bold text-red-700 bg-red-100/80 px-2 py-0.5 rounded-full">Peak Density</span>
-            )}
-          </div>
-          <p className={`text-xs mb-4 leading-relaxed ${peakShift === 'evening' ? 'text-red-900/80' : 'text-slate-600'}`}>
-            After-work showroom visits, high-intent consultations, and purchase closures.
-          </p>
-          <div className={`w-full h-2.5 rounded-full overflow-hidden ${peakShift === 'evening' ? 'bg-red-100' : 'bg-slate-100'}`}>
-            <div
-              className={`h-full rounded-full transition-all ${peakShift === 'evening' ? 'bg-red-600' : 'bg-amber-500'}`}
-              style={{
-                width: `${totalDayTraffic > 0 ? Math.round((metrics.eveningTraffic / totalDayTraffic) * 100) : 0}%`,
-              }}
-            />
-          </div>
-          <span className={`text-[11px] block mt-2 text-right ${peakShift === 'evening' ? 'font-bold text-red-700' : 'font-semibold text-slate-500'}`}>
-            {totalDayTraffic > 0 ? Math.round((metrics.eveningTraffic / totalDayTraffic) * 100) : 0}% of total
-          </span>
-        </div>
-      </div>
-
-      {/* Comprehensive Hour-by-Hour Footfall Analytics Chart (Optimized) */}
-      <div className="bg-white rounded-3xl p-6 sm:p-7 border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.06)]">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between pb-5 border-b border-slate-100 gap-3 mb-5">
-          <div>
-            <div className="flex items-center gap-2">
-              <h3 className="text-base sm:text-lg font-bold text-slate-900 font-['Outfit']">
-                Complete Hour-by-Hour Footfall & Conversion Telemetry
-              </h3>
-              <span className="text-[10px] font-bold bg-blue-100 text-blue-800 px-2.5 py-0.5 rounded-full border border-blue-200">
-                Optimized Analytics
-              </span>
-            </div>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Continuous camera footfall tracking, hourly surge detection, and benchmark comparison.
-            </p>
-          </div>
-
-          {/* Date Filter & View Mode Controls */}
-          <div className="flex flex-wrap items-center gap-2.5 self-start lg:self-center">
-            <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5 shadow-2xs">
-              <Calendar className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-              <select
-                value={dateFilter}
-                onChange={(e) => {
-                  setDateFilter(e.target.value as DateFilterOption);
-                  setUserSelectedIdx(null);
-                }}
-                className="text-xs font-semibold text-slate-700 bg-transparent outline-none cursor-pointer"
-                aria-label="Peak hours date filter"
-              >
-                <option value="today">Today</option>
-                <option value="yesterday">Yesterday</option>
-                <option value="last7">Last 7 Days</option>
-                <option value="last30">Last 30 Days</option>
-                <option value="custom">Custom Range</option>
-              </select>
-              {dateFilter === 'custom' && (
-                <>
-                  <input
-                    type="date"
-                    value={customDateRange.start}
-                    max={customDateRange.end || undefined}
-                    onChange={(e) => {
-                      setCustomDateRange({ ...customDateRange, start: e.target.value });
-                      setUserSelectedIdx(null);
-                    }}
-                    className="text-xs text-slate-700 bg-transparent outline-none border-l border-slate-200 pl-1.5"
-                  />
-                  <span className="text-xs text-slate-400">–</span>
-                  <input
-                    type="date"
-                    value={customDateRange.end}
-                    min={customDateRange.start || undefined}
-                    onChange={(e) => {
-                      setCustomDateRange({ ...customDateRange, end: e.target.value });
-                      setUserSelectedIdx(null);
-                    }}
-                    className="text-xs text-slate-700 bg-transparent outline-none"
-                  />
-                </>
-              )}
-            </div>
-
-            <div className="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200 shadow-2xs">
-              <button
-                type="button"
-                onClick={() => setChartMode('comparative')}
-                className={`px-3 py-1.5 text-xs font-bold rounded-lg transition ${
-                  chartMode === 'comparative'
-                    ? 'bg-blue-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Dual Comparison
-              </button>
-              <button
-                type="button"
-                onClick={() => setChartMode('walkins')}
-                className={`px-3 py-1.5 text-xs font-bold rounded-lg transition ${
-                  chartMode === 'walkins'
-                    ? 'bg-blue-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Walk-ins Only
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* Selected Hour Telemetry Inspection Card */}
-        <div className="mb-5 p-4 bg-gradient-to-r from-blue-50/80 via-slate-50 to-indigo-50/60 rounded-2xl border border-blue-200/80 shadow-2xs flex flex-col md:flex-row md:items-center justify-between gap-4 transition-all">
-          <div className="flex items-center gap-3.5">
-            <div
-              className={`w-11 h-11 rounded-2xl flex items-center justify-center font-bold text-white shadow-md shrink-0 ${
-                metrics.busiestHourCount > 0 && selectedSlot.visitors === metrics.busiestHourCount
-                  ? 'bg-gradient-to-tr from-red-600 to-amber-500 shadow-red-500/30'
-                  : 'bg-gradient-to-tr from-blue-600 to-indigo-600 shadow-blue-500/30'
+      {/* Day parts */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        {DAY_PARTS.map((p) => {
+          const n = partCounts[p.key];
+          const isTop = busiestPart === p.key;
+          return (
+            <section
+              key={p.key}
+              className={`rounded-xl border px-4 py-4 ${T} hover:border-blue-400 hover:shadow-[0_4px_20px_-8px_rgba(37,99,235,0.3)] ${
+                isTop ? 'bg-blue-50/60 border-blue-300' : 'bg-white border-slate-200'
               }`}
             >
-              {metrics.busiestHourCount > 0 && selectedSlot.visitors === metrics.busiestHourCount ? (
-                <Flame className="w-5 h-5 text-white animate-pulse" />
-              ) : (
-                <Clock className="w-5 h-5 text-white" />
-              )}
-            </div>
-            <div>
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="font-extrabold text-slate-900 text-base font-['Outfit']">
-                  {selectedSlot.hour}
-                </span>
-                {metrics.busiestHourCount > 0 && selectedSlot.visitors === metrics.busiestHourCount ? (
-                  <span className="px-2.5 py-0.5 bg-red-100 text-red-700 text-[10px] font-extrabold rounded-full border border-red-200 flex items-center gap-1 shadow-2xs">
-                    <Flame className="w-3.5 h-3.5 text-red-600" /> Busiest Peak Traffic Window
-                  </span>
-                ) : (
-                  <span className="px-2 py-0.5 bg-blue-100/80 text-blue-700 text-[10px] font-bold rounded-full border border-blue-200/60">
-                    Standard Operational Slot
-                  </span>
-                )}
+              <div className="flex items-baseline justify-between gap-2">
+                <h3 className="text-[15px] font-semibold text-slate-900 font-['Outfit'] flex items-center gap-2">
+                  {p.label}
+                  {isTop && <span className="text-xs font-semibold text-blue-700 bg-blue-100 rounded-md px-1.5 py-0.5">Busiest</span>}
+                </h3>
+                <span className="text-xs text-slate-500 tabular-nums">{p.range}</span>
               </div>
-              <div className="flex items-center gap-2.5 text-xs text-slate-600 mt-1 flex-wrap">
-                <span><strong>{selectedSlot.visitors}</strong> Total Visitors</span>
-                {isMultiDay && (
-                  <>
-                    <span>•</span>
-                    <span><strong>{selectedPerDay}</strong> / day</span>
-                  </>
-                )}
-                <span>•</span>
-                <span className="text-amber-700 font-semibold">
-                  7-Day Avg: {selectedLast7Avg}{metrics.last7ActiveDays > 0 ? ` (${metrics.last7ActiveDays}d)` : ''}
-                </span>
+              <div className="mt-2 flex items-baseline gap-1.5">
+                <span className="text-3xl font-bold font-['Outfit'] text-slate-900 tabular-nums">{isMultiDay ? perDay(n) : n}</span>
+                <span className="text-sm text-slate-500">{isMultiDay ? 'visitors a day' : 'visitors'}</span>
               </div>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-4 bg-white/90 p-2.5 px-4 rounded-xl border border-slate-200 shadow-2xs self-start md:self-center">
-            <div>
-              <span className="text-[10px] font-bold text-slate-500 uppercase block tracking-wider">Day Share</span>
-              <span className="text-sm font-extrabold text-slate-900 font-['Outfit']">
-                {totalDayTraffic > 0 ? Math.round((selectedSlot.visitors / totalDayTraffic) * 100) : 0}%
-              </span>
-            </div>
-            <div className="h-6 w-px bg-slate-200" />
-            <div title="Sales visitors who arrived in this hour and booked in the same visit">
-              <span className="text-[10px] font-bold text-slate-500 uppercase block tracking-wider">Booked</span>
-              <span className="text-sm font-extrabold text-slate-900 font-['Outfit']">
-                {selectedSlot.salesVisitors > 0
-                  ? `${selectedSlot.booked}/${selectedSlot.salesVisitors} (${Math.round((selectedSlot.booked / selectedSlot.salesVisitors) * 100)}%)`
-                  : '—'}
-              </span>
-            </div>
-            <div className="h-6 w-px bg-slate-200" />
-            <div>
-              <span className="text-[10px] font-bold text-slate-500 uppercase block tracking-wider">
-                {isMultiDay ? 'Daily Avg vs 7-Day' : 'vs 7-Day Avg'}
-              </span>
-              <span className="text-sm font-extrabold text-slate-900 font-['Outfit']">
-                {selectedLast7Avg > 0
-                  ? `${selectedPerDay >= selectedLast7Avg ? '+' : ''}${Math.round(((selectedPerDay - selectedLast7Avg) / selectedLast7Avg) * 100)}%`
-                  : '—'}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* Detailed Modern Chart Canvas with Reference Grid */}
-        <div className="relative pt-6 pb-2">
-          {/* Soft Reference Gridlines */}
-          <div className="absolute inset-x-0 top-10 border-b border-dashed border-slate-200" />
-          <div className="absolute inset-x-0 top-24 border-b border-dashed border-slate-200" />
-          <div className="absolute inset-x-0 top-38 border-b border-dashed border-slate-200" />
-
-          <div className="h-64 w-full flex items-end gap-2 sm:gap-3 overflow-x-auto relative z-10 px-1">
-            {metrics.hourlyChartData.map((slot, i) => {
-              const isSelected = selectedHourIdx === i;
-              const isPeak = metrics.busiestHourCount > 0 && slot.visitors === metrics.busiestHourCount;
-              const avgVal = last7AvgBySlot[i] ?? 0;
-              const maxAvg = Math.max(...last7AvgBySlot, 0);
-              // Comparative mode plots per-day values (actual / days in period) against the 7-day per-day average
-              const isComparative = chartMode === 'comparative';
-              const barVal = isComparative ? perDay(slot.visitors) : slot.visitors;
-              const maxScale = isComparative
-                ? Math.max(perDay(maxVal), maxAvg, isMultiDay ? 1 : 5)
-                : Math.max(maxVal, 5);
-
-              const actualHeightPct = barVal > 0 ? Math.max(Math.round((barVal / maxScale) * 100), 8) : 0;
-              const avgHeightPct = avgVal > 0 ? Math.max(Math.round((avgVal / maxScale) * 100), 8) : 0;
-
-              return (
-                <div
-                  key={i}
-                  onClick={() => setUserSelectedIdx(i)}
-                  className={`flex-1 min-w-[62px] flex flex-col items-center h-full justify-end cursor-pointer group p-1 rounded-2xl transition select-none ${
-                    isSelected ? 'bg-blue-50/70 ring-2 ring-blue-500/50 shadow-xs' : 'hover:bg-slate-50'
-                  }`}
-                >
-                  {/* Top Visitor Count Label */}
-                  <span
-                    className={`text-[11px] font-bold mb-1.5 transition-all ${
-                      isSelected
-                        ? 'text-blue-700 font-extrabold scale-110'
-                        : isPeak
-                        ? 'text-red-600 font-bold'
-                        : 'text-slate-600 group-hover:text-slate-900'
-                    }`}
-                  >
-                    {isComparative ? barVal : slot.visitors}
-                  </span>
-
-                  {/* Bar Geometry Switch */}
-                  {chartMode === 'comparative' ? (
-                    /* Side-by-Side Dual Pillars: Today Actual vs Target */
-                    <div className="w-full flex items-end justify-center gap-1.5 h-full pb-1">
-                      {/* Actual Pillar */}
-                      <div className="w-1/2 flex flex-col items-center justify-end h-full">
-                        <div
-                          className={`w-full rounded-t-lg transition-all ${
-                            slot.visitors === 0
-                              ? 'bg-slate-200'
-                              : isPeak
-                              ? 'bg-gradient-to-t from-red-600 to-rose-400 shadow-md shadow-red-500/30'
-                              : 'bg-gradient-to-t from-blue-700 via-blue-600 to-cyan-400'
-                          } ${isSelected ? 'brightness-110 shadow-md' : 'group-hover:brightness-105'}`}
-                          style={{ height: slot.visitors > 0 ? `${actualHeightPct}%` : '3px' }}
-                        />
-                      </div>
-
-                      {/* Last 7-Day Average Pillar */}
-                      <div className="w-1/2 flex flex-col items-center justify-end h-full">
-                        <div
-                          className={`w-full rounded-t-lg transition-all ${
-                            avgVal > 0
-                              ? 'bg-gradient-to-t from-amber-500 to-yellow-400 opacity-75 group-hover:opacity-100'
-                              : 'bg-slate-200'
-                          }`}
-                          style={{ height: avgVal > 0 ? `${avgHeightPct}%` : '3px' }}
-                        />
-                      </div>
-                    </div>
-                  ) : (
-                    /* Walk-ins Only */
-                    <div
-                      className={`w-full max-w-[36px] rounded-t-xl transition-all group-hover:brightness-105 ${
-                        slot.visitors === 0
-                          ? 'bg-slate-200'
-                          : isPeak
-                          ? 'bg-gradient-to-t from-red-600 to-rose-400 shadow-md shadow-red-500/30'
-                          : 'bg-gradient-to-t from-blue-700 to-cyan-400'
-                      }`}
-                      style={{ height: slot.visitors > 0 ? `${actualHeightPct}%` : '3px' }}
-                    />
-                  )}
-
-                  {/* Hour Label */}
-                  <span
-                    className={`text-[10px] mt-2 font-semibold text-center w-full truncate ${
-                      isSelected ? 'text-blue-700 font-bold' : 'text-slate-500 group-hover:text-slate-900'
-                    }`}
-                  >
-                    {slot.hour.replace(' AM', '').replace(' PM', '')}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-
-          {/* Legend and Footer */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between pt-4 mt-3 border-t border-slate-200 text-xs text-slate-600 gap-2">
-            <div className="flex items-center gap-4 flex-wrap">
-              {chartMode === 'comparative' ? (
-                <>
-                  <span className="flex items-center gap-1.5 font-semibold text-blue-700">
-                    <span className="w-2.5 h-2.5 rounded-sm bg-gradient-to-t from-blue-600 to-cyan-400 inline-block shadow-2xs" />
-                    {isMultiDay ? 'Actual Walk-ins / day' : 'Actual Walk-ins'}
-                  </span>
-                  <span className="flex items-center gap-1.5 font-semibold text-amber-700">
-                    <span className="w-2.5 h-2.5 rounded-sm bg-gradient-to-t from-amber-500 to-yellow-400 inline-block shadow-2xs" />
-                    7-Day Hourly Avg{metrics.last7ActiveDays > 0 ? ` (${metrics.last7ActiveDays}d)` : ''}
-                  </span>
-                  <span className="flex items-center gap-1.5 font-semibold text-red-600">
-                    <span className="w-2.5 h-2.5 rounded-sm bg-red-600 inline-block shadow-2xs" />
-                    Peak Surge Hour
-                  </span>
-                </>
-              ) : (
-                <>
-                  <span className="flex items-center gap-1.5 font-semibold text-blue-700">
-                    <span className="w-2.5 h-2.5 rounded-sm bg-blue-600 inline-block" />
-                    Walk-ins
-                  </span>
-                  <span className="flex items-center gap-1.5 font-semibold text-red-600">
-                    <span className="w-2.5 h-2.5 rounded-sm bg-red-600 inline-block" />
-                    Peak Surge Hour
-                  </span>
-                </>
-              )}
-            </div>
-
-            <span className="text-[11px] text-slate-500 font-medium">
-              Click any bar to inspect conversion telemetry
-            </span>
-          </div>
-        </div>
-
-        {/* Staffing Recommendation Footer Box */}
-        <div className="mt-4 p-4 bg-gradient-to-r from-blue-50/90 to-indigo-50/50 rounded-2xl border border-blue-200/90 flex flex-col sm:flex-row sm:items-center justify-between text-xs text-blue-950 gap-2 shadow-2xs">
-          <div className="flex items-center gap-2">
-            <Info className="w-4 h-4 text-blue-600 shrink-0" />
-            <span>
-              <strong>Staffing Recommendation:</strong>{' '}
-              {metrics.busiestHourCount > 0
-                ? `Peak showroom footfall ${periodLabel} is during ${metrics.busiestHour} (${
-                    isMultiDay ? `${perDay(metrics.busiestHourCount)} visitors/day` : `${metrics.busiestHourCount} visitors`
-                  }). Ensure maximum sales consultant coverage during this window.`
-                : dateFilter === 'today'
-                ? 'Awaiting today’s footfall data to generate peak-hour staffing recommendations.'
-                : `No visitor footfall recorded ${periodLabel}.`}
-            </span>
-          </div>
-          <span className="font-mono text-blue-800 text-[11px] font-semibold">IST Timezone (+5:30)</span>
-        </div>
+              <div className="mt-3 h-2 rounded-full bg-slate-100 overflow-hidden">
+                <div className={`h-full rounded-full ${isTop ? 'bg-blue-700' : 'bg-blue-400'}`} style={{ width: `${share(n)}%` }} />
+              </div>
+              <p className="mt-1.5 text-xs text-slate-500 tabular-nums">{share(n)}% of visitors</p>
+            </section>
+          );
+        })}
       </div>
+
+      {/* Hour-by-hour chart */}
+      <section className={`bg-white rounded-xl border border-slate-200 ${T} hover:border-blue-300`}>
+        <header className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 px-4 pt-4 pb-3">
+          <div>
+            <h2 className="text-[15px] font-semibold text-slate-900 font-['Outfit']">Visitors by hour</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {compare
+                ? `${isMultiDay ? 'Visitors a day' : 'Visitors'} ${periodText} next to the average of the last ${metrics.last7ActiveDays || 7} open days.`
+                : `Arrivals ${periodText}. Hover or tap a bar for details.`}
+            </p>
+          </div>
+          <div role="group" aria-label="Chart view" className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 border border-slate-200 text-sm self-start shrink-0">
+            {[
+              { on: !compare, label: 'Visitors', set: false },
+              { on: compare, label: 'Compare with usual', set: true },
+            ].map((b) => (
+              <button
+                key={b.label}
+                type="button"
+                aria-pressed={b.on}
+                onClick={() => setCompare(b.set)}
+                className={`px-3 py-1.5 rounded-md font-medium whitespace-nowrap ${T} focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                  b.on ? 'bg-white text-blue-700 shadow-xs' : 'text-slate-600 hover:text-blue-700 hover:bg-blue-50'
+                }`}
+              >
+                {b.label}
+              </button>
+            ))}
+          </div>
+        </header>
+
+        {/* Readout for the hovered / picked hour */}
+        <div className="mx-4 mb-4 rounded-lg bg-slate-50 border border-slate-200 px-4 py-3 grid grid-cols-2 sm:grid-cols-5 gap-3 min-h-[68px]" aria-live="polite">
+          {shown && shownIdx != null ? (
+            <>
+              <div className="col-span-2 sm:col-span-1">
+                <span className="block text-xs text-slate-500">Hour</span>
+                <span className="block text-sm font-semibold text-slate-900">
+                  {slotRange(shownIdx)}
+                  {shownIdx === busiestIdx && <span className="ml-1.5 text-xs font-semibold text-blue-700">Busiest</span>}
+                </span>
+              </div>
+              <div>
+                <span className="block text-xs text-slate-500">{isMultiDay ? 'Visitors (a day)' : 'Visitors'}</span>
+                <span className="block text-sm font-semibold text-slate-900 tabular-nums">
+                  {shown.visitors}{isMultiDay && <span className="font-normal text-slate-500"> ({perDay(shown.visitors)})</span>}
+                </span>
+              </div>
+              <div>
+                <span className="block text-xs text-slate-500">Share of visitors</span>
+                <span className="block text-sm font-semibold text-slate-900 tabular-nums">{share(shown.visitors)}%</span>
+              </div>
+              <div title="Sales visitors who arrived in this hour and booked on the same visit">
+                <span className="block text-xs text-slate-500">Booked</span>
+                <span className="block text-sm font-semibold text-slate-900 tabular-nums">
+                  {shown.salesVisitors > 0 ? `${shown.booked} of ${shown.salesVisitors}` : 'None'}
+                </span>
+              </div>
+              <div>
+                <span className="block text-xs text-slate-500">Compared with usual</span>
+                {(() => {
+                  const d = vsUsual(shownIdx);
+                  return d == null ? (
+                    <span className="block text-sm text-slate-400">Not enough history</span>
+                  ) : (
+                    <span className={`block text-sm font-semibold tabular-nums ${d > 0 ? 'text-emerald-700' : d < 0 ? 'text-red-700' : 'text-slate-900'}`}>
+                      {d > 0 ? '+' : ''}{d}% (usual {avg[shownIdx]})
+                    </span>
+                  );
+                })()}
+              </div>
+            </>
+          ) : (
+            <span className="col-span-full text-sm text-slate-500 self-center">No visitors recorded {periodText}.</span>
+          )}
+        </div>
+
+        <div className="px-4 pb-4">
+          <div className="flex gap-2">
+            <div className="flex flex-col justify-between h-64 pb-6 text-[11px] text-slate-400 tabular-nums text-right w-7 shrink-0 select-none">
+              {chart.ticks.map((t) => <span key={t} className="leading-none -translate-y-1/2 first:translate-y-0 last:translate-y-0">{t}</span>)}
+            </div>
+            <div className="relative flex-1 h-64">
+              <div className="absolute inset-x-0 top-0 bottom-6 flex flex-col justify-between pointer-events-none">
+                {chart.ticks.map((t) => <div key={t} className={`border-t ${t === 0 ? 'border-slate-300' : 'border-slate-100'}`} />)}
+              </div>
+              <div className="absolute inset-0 flex" onMouseLeave={() => setHoverIdx(null)}>
+                {data.map((slot, i) => {
+                  const v = chart.vals[i];
+                  const frac = v / chart.top;
+                  const avgFrac = (avg[i] || 0) / chart.top;
+                  const isShown = shownIdx === i;
+                  const isPeak = i === busiestIdx;
+                  return (
+                    <button
+                      key={i}
+                      type="button"
+                      onMouseEnter={() => setHoverIdx(i)}
+                      onFocus={() => setHoverIdx(i)}
+                      onBlur={() => setHoverIdx(null)}
+                      onClick={() => setPickedIdx(i)}
+                      aria-pressed={pickedIdx === i}
+                      aria-label={`${slotRange(i)}: ${slot.visitors} visitors`}
+                      className={`group relative flex-1 h-full rounded-md ${T} focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-600 ${isShown ? 'bg-blue-50/70' : 'hover:bg-blue-50/50'}`}
+                    >
+                      {v > 0 && (
+                        <span
+                          className={`absolute text-[11px] tabular-nums -translate-x-1/2 ${compare && hasAvg ? 'left-[35%]' : 'left-1/2'} ${isShown ? 'text-blue-800 font-semibold' : 'text-slate-500'}`}
+                          style={{ bottom: `calc(1.5rem + (100% - 1.5rem) * ${frac} + 4px)` }}
+                        >
+                          {v}
+                        </span>
+                      )}
+                      <span
+                        className={`absolute bottom-6 rounded-t-[3px] ${T} ${compare && hasAvg ? 'left-[16%] right-[52%]' : 'left-[18%] right-[18%]'} ${
+                          isShown ? 'bg-blue-800' : isPeak ? 'bg-blue-700' : 'bg-blue-400 group-hover:bg-blue-500'
+                        }`}
+                        style={{ height: v > 0 ? `max(3px, calc((100% - 1.5rem) * ${frac}))` : '0px' }}
+                      />
+                      {compare && hasAvg && (
+                        <span
+                          className="absolute bottom-6 left-[52%] right-[16%] rounded-t-[3px] bg-slate-300 group-hover:bg-slate-400 transition-colors duration-200"
+                          style={{ height: (avg[i] || 0) > 0 ? `max(3px, calc((100% - 1.5rem) * ${avgFrac}))` : '0px' }}
+                        />
+                      )}
+                      <span className={`absolute bottom-0 inset-x-0 text-[11px] leading-6 tabular-nums whitespace-nowrap ${isShown ? 'text-slate-900 font-semibold' : 'text-slate-500'}`}>
+                        {slotStart(i).replace(' ', '')}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-slate-600">
+            <span className="inline-flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-sm bg-blue-400" />{compare && isMultiDay ? 'Visitors a day' : 'Visitors'}</span>
+            <span className="inline-flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-sm bg-blue-700" />Busiest hour</span>
+            {compare && hasAvg && <span className="inline-flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-sm bg-slate-300" />Usual (last {metrics.last7ActiveDays} open days)</span>}
+            {compare && !hasAvg && <span className="text-slate-500">No earlier days to compare with yet.</span>}
+          </div>
+        </div>
+
+        <footer className="mx-4 mb-4 rounded-lg bg-blue-50 border border-blue-200 px-4 py-3 flex items-start gap-2.5 text-sm text-blue-950">
+          <Users className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" />
+          <p>
+            {busiestIdx >= 0
+              ? <>Put your most salespeople on the floor from <strong className="font-semibold">{slotRange(busiestIdx)}</strong>{busiestPart ? <>, and keep the {busiestPart} well covered</> : null}.</>
+              : `Staffing tips appear once visitors are recorded ${periodText}.`}
+          </p>
+          <span className="ml-auto shrink-0 text-xs text-blue-700/80 inline-flex items-center gap-1" title="All times are India Standard Time">
+            <Info className="w-3.5 h-3.5" /> IST
+          </span>
+        </footer>
+      </section>
     </div>
   );
 };

@@ -1,5 +1,6 @@
 from typing import Any, Dict, List, Optional, Set, Tuple
 from app.core.logging import logger
+from app.core.zone_coords import line_to_pixels
 from app.vision.tracker import TrackedPerson
 
 
@@ -15,6 +16,9 @@ class EntryLineCounter:
         self.p1: Optional[Tuple[float, float]] = None
         self.p2: Optional[Tuple[float, float]] = None
         self.direction: str = "top_to_bottom"
+        # The line as configured: 0..1 fractions of the frame, or legacy pixels.
+        self._raw_line: Optional[Tuple[Tuple[float, float], Tuple[float, float]]] = None
+        self._frame_size: Optional[Tuple[int, int]] = None
         self._parse_config(self.config)
 
         # Track history: tracker_id -> previous reference point (x, y)
@@ -36,13 +40,40 @@ class EntryLineCounter:
 
         line_coords = config.get("line")
         if line_coords and len(line_coords) == 2:
-            self.p1 = (float(line_coords[0][0]), float(line_coords[0][1]))
-            self.p2 = (float(line_coords[1][0]), float(line_coords[1][1]))
+            self._raw_line = (
+                (float(line_coords[0][0]), float(line_coords[0][1])),
+                (float(line_coords[1][0]), float(line_coords[1][1])),
+            )
         elif "pt1" in config and "pt2" in config:
-            self.p1 = (float(config["pt1"][0]), float(config["pt1"][1]))
-            self.p2 = (float(config["pt2"][0]), float(config["pt2"][1]))
+            self._raw_line = (
+                (float(config["pt1"][0]), float(config["pt1"][1])),
+                (float(config["pt2"][0]), float(config["pt2"][1])),
+            )
+        self._resolve_line()
 
         self.direction = config.get("direction", "top_to_bottom").lower()
+
+    def set_frame_size(self, width: int, height: int) -> None:
+        """Tells the counter the stream's frame size, needed to place a line stored as fractions."""
+        size = (int(width), int(height))
+        if size != self._frame_size:
+            self._frame_size = size
+            self._resolve_line()
+
+    def _resolve_line(self) -> None:
+        if self._raw_line is None:
+            return
+        a, b = self._raw_line
+        if all(0.0 <= v <= 1.0 for v in (*a, *b)):
+            if self._frame_size is None:
+                # Fractions with no frame size yet: stay unconfigured until set_frame_size().
+                self.p1 = self.p2 = None
+                return
+            w, h = self._frame_size
+            pa, pb = line_to_pixels(a, b, w, h)
+            self.p1, self.p2 = (float(pa[0]), float(pa[1])), (float(pb[0]), float(pb[1]))
+        else:
+            self.p1, self.p2 = a, b
 
     @property
     def is_configured(self) -> bool:

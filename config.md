@@ -121,22 +121,22 @@ Created from `camera_config.example.json`, this file defines the global defaults
       "source": "rtsp://admin:password@192.168.1.101:554/Streaming/Channels/101",
       "entry_line": {
         "enabled": true,
-        "p1": [389, 250],
-        "p2": [551, 113],
-        "direction": "top_to_bottom"
+        "p1": [0.3039, 0.3472],
+        "p2": [0.4305, 0.1569],
+        "direction": "forward"
       },
       "sections": [
         {
           "id": "sales",
           "name": "Sales Section",
           "color": [0, 200, 255],
-          "box": [17, 283, 398, 609]
+          "box": [0.0133, 0.3931, 0.3109, 0.8458]
         },
         {
           "id": "accounts",
           "name": "Accounts Section",
           "color": [255, 140, 0],
-          "box": [756, 60, 1035, 434]
+          "box": [0.5906, 0.0833, 0.8086, 0.6028]
         }
       ]
     }
@@ -147,11 +147,35 @@ Created from `camera_config.example.json`, this file defines the global defaults
 ### Parameter Reference
 * `default_channel`: Camera channel used when running `python local_detector.py` without `--channel`.
 * `source`: RTSP URL formatted as `rtsp://<user>:<password>@<ip>:<port>/<stream_path>`. Can also be a local video file (`"video.mp4"`) or webcam index (`"0"`).
-* `entry_line.p1` & `p2`: 2D pixel coordinates `[x, y]` defining the virtual entry tripwire.
-* `entry_line.direction`: Crossing direction (`"top_to_bottom"`, `"bottom_to_top"`, `"left_to_right"`, `"right_to_left"`).
-* `sections[].box`: Polygon coordinates `[x1, y1, x2, y2]` denoting showroom zones for dwell-time tracking.
+* `entry_line.p1` & `p2`: Points `[x, y]` of the virtual entry tripwire, as fractions of the frame (`0.0`–`1.0`, so `[0.5, 0.5]` is the centre). Fractions keep the line in place if the stream resolution changes. Configs saved before this hold pixel coordinates; any value above `1` marks a shape as pixels and it is used unchanged. The detector window saves fractions whenever you draw.
+* `entry_line.direction`: Entry crossing direction. `"forward"` / `"backward"` follow the line's own orientation (the arrow drawn on the detector window, flipped with `D`); `"both"` counts entries either way and never logs exits; `"top_to_bottom"` / `"bottom_to_top"` use screen direction.
+* `sections[].box`: Rectangle `[x1, y1, x2, y2]` of a showroom zone for dwell-time tracking, in the same fractions (or legacy pixels).
+* `exit_zone`: Rectangle `[x1, y1, x2, y2]` for staff auto check-out, in the same fractions (or legacy pixels). `[0, 0, 0, 0]` means not drawn.
+* `camera_config.json` is written by both the backend and every detector process. Writers take `camera_config.json.lock` and replace the file atomically (`app/core/config_file.py`); keep that if you add a new writer.
 
 ---
+
+### GPU budget by camera role (`fps_budget`)
+
+All detector processes share one GPU (~25 frames/s in total on the GTX 1650 with `yolo26s` at 1024), so
+each camera's processing rate is limited by its role:
+
+```json
+"fps_budget": {
+  "entrance": { "max_fps": 15, "idle_fps": 5 },
+  "interior": { "max_fps": 4,  "idle_fps": 1 }
+}
+```
+
+- **Role:** the one camera with `is_entrance: true` (only one is allowed; the dashboard and backend enforce
+  it) and any `is_exit` camera use `entrance`; every other camera uses `interior`.
+- **`max_fps`:** most frames per second processed (0 = no limit). **`idle_fps`:** rate while the camera sees
+  nobody; full rate resumes on the first frame with a person.
+- **Overrides**, highest first: `--max-fps` / `--idle-fps` flags, the camera's own `max_fps` / `idle_fps`,
+  the role default, the old global `max_fps` / `idle_fps`. The detector prints the result and its source
+  at startup (`[*] FPS Budget : role ... | max ... (entrance default) | ...`). Read at startup: restart the
+  detector after changing it.
+- Keep the entrance `idle_fps` at 5 or more: an entry needs the person seen before and after the line.
 
 ## 3. Multi-Object Tracker Configurations
 
@@ -164,10 +188,12 @@ tracker_type: bytetrack  # Backend tracker type
 track_high_thresh: 0.20  # First-stage match threshold for confident detections
 track_low_thresh: 0.10   # Second-stage threshold for low-score detections
 new_track_thresh: 0.20   # Minimum score required to initiate a new tracklet
-track_buffer: 150        # Number of frames to keep lost tracks alive (~5-7s)
+track_buffer: 150        # Frames at 19 fps to keep lost tracks alive (7.9 s; rescaled to the measured fps)
 match_thresh: 0.50       # IoU cost threshold for matching
 fuse_score: True         # Fuses detection score with motion IoU
 ```
+
+> **Time-based track memory.** `track_buffer`, `body_persistence`, `max_visual_coast` and `face_persistence` are frame counts **at 19 fps** (`TRACK_MEMORY_REFERENCE_FPS` in `local_detector.py`, entrance camera 101's validated rate). Each detector measures its own processing rate and rescales them (`TrackMemoryScaler`), so memory lasts the same seconds on a faster or slower camera: ByteTrack 150 = 7.9 s, BoT-SORT 120 = 6.3 s, body 26 = 1.37 s, coast 20 = 1.05 s, face 8 = 0.42 s.
 
 ### 3.2 BoT-SORT Configuration ([`botsort.yaml`](file:///c:/Users/capermint/Desktop/Abhishek/jms/botsort.yaml))
 
@@ -178,7 +204,7 @@ tracker_type: botsort    # Backend tracker type
 track_high_thresh: 0.25  # First-stage match threshold
 track_low_thresh: 0.10   # Second-stage threshold for low-score detections
 new_track_thresh: 0.25   # Minimum score to initiate a new tracklet
-track_buffer: 120        # Frames to keep lost tracks alive (~4-5s)
+track_buffer: 120        # Frames at 19 fps to keep lost tracks alive (6.3 s; rescaled to the measured fps)
 match_thresh: 0.70       # IoU cost threshold
 fuse_score: True         # Fuses score with motion
 gmc_method: sparseOptFlow # Motion compensation: sparseOptFlow | orb | sift | ecc | none

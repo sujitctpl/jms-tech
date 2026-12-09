@@ -1,460 +1,584 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef, useDeferredValue, memo } from 'react';
 import { isBookingPurpose } from '../../data/taggingPresets';
 import { useShowroom } from '../../context/ShowroomContext';
-import { VisitorRecord, VisitPurpose, TaggingStatus } from '../../types';
+import { PageTitle } from '../layout/PageTitle';
+import { PeriodPicker } from '../layout/PeriodPicker';
+import { VisitorRecord, VisitPurpose, VisitPurposeOption } from '../../types';
 import {
   Tags,
-  AlertTriangle,
   Search,
-  Filter,
-  CheckCircle,
   FileSpreadsheet,
-  Clock,
-  Sparkles,
-  ArrowRight,
-  Camera,
   X,
-  ZoomIn,
-  Trash2,
   User,
+  AlertTriangle,
+  ChevronLeft,
+  ChevronRight,
+  Check,
 } from 'lucide-react';
 
 interface VisitPurposeViewProps {
   onTagVisitor: (visitor: VisitorRecord) => void;
 }
 
+type StatusFilter = 'all' | 'untagged' | 'tagged';
+
+const PAGE_SIZE = 25;
+/** Purposes shown as one-click chips in each row; the rest are reached through "More". */
+const QUICK_TAG_LIMIT = 5;
+const FALLBACK_COLOR = '#94a3b8';
+
+const istDateStr = (offsetDays = 0): string => {
+  const d = new Date();
+  if (offsetDays !== 0) d.setDate(d.getDate() + offsetDays);
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(d);
+};
+
+const latestEntryMs = (v: VisitorRecord): number => {
+  const t = v.latestEntryAt ? Date.parse(v.latestEntryAt) : NaN;
+  return Number.isNaN(t) ? 0 : t;
+};
+// Newest arrivals first, matching the Visitors page.
+const byLatestEntry = (a: VisitorRecord, b: VisitorRecord): number =>
+  latestEntryMs(b) - latestEntryMs(a) || b.visitorId.localeCompare(a.visitorId, undefined, { numeric: true });
+
 export const VisitPurposeView: React.FC<VisitPurposeViewProps> = ({ onTagVisitor }) => {
-  const { visitors, tagVisitor, clearAllVisitors, metrics, exportVisitorsCSV, employees, activePurposes, purposeColorMap } = useShowroom();
+  const {
+    visitors,
+    tagVisitor,
+    exportVisitorsCSV,
+    activePurposes,
+    purposeColorMap,
+    dateFilter,
+    customDateRange,
+  } = useShowroom();
 
-  const [activeTabFilter, setActiveTabFilter] = useState<'all' | 'untagged' | 'tagged'>('all');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [purposeFilter, setPurposeFilter] = useState<string>('all');
-  const [salespersonFilter, setSalespersonFilter] = useState<string>('all');
+  const [staffFilter, setStaffFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredQuery = useDeferredValue(searchQuery);
+  // The page number is tied to the filters it was chosen under, so any filter or period change shows page 1.
+  const filterKey = [statusFilter, purposeFilter, staffFilter, deferredQuery, dateFilter, customDateRange.start, customDateRange.end].join('|');
+  const [pageState, setPageState] = useState({ key: filterKey, page: 1 });
+  const currentPage = pageState.key === filterKey ? pageState.page : 1;
+  const setCurrentPage = (page: number) => setPageState({ key: filterKey, page });
   const [previewVisitor, setPreviewVisitor] = useState<VisitorRecord | null>(null);
-  const [isClearing, setIsClearing] = useState(false);
+  const [pendingIds, setPendingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [notice, setNotice] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
 
-  // Extract salespeople
-  const salespeople = useMemo(() => {
-    const list = new Set<string>();
-    employees.forEach((e) => list.add(e.name));
-    return Array.from(list);
-  }, [employees]);
+  useEffect(() => {
+    if (!notice) return;
+    const t = setTimeout(() => setNotice(null), 3500);
+    return () => clearTimeout(t);
+  }, [notice]);
 
-  // Filter visitors
-  const filteredVisitors = useMemo(() => {
-    return visitors.filter((v) => {
-      const q = searchQuery.toLowerCase();
-      const matchSearch =
-        v.visitorId.toLowerCase().includes(q) ||
-        (v.notes && v.notes.toLowerCase().includes(q)) ||
-        (v.staffNotes && v.staffNotes.toLowerCase().includes(q)) ||
-        (v.assignedSalesperson && v.assignedSalesperson.toLowerCase().includes(q));
+  useEffect(() => {
+    if (!previewVisitor) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setPreviewVisitor(null); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [previewVisitor]);
 
-      if (!matchSearch) return false;
+  // Visitors in the period chosen with the shared period picker (same scope as Overview and Reports).
+  const periodVisitors = useMemo(() => {
+    const today = istDateStr(0);
+    switch (dateFilter) {
+      case 'today':
+        return visitors.filter((v) => !v.date || v.date === today);
+      case 'yesterday': {
+        const y = istDateStr(-1);
+        return visitors.filter((v) => v.date === y);
+      }
+      case 'last7':
+      case 'last30': {
+        const start = istDateStr(dateFilter === 'last7' ? -6 : -29);
+        return visitors.filter((v) => !!v.date && v.date >= start && v.date <= today);
+      }
+      case 'custom': {
+        const { start, end } = customDateRange;
+        return visitors.filter((v) => !!v.date && (!start || v.date >= start) && (!end || v.date <= end));
+      }
+      default:
+        return visitors;
+    }
+  }, [visitors, dateFilter, customDateRange]);
 
-      if (activeTabFilter === 'untagged' && v.taggingStatus !== 'Untagged') return false;
-      if (activeTabFilter === 'tagged' && v.taggingStatus !== 'Tagged') return false;
+  // One pass: tag counts, per-purpose counts and the staff list for the period.
+  const stats = useMemo(() => {
+    const byPurpose = new Map<string, number>();
+    const staff = new Set<string>();
+    let tagged = 0;
+    for (const v of periodVisitors) {
+      if (v.visitPurpose) {
+        tagged++;
+        byPurpose.set(v.visitPurpose, (byPurpose.get(v.visitPurpose) || 0) + 1);
+      }
+      if (v.assignedSalesperson) staff.add(v.assignedSalesperson);
+    }
+    const total = periodVisitors.length;
+    return {
+      total,
+      tagged,
+      untagged: total - tagged,
+      taggedPct: total > 0 ? Math.round((tagged / total) * 100) : 0,
+      byPurpose,
+      staff: Array.from(staff).sort((a, b) => a.localeCompare(b)),
+    };
+  }, [periodVisitors]);
 
-      if (purposeFilter !== 'all' && v.visitPurpose !== purposeFilter) return false;
-      if (salespersonFilter !== 'all' && v.assignedSalesperson !== salespersonFilter) return false;
-
-      return true;
+  // Active purposes first (in configured order), then any retired purpose still present in the data.
+  const purposeRows = useMemo(() => {
+    const rows: { label: string; color: string; count: number; active: boolean }[] = activePurposes.map((p) => ({
+      label: p.label,
+      color: purposeColorMap[p.label] || p.color || FALLBACK_COLOR,
+      count: stats.byPurpose.get(p.label) || 0,
+      active: true,
+    }));
+    const known = new Set(rows.map((r) => r.label));
+    stats.byPurpose.forEach((count, label) => {
+      if (!known.has(label)) rows.push({ label, color: purposeColorMap[label] || FALLBACK_COLOR, count, active: false });
     });
-  }, [visitors, searchQuery, activeTabFilter, purposeFilter, salespersonFilter]);
+    return rows;
+  }, [activePurposes, purposeColorMap, stats.byPurpose]);
 
-  // Inline quick tag helper
-  const handleInlineQuickTag = (visitorId: string, p: VisitPurpose) => {
-    const currentVis = visitors.find((v) => v.id === visitorId);
-    // Picking a booking-type purpose records the Booked outcome; otherwise the stored outcome is kept.
-    // Staff notes omitted (kept); system notes are never sent from the dashboard.
-    tagVisitor(visitorId, p, currentVis?.assignedSalesperson || '', undefined, isBookingPurpose(p) ? 'Booked' : undefined);
+  const filteredVisitors = useMemo(() => {
+    const q = deferredQuery.trim().toLowerCase();
+    return periodVisitors
+      .filter((v) => {
+        if (statusFilter === 'untagged' && v.visitPurpose) return false;
+        if (statusFilter === 'tagged' && !v.visitPurpose) return false;
+        if (purposeFilter !== 'all' && v.visitPurpose !== purposeFilter) return false;
+        if (staffFilter !== 'all' && v.assignedSalesperson !== staffFilter) return false;
+        if (q) {
+          return (
+            v.visitorId.toLowerCase().includes(q) ||
+            (v.staffNotes?.toLowerCase().includes(q) ?? false) ||
+            (v.assignedSalesperson?.toLowerCase().includes(q) ?? false) ||
+            (v.visitPurpose?.toLowerCase().includes(q) ?? false)
+          );
+        }
+        return true;
+      })
+      .sort(byLatestEntry);
+  }, [periodVisitors, statusFilter, purposeFilter, staffFilter, deferredQuery]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredVisitors.length / PAGE_SIZE));
+  const safePage = Math.min(currentPage, totalPages);
+  const pageVisitors = useMemo(
+    () => filteredVisitors.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE),
+    [filteredVisitors, safePage],
+  );
+
+  const quickPurposes = useMemo(() => activePurposes.slice(0, QUICK_TAG_LIMIT), [activePurposes]);
+  const hasMorePurposes = activePurposes.length > QUICK_TAG_LIMIT;
+
+  // Refs keep row callbacks stable, so memoized rows only re-render when their own visitor changes.
+  const tagVisitorRef = useRef(tagVisitor);
+  const onTagVisitorRef = useRef(onTagVisitor);
+  useEffect(() => {
+    tagVisitorRef.current = tagVisitor;
+    onTagVisitorRef.current = onTagVisitor;
+  });
+
+  const handleQuickTag = useCallback(async (vis: VisitorRecord, purpose: VisitPurpose) => {
+    if (vis.visitPurpose === purpose) return;
+    setPendingIds((prev) => new Set(prev).add(vis.id));
+    // A booking-type purpose records the Booked outcome; otherwise the stored outcome is kept.
+    // Staff notes are omitted (kept); system notes are never sent from the dashboard.
+    const result = await tagVisitorRef.current(
+      vis.id,
+      purpose,
+      vis.assignedSalesperson || '',
+      undefined,
+      isBookingPurpose(purpose) ? 'Booked' : undefined,
+    );
+    setPendingIds((prev) => {
+      const next = new Set(prev);
+      next.delete(vis.id);
+      return next;
+    });
+    setNotice(
+      result.ok
+        ? { tone: 'ok', text: `${vis.visitorId} tagged as ${purpose}.` }
+        : { tone: 'error', text: `Could not tag ${vis.visitorId}${result.error ? `: ${result.error}` : '.'}` },
+    );
+  }, []);
+
+  const handleOpenDetails = useCallback((vis: VisitorRecord) => onTagVisitorRef.current(vis), []);
+  const handlePreview = useCallback((vis: VisitorRecord) => setPreviewVisitor(vis), []);
+
+  const hasActiveFilters = Boolean(
+    searchQuery.trim() || statusFilter !== 'all' || purposeFilter !== 'all' || staffFilter !== 'all',
+  );
+  const resetFilters = () => {
+    setSearchQuery('');
+    setStatusFilter('all');
+    setPurposeFilter('all');
+    setStaffFilter('all');
   };
 
+  const periodText =
+    dateFilter === 'today' ? 'today'
+      : dateFilter === 'yesterday' ? 'yesterday'
+      : dateFilter === 'last7' ? 'in the last 7 days'
+      : dateFilter === 'last30' ? 'in the last 30 days'
+      : 'in the selected dates';
+
+  const statusCells: {
+    key: StatusFilter; label: string; count: number; tone: string; bar: string; activeBg: string; hint: string;
+  }[] = [
+    {
+      key: 'all', label: 'All visits', count: stats.total, tone: 'text-slate-900',
+      bar: 'bg-slate-900', activeBg: 'bg-slate-50',
+      hint: stats.total > 0 ? `${stats.taggedPct}% tagged` : `No visits ${periodText}`,
+    },
+    {
+      key: 'untagged', label: 'Needs a purpose', count: stats.untagged, tone: 'text-amber-700',
+      bar: 'bg-amber-500', activeBg: 'bg-amber-50',
+      hint: stats.untagged > 0 ? 'Tag before end of day' : 'All caught up',
+    },
+    {
+      key: 'tagged', label: 'Tagged', count: stats.tagged, tone: 'text-emerald-700',
+      bar: 'bg-emerald-600', activeBg: 'bg-emerald-50',
+      hint: `${purposeRows.filter((r) => r.count > 0).length} purposes used`,
+    },
+  ];
+
+  const emptyMessage = (() => {
+    if (dateFilter === 'custom' && !customDateRange.start && !customDateRange.end) {
+      return { title: 'Pick a date range', body: 'Use Custom in the period picker to choose dates.' };
+    }
+    if (periodVisitors.length === 0) {
+      return { title: `No visitors ${periodText}`, body: 'New arrivals at the entrance camera appear here for tagging.' };
+    }
+    const otherFilters = Boolean(searchQuery.trim() || purposeFilter !== 'all' || staffFilter !== 'all');
+    if (statusFilter === 'untagged' && !otherFilters) {
+      return { title: 'Every visitor has a purpose', body: `Nothing left to tag ${periodText}.` };
+    }
+    return { title: 'No visitors match these filters', body: 'Try a different search or clear the filters.' };
+  })();
+
   return (
-    <div className="space-y-6 pb-12">
+    <div className="space-y-4 pb-12">
       {/* Header */}
-      <div className="page-header flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-2xl font-bold font-['Outfit'] text-slate-900">Visit Purpose Management & Tagging</h1>
-            <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-purple-100 text-purple-800">
-              {activePurposes.length} Active Categories
-            </span>
-          </div>
-          <p className="text-xs text-slate-500 mt-1">
-            Assign and track customer journey intent (Test Ride, Vehicle Enquiry, Booking, Service, Delivery).
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2 self-start sm:self-auto">
-          {visitors.length > 0 && (
-            <button
-              onClick={async () => {
-                if (window.confirm('Are you sure you want to clear all visitor records and captured photos? This will reset the visitor list to start fresh.')) {
-                  setIsClearing(true);
-                  await clearAllVisitors();
-                  setIsClearing(false);
-                }
-              }}
-              disabled={isClearing}
-              className="px-3.5 py-2 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 rounded-xl text-xs font-semibold shadow-2xs flex items-center gap-1.5 transition active:scale-95 disabled:opacity-50"
-            >
-              <Trash2 className="w-4 h-4 text-red-600" />
-              <span>{isClearing ? 'Clearing...' : 'Clear All Visitors'}</span>
-            </button>
-          )}
-
+      <div className="page-header flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <PageTitle
+          icon={Tags}
+          title="Visit purpose"
+          subtitle={
+            stats.total > 0
+              ? `${stats.tagged} of ${stats.total} ${stats.total === 1 ? 'visit' : 'visits'} tagged ${periodText}`
+              : `No visits ${periodText}`
+          }
+        />
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <PeriodPicker />
           <button
+            type="button"
             onClick={exportVisitorsCSV}
-            className="px-3.5 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 hover:border-slate-400 rounded-xl text-xs font-semibold shadow-2xs flex items-center gap-1.5 transition"
+            className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 rounded-lg text-sm font-medium flex items-center gap-1.5 transition focus-visible:outline-2 focus-visible:outline-blue-600"
           >
-            <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
-            <span>Export Tagged CSV</span>
+            <FileSpreadsheet className="w-4 h-4 text-slate-500" />
+            Export CSV
           </button>
         </div>
       </div>
 
-      {/* Untagged Warning Banner */}
-      {metrics.untaggedCount > 0 && (
-        <div className="p-5 bg-gradient-to-r from-amber-500/10 via-orange-500/10 to-transparent border border-amber-300/80 rounded-3xl flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-2xs">
-          <div className="flex items-start gap-3.5">
-            <div className="p-2.5 bg-amber-500 text-white rounded-2xl shrink-0 mt-0.5 shadow-md shadow-amber-500/20">
-              <AlertTriangle className="w-5 h-5" />
-            </div>
-            <div>
-              <h3 className="font-extrabold text-amber-950 text-base font-['Outfit']">
-                Action Required: {metrics.untaggedCount} Visitors Need Purpose Tagging
-              </h3>
-              <p className="text-xs text-amber-800 font-medium mt-0.5">
-                Quickly tag untagged visitors to maintain accurate showroom conversion funnels and lead attribution.
-              </p>
-            </div>
-          </div>
-          <button
-            onClick={() => setActiveTabFilter('untagged')}
-            className="px-4 py-2 bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-700 hover:to-orange-700 text-white font-bold text-xs rounded-xl shadow-md shadow-amber-600/20 transition shrink-0 active:scale-95"
-          >
-            Show Untagged Only
+      {notice && (
+        <div
+          role="status"
+          className={`px-3.5 py-2.5 rounded-xl border text-sm flex items-center gap-2 animate-fadeIn ${
+            notice.tone === 'ok'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : 'bg-red-50 border-red-200 text-red-800'
+          }`}
+        >
+          {notice.tone === 'ok' ? <Check className="w-4 h-4 shrink-0" /> : <AlertTriangle className="w-4 h-4 shrink-0" />}
+          <span className="flex-1">{notice.text}</span>
+          <button type="button" onClick={() => setNotice(null)} aria-label="Dismiss" className="p-0.5 rounded hover:bg-black/5">
+            <X className="w-3.5 h-3.5" />
           </button>
         </div>
       )}
 
-      {/* 8 Purpose Cards Grid */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3">
-        {metrics.purposeDistribution.map((item) => (
-          <div
-            key={item.purpose}
-            onClick={() => setPurposeFilter(purposeFilter === item.purpose ? 'all' : item.purpose)}
-            className={`p-3.5 rounded-2xl border transition-all cursor-pointer text-center relative group ${
-              purposeFilter === item.purpose
-                ? 'bg-blue-50/90 border-blue-600 ring-2 ring-blue-500/30 shadow-md scale-[1.02]'
-                : 'bg-white border-slate-200/80 hover:border-blue-300 shadow-2xs hover:shadow-xs hover:scale-[1.02]'
-            }`}
-          >
-            <div className="flex items-center justify-center gap-1.5 mb-1.5">
-              <span className="w-2.5 h-2.5 rounded-full shrink-0 group-hover:scale-125 transition-transform" style={{ backgroundColor: item.color }} />
-              <span className="text-[11px] font-bold text-slate-800 truncate">{item.purpose}</span>
-            </div>
-            <p className="text-2xl font-black font-['Outfit'] text-slate-900">{item.count}</p>
-            <span className="text-[10px] text-slate-500 font-semibold">{item.percentage}% share</span>
-          </div>
-        ))}
-      </div>
-
-      {/* Search and Tag State Tabs */}
-      <div className="bg-white rounded-3xl p-5 border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.06)] space-y-4">
-        <div className="flex flex-col md:flex-row justify-between gap-3">
-          {/* Tag Status Filter Tabs */}
-          <div className="flex bg-slate-100/90 p-1 rounded-2xl self-start border border-slate-200/80 shadow-2xs">
+      {/* Status strip: each cell is a count and the filter for it */}
+      <div
+        role="group"
+        aria-label="Filter by tagging status"
+        className="grid grid-cols-3 bg-white rounded-xl border border-slate-200 overflow-hidden divide-x divide-slate-200"
+      >
+        {statusCells.map((cell) => {
+          const active = statusFilter === cell.key;
+          return (
             <button
-              onClick={() => setActiveTabFilter('all')}
-              className={`px-3.5 py-1.5 text-xs font-bold rounded-xl transition ${
-                activeTabFilter === 'all' ? 'bg-blue-600 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              key={cell.key}
+              type="button"
+              aria-pressed={active}
+              onClick={() => setStatusFilter(cell.key === statusFilter && cell.key !== 'all' ? 'all' : cell.key)}
+              className={`relative text-left px-4 py-3 transition focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-600 ${
+                active ? cell.activeBg : 'hover:bg-slate-50'
               }`}
             >
-              All Visitors ({visitors.length})
-            </button>
-            <button
-              onClick={() => setActiveTabFilter('untagged')}
-              className={`px-3.5 py-1.5 text-xs font-bold rounded-xl transition flex items-center gap-1.5 ${
-                activeTabFilter === 'untagged'
-                  ? 'bg-amber-600 text-white shadow-xs'
-                  : 'text-amber-800 hover:text-amber-950'
-              }`}
-            >
-              <span>Untagged</span>
-              <span className="px-1.5 py-0.2 bg-white/30 text-white text-[10px] rounded-full font-bold">
-                {metrics.untaggedCount}
+              <span className={`absolute inset-x-0 top-0 h-0.5 ${active ? cell.bar : 'bg-transparent'}`} />
+              <span className="block text-xs font-medium text-slate-500">{cell.label}</span>
+              <span className={`block text-2xl font-bold font-['Outfit'] tabular-nums mt-0.5 ${cell.count > 0 ? cell.tone : 'text-slate-300'}`}>
+                {cell.count}
               </span>
+              <span className="block text-xs text-slate-500 mt-0.5 truncate">{cell.hint}</span>
             </button>
+          );
+        })}
+      </div>
+
+      {/* Breakdown by purpose: a share bar plus one filter chip per purpose */}
+      {purposeRows.length > 0 && (
+        <section aria-labelledby="purpose-breakdown" className="bg-white rounded-xl border border-slate-200 p-4 space-y-3">
+          <div className="flex items-baseline justify-between gap-3">
+            <h2 id="purpose-breakdown" className="text-sm font-semibold text-slate-900">By purpose</h2>
+            {purposeFilter !== 'all' && (
+              <button
+                type="button"
+                onClick={() => setPurposeFilter('all')}
+                className="text-xs font-medium text-blue-700 hover:underline"
+              >
+                Show all purposes
+              </button>
+            )}
+          </div>
+
+          {stats.total > 0 && (
+            <div className="flex h-2 rounded-full overflow-hidden bg-slate-100" aria-hidden>
+              {purposeRows.filter((r) => r.count > 0).map((r) => (
+                <span
+                  key={r.label}
+                  className={`h-full transition-opacity ${purposeFilter !== 'all' && purposeFilter !== r.label ? 'opacity-25' : ''}`}
+                  style={{ width: `${(r.count / stats.total) * 100}%`, backgroundColor: r.color }}
+                  title={`${r.label}: ${r.count}`}
+                />
+              ))}
+            </div>
+          )}
+
+          <div className="flex flex-wrap gap-2">
+            {purposeRows.map((r) => {
+              const selected = purposeFilter === r.label;
+              const share = stats.total > 0 ? Math.round((r.count / stats.total) * 100) : 0;
+              return (
+                <button
+                  key={r.label}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => setPurposeFilter(selected ? 'all' : r.label)}
+                  title={r.active ? undefined : 'No longer an active purpose'}
+                  className={`inline-flex items-center gap-2 pl-2.5 pr-3 py-1.5 rounded-lg border text-sm transition focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                    selected
+                      ? 'border-blue-500 bg-blue-50 ring-1 ring-blue-500'
+                      : 'border-slate-200 hover:border-slate-300 hover:bg-slate-50'
+                  } ${r.count === 0 && !selected ? 'opacity-60' : ''}`}
+                >
+                  <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: r.color }} />
+                  <span className={`font-medium ${r.active ? 'text-slate-800' : 'text-slate-500 italic'}`}>{r.label}</span>
+                  <span className="font-semibold tabular-nums text-slate-900">{r.count}</span>
+                  <span className="text-xs tabular-nums text-slate-400">{share}%</span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Toolbar */}
+      <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+        <div className="flex-1 relative min-w-0">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search visitor ID, staff, purpose or notes"
+            aria-label="Search visitors"
+            className="w-full pl-9 pr-8 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:border-blue-600 focus:ring-2 focus:ring-blue-100 outline-none transition"
+          />
+          {searchQuery && (
             <button
-              onClick={() => setActiveTabFilter('tagged')}
-              className={`px-3.5 py-1.5 text-xs font-bold rounded-xl transition ${
-                activeTabFilter === 'tagged'
-                  ? 'bg-emerald-600 text-white shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
+              type="button"
+              onClick={() => setSearchQuery('')}
+              aria-label="Clear search"
+              className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-slate-400 hover:text-slate-700"
             >
-              Tagged ({metrics.taggedCount})
+              <X className="w-3.5 h-3.5" />
             </button>
-          </div>
-
-          {/* Search Input */}
-          <div className="relative min-w-[260px]">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search visitor ID, notes, rep..."
-              className="w-full pl-10 pr-3.5 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-blue-600 focus:ring-2 focus:ring-blue-100 outline-none transition"
-            />
-          </div>
+          )}
         </div>
-
-        {/* Dropdowns */}
-        <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-slate-100 text-xs">
-          <span className="text-slate-500 font-bold uppercase tracking-wider text-[10px]">Filter by:</span>
-          <select
-            value={purposeFilter}
-            onChange={(e) => setPurposeFilter(e.target.value)}
-            className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-slate-700 font-semibold shadow-2xs outline-none focus:border-blue-600"
-          >
-            <option value="all">All Purpose Categories</option>
-            {activePurposes.map((p) => (
-              <option key={p.id} value={p.label}>
-                {p.label}
-              </option>
-            ))}
-          </select>
-
-          <select
-            value={salespersonFilter}
-            onChange={(e) => setSalespersonFilter(e.target.value)}
-            className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-slate-700 font-semibold shadow-2xs outline-none focus:border-blue-600"
-          >
-            <option value="all">All Assigned Staff</option>
-            {salespeople.map((sp) => (
-              <option key={sp} value={sp}>
-                {sp}
-              </option>
-            ))}
-          </select>
+        <div className="flex flex-wrap items-center gap-2">
+          {(stats.staff.length > 0 || staffFilter !== 'all') && (
+            <select
+              value={staffFilter}
+              onChange={(e) => setStaffFilter(e.target.value)}
+              aria-label="Filter by staff member"
+              className={`px-2.5 py-2 text-sm bg-white border rounded-lg focus:border-blue-600 outline-none text-slate-700 ${staffFilter !== 'all' ? 'border-blue-500' : 'border-slate-300'}`}
+            >
+              <option value="all">Any staff</option>
+              {stats.staff.map((s) => (
+                <option key={s} value={s}>{s}</option>
+              ))}
+            </select>
+          )}
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={resetFilters}
+              className="px-2.5 py-2 text-sm font-medium text-blue-700 hover:bg-blue-50 rounded-lg transition"
+            >
+              Clear filters
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Visitors List / Table with Quick-Tag Pill bar */}
-      <div className="bg-white rounded-3xl border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.06)] overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-slate-50/90 border-b border-slate-200 text-slate-600 uppercase text-[10px] tracking-wider font-bold">
+      {/* Table */}
+      <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+        <div className="overflow-auto max-h-[72vh]">
+          <table className="w-full min-w-[820px] text-left text-sm">
+            <thead className="sticky top-0 z-10 bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-500">
               <tr>
-                <th className="py-3 px-4">Visitor & Detected Face</th>
-                <th className="py-3 px-3">First Seen</th>
-                <th className="py-3 px-3">Current Tag</th>
-                <th className="py-3 px-3">Quick-Tag Actions (1-Click)</th>
-                <th className="py-3 px-3">Assigned Salesperson</th>
-                <th className="py-3 px-4">Notes</th>
-                <th className="py-3 px-4 text-right">Details</th>
+                <th scope="col" className="py-2.5 px-4 font-medium">Visitor</th>
+                <th scope="col" className="py-2.5 px-3 font-medium">Purpose (one click to set)</th>
+                <th scope="col" className="py-2.5 px-3 font-medium">Staff</th>
+                <th scope="col" className="py-2.5 px-3 font-medium">Staff notes</th>
+                <th scope="col" className="py-2.5 px-4"><span className="sr-only">Actions</span></th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 bg-white">
-              {filteredVisitors.length === 0 ? (
+            <tbody className="divide-y divide-slate-100">
+              {pageVisitors.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-12 text-center text-slate-400">
-                    <div className="flex flex-col items-center justify-center gap-2">
-                      <Camera className="w-8 h-8 text-slate-300 animate-pulse" />
-                      <p className="text-sm font-semibold text-slate-600">No visitors recorded yet</p>
-                      <p className="text-xs text-slate-400">
-                        CCTV AI detection will automatically snapshot arriving customers and list them here for 1-click tagging.
-                      </p>
-                    </div>
+                  <td colSpan={5} className="py-14 text-center">
+                    <p className="text-sm font-semibold text-slate-600">{emptyMessage.title}</p>
+                    <p className="text-xs text-slate-500 mt-1">{emptyMessage.body}</p>
+                    {hasActiveFilters && periodVisitors.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={resetFilters}
+                        className="mt-3 px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition"
+                      >
+                        Clear filters
+                      </button>
+                    )}
                   </td>
                 </tr>
               ) : (
-                filteredVisitors.map((vis) => {
-                const isTagged = vis.taggingStatus === 'Tagged' && vis.visitPurpose;
-                const purposeColor = vis.visitPurpose ? (purposeColorMap[vis.visitPurpose] || '#94a3b8') : '#94a3b8';
-
-                return (
-                  <tr
+                pageVisitors.map((vis) => (
+                  <PurposeRow
                     key={vis.id}
-                    className={`hover:bg-slate-50/80 transition-colors ${
-                      vis.waitingBreach && vis.isWaiting && !vis.exitTime && !vis.assignedSalesperson
-                        ? 'bg-red-50/80 border-l-4 border-l-red-600'
-                        : !isTagged
-                        ? 'bg-amber-50/20'
-                        : ''
-                    }`}
-                  >
-                    <td className="py-3 px-4">
-                      <div className="flex items-center gap-3">
-                        <div 
-                          onClick={() => vis.avatarUrl && setPreviewVisitor(vis)}
-                          title={vis.avatarUrl ? "Click to zoom high-res CCTV photo" : "No photo captured"}
-                          className={`relative group shrink-0 overflow-hidden rounded-xl border border-slate-700/80 bg-slate-950 shadow-xs w-11 h-11 ${
-                            vis.avatarUrl ? 'cursor-pointer' : 'cursor-default'
-                          }`}
-                        >
-                          {vis.avatarUrl ? (
-                            <>
-                              <img
-                                src={vis.avatarUrl}
-                                alt={vis.visitorId}
-                                className="w-full h-full object-cover object-top contrast-[1.05] brightness-95 group-hover:scale-110 transition duration-200"
-                              />
-                              <div className="absolute inset-0 bg-black/20 opacity-0 group-hover:opacity-100 transition flex items-center justify-center">
-                                <ZoomIn className="w-3.5 h-3.5 text-white drop-shadow" />
-                              </div>
-                            </>
-                          ) : (
-                            <div className="w-full h-full flex items-center justify-center bg-slate-800 text-slate-400">
-                              <User className="w-5 h-5 text-slate-400" />
-                            </div>
-                          )}
-                          <div className="absolute top-0.5 left-1 bg-black/80 px-1 py-0.2 rounded text-[7px] font-mono font-bold text-emerald-400 leading-tight">
-                            {vis.cameraSource ? vis.cameraSource.slice(0, 7) : 'CAM-01'}
-                          </div>
-                        </div>
-                        <div>
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="font-mono font-bold text-slate-900 block">{vis.visitorId}</span>
-                            {vis.notes && vis.notes.includes("Appearance:") && (
-                              <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-purple-50 text-purple-700 border border-purple-200">
-                                👔 {vis.notes.split('|')[0].replace("Appearance:", "").trim()}
-                              </span>
-                            )}
-                          </div>
-                          <span className="text-[10px] text-slate-400 font-medium">{vis.cameraSource || 'Entrance Camera'}</span>
-                        </div>
-                      </div>
-                    </td>
-                    <td className="py-3 px-3 font-mono text-slate-700 font-medium">{vis.firstSeenTime}</td>
-                    <td className="py-3 px-3">
-                      {vis.visitPurpose ? (
-                        <span
-                          className="px-2.5 py-0.5 rounded-full text-[10px] font-bold text-white inline-flex items-center gap-1 shadow-2xs"
-                          style={{ backgroundColor: purposeColor }}
-                        >
-                          {vis.visitPurpose}
-                        </span>
-                      ) : (
-                        <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-300 shadow-2xs animate-pulse">
-                          Untagged
-                        </span>
-                      )}
-                    </td>
-                    {/* 1-Click Quick Tag Pill Buttons */}
-                    <td className="py-3 px-3">
-                      <div className="flex flex-wrap items-center gap-1.5 max-w-[300px]">
-                        {(['Test Ride', 'Vehicle Enquiry', 'Booking', 'Service'] as VisitPurpose[]).map((p) => {
-                          const isActive = vis.visitPurpose === p;
-                          return (
-                            <button
-                              key={p}
-                              onClick={() => handleInlineQuickTag(vis.id, p)}
-                              className={`px-2 py-1 rounded-lg text-[10px] font-bold border transition active:scale-95 ${
-                                isActive
-                                  ? 'bg-blue-600 text-white border-blue-700 shadow-2xs'
-                                  : 'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200'
-                              }`}
-                            >
-                              {p}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </td>
-                    <td className="py-3 px-3 text-slate-800 font-semibold">
-                      {vis.assignedSalesperson || <span className="text-slate-400 font-normal">Unassigned</span>}
-                    </td>
-                    <td className="py-3 px-4 text-slate-600 max-w-[200px] truncate" title={vis.staffNotes || vis.notes}>
-                      {vis.staffNotes || vis.notes}
-                    </td>
-                    <td className="py-3 px-4 text-right">
-                      <button
-                        onClick={() => onTagVisitor(vis)}
-                        className="px-3 py-1.5 bg-white hover:bg-slate-100 text-slate-700 font-bold rounded-xl text-xs border border-slate-300 hover:border-slate-400 shadow-2xs transition active:scale-95"
-                      >
-                        Details
-                      </button>
-                    </td>
-                  </tr>
-                );
-              }))}
+                    vis={vis}
+                    purposeColor={vis.visitPurpose ? purposeColorMap[vis.visitPurpose] || FALLBACK_COLOR : FALLBACK_COLOR}
+                    quickPurposes={quickPurposes}
+                    purposeColorMap={purposeColorMap}
+                    hasMorePurposes={hasMorePurposes}
+                    pending={pendingIds.has(vis.id)}
+                    showDate={dateFilter !== 'today' && dateFilter !== 'yesterday'}
+                    onQuickTag={handleQuickTag}
+                    onOpenDetails={handleOpenDetails}
+                    onPreview={handlePreview}
+                  />
+                ))
+              )}
             </tbody>
           </table>
         </div>
+        {filteredVisitors.length > PAGE_SIZE && (
+          <div className="flex flex-col sm:flex-row items-center justify-between gap-2 px-4 py-2.5 border-t border-slate-200 bg-slate-50 text-sm text-slate-600">
+            <span>
+              <span className="font-semibold text-slate-900 tabular-nums">
+                {(safePage - 1) * PAGE_SIZE + 1}–{Math.min(safePage * PAGE_SIZE, filteredVisitors.length)}
+              </span>{' '}
+              of <span className="font-semibold text-slate-900 tabular-nums">{filteredVisitors.length}</span> visitors
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setCurrentPage(Math.max(1, safePage - 1))}
+                disabled={safePage <= 1}
+                className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed font-semibold flex items-center gap-1 transition"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                Prev
+              </button>
+              <span className="px-2.5 py-1 font-medium text-slate-700 tabular-nums">
+                Page {safePage} of {totalPages}
+              </span>
+              <button
+                type="button"
+                onClick={() => setCurrentPage(Math.min(totalPages, safePage + 1))}
+                disabled={safePage >= totalPages}
+                className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed font-semibold flex items-center gap-1 transition"
+              >
+                Next
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* Visitor Photo Lightbox Modal */}
+      {/* Photo preview */}
       {previewVisitor && (
-        <div 
+        <div
           onClick={() => setPreviewVisitor(null)}
-          className="fixed inset-0 bg-slate-900/75 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-fadeIn"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-sm animate-fadeIn"
         >
-          <div 
+          <div
+            role="dialog"
+            aria-label={`Photo of ${previewVisitor.visitorId}`}
             onClick={(e) => e.stopPropagation()}
-            className="bg-white rounded-3xl max-w-sm w-full p-5 shadow-2xl border border-slate-200 relative animate-scaleUp"
+            className="bg-white rounded-2xl max-w-sm w-full p-4 shadow-xl border border-slate-200 animate-scaleUp"
           >
-            <button
-              onClick={() => setPreviewVisitor(null)}
-              className="absolute top-4 right-4 p-2 text-slate-400 hover:text-slate-600 rounded-xl hover:bg-slate-100 transition"
-            >
-              <X className="w-5 h-5" />
-            </button>
-            <div className="relative rounded-2xl overflow-hidden border border-slate-700 bg-slate-950 aspect-square shadow-inner flex items-center justify-center">
-              {previewVisitor.avatarUrl ? (
-                <img
-                  src={previewVisitor.avatarUrl}
-                  alt={previewVisitor.visitorId}
-                  className="w-full h-full object-cover object-top contrast-[1.05] brightness-95"
-                />
-              ) : (
-                <div className="w-full h-full flex flex-col items-center justify-center bg-slate-900 text-slate-400">
-                  <User className="w-16 h-16 text-slate-500 mb-2" />
-                  <span className="text-xs font-semibold">No face photo captured</span>
-                </div>
-              )}
-              <div className="absolute top-2 left-2 bg-black/80 px-2 py-0.5 rounded text-[10px] font-mono font-bold text-emerald-400">
-                {previewVisitor.cameraSource || 'Entrance Camera'}
+            <div className="flex items-start justify-between gap-3 mb-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 tabular-nums">{previewVisitor.visitorId}</h3>
+                <p className="text-xs text-slate-500 tabular-nums">
+                  {previewVisitor.date ? `${previewVisitor.date}, ` : ''}arrived {previewVisitor.firstSeenTime}
+                  {previewVisitor.cameraSource ? ` · ${previewVisitor.cameraSource}` : ''}
+                </p>
               </div>
-              <div className="absolute bottom-2 right-2 flex items-center gap-1 bg-black/80 px-2 py-0.5 rounded text-[10px] font-mono text-white font-bold">
-                <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-ping" />
-                <span>AI CAPTURE</span>
-              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewVisitor(null)}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
+                aria-label="Close (Esc)"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
-            <div className="mt-4 space-y-2">
-              <div className="flex items-center justify-between">
-                <div>
-                  <span className="font-mono font-extrabold text-slate-900 text-lg block">{previewVisitor.visitorId}</span>
-                  <span className="text-xs text-slate-500">First seen: {previewVisitor.firstSeenTime} ({previewVisitor.durationMinutes} mins ago)</span>
-                </div>
-              </div>
-              {previewVisitor.notes && previewVisitor.notes.includes("Appearance:") && (
-                <div className="p-2.5 rounded-xl bg-purple-50 border border-purple-100 text-xs font-semibold text-purple-800 flex items-center gap-1.5">
-                  <span>👔</span>
-                  <span>{previewVisitor.notes.split('|')[0].replace("Appearance:", "").trim()}</span>
+            <div className="rounded-xl overflow-hidden bg-slate-950 aspect-[3/4] flex items-center justify-center">
+              {previewVisitor.avatarUrl ? (
+                <img src={previewVisitor.avatarUrl} alt={previewVisitor.visitorId} className="w-full h-full object-contain" />
+              ) : (
+                <div className="flex flex-col items-center text-slate-400">
+                  <User className="w-14 h-14 mb-2" />
+                  <span className="text-xs font-medium">No photo captured</span>
                 </div>
               )}
-              <div className="pt-2 flex gap-2">
-                <button
-                  onClick={() => {
-                    const v = previewVisitor;
-                    setPreviewVisitor(null);
-                    onTagVisitor(v);
-                  }}
-                  className="flex-1 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs transition shadow-md shadow-blue-500/20 active:scale-95"
-                >
-                  Tag This Visitor
-                </button>
-                <button
-                  onClick={() => setPreviewVisitor(null)}
-                  className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-xs transition"
-                >
-                  Close
-                </button>
-              </div>
+            </div>
+            <div className="mt-3 flex gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const v = previewVisitor;
+                  setPreviewVisitor(null);
+                  onTagVisitor(v);
+                }}
+                className="flex-1 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-lg text-sm transition"
+              >
+                {previewVisitor.visitPurpose ? 'Edit purpose & staff' : 'Tag this visitor'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewVisitor(null)}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-lg text-sm transition"
+              >
+                Close
+              </button>
             </div>
           </div>
         </div>
@@ -462,3 +586,122 @@ export const VisitPurposeView: React.FC<VisitPurposeViewProps> = ({ onTagVisitor
     </div>
   );
 };
+
+interface PurposeRowProps {
+  vis: VisitorRecord;
+  purposeColor: string;
+  quickPurposes: VisitPurposeOption[];
+  purposeColorMap: Record<string, string>;
+  hasMorePurposes: boolean;
+  pending: boolean;
+  showDate: boolean;
+  onQuickTag: (vis: VisitorRecord, purpose: VisitPurpose) => void;
+  onOpenDetails: (vis: VisitorRecord) => void;
+  onPreview: (vis: VisitorRecord) => void;
+}
+
+const PurposeRow = memo<PurposeRowProps>(({
+  vis, purposeColor, quickPurposes, purposeColorMap, hasMorePurposes, pending, showDate, onQuickTag, onOpenDetails, onPreview,
+}) => {
+  const tagged = Boolean(vis.visitPurpose);
+  // The current purpose may be outside the quick set (retired, or past the chip limit): show it first.
+  const currentInQuick = !vis.visitPurpose || quickPurposes.some((p) => p.label === vis.visitPurpose);
+
+  const chipClass = (active: boolean) =>
+    `inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-xs font-medium border transition focus-visible:outline-2 focus-visible:outline-blue-600 disabled:cursor-wait ${
+      active
+        ? 'text-white border-transparent shadow-xs'
+        : 'bg-white text-slate-700 border-slate-200 hover:border-slate-400 hover:bg-slate-50 disabled:opacity-60'
+    }`;
+
+  return (
+    <tr className="hover:bg-slate-50 transition-colors">
+      <td className={`py-2.5 px-4 border-l-2 ${tagged ? 'border-l-transparent' : 'border-l-amber-400'}`}>
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            disabled={!vis.avatarUrl}
+            onClick={() => onPreview(vis)}
+            className="shrink-0 block w-10 h-12 overflow-hidden rounded-md bg-slate-200 ring-1 ring-slate-300 enabled:hover:ring-2 enabled:hover:ring-blue-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:cursor-default"
+            aria-label={vis.avatarUrl ? `Open photo of ${vis.visitorId}` : `No photo for ${vis.visitorId}`}
+          >
+            {vis.avatarUrl ? (
+              <img src={vis.avatarUrl} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover object-top" />
+            ) : (
+              <User className="w-5 h-5 m-auto text-slate-400" />
+            )}
+          </button>
+          <div className="min-w-0">
+            <span className="font-semibold text-slate-900 tabular-nums block">{vis.visitorId}</span>
+            <span className="text-xs text-slate-500 tabular-nums">
+              In {vis.firstSeenTime}{showDate && vis.date ? `, ${vis.date}` : ''}
+              {vis.exitTime ? ` · Left ${vis.exitTime}` : ''}
+            </span>
+          </div>
+        </div>
+      </td>
+
+      <td className="py-2.5 px-3">
+        <div className="flex flex-wrap items-center gap-1.5 max-w-[460px]">
+          {!currentInQuick && vis.visitPurpose && (
+            <span className={chipClass(true)} style={{ backgroundColor: purposeColor }}>
+              <Check className="w-3 h-3" />
+              {vis.visitPurpose}
+            </span>
+          )}
+          {quickPurposes.map((p) => {
+            const active = vis.visitPurpose === p.label;
+            const color = purposeColorMap[p.label] || p.color || FALLBACK_COLOR;
+            return (
+              <button
+                key={p.id}
+                type="button"
+                disabled={pending}
+                aria-pressed={active}
+                onClick={() => onQuickTag(vis, p.label)}
+                className={chipClass(active)}
+                style={active ? { backgroundColor: color } : undefined}
+              >
+                {active ? <Check className="w-3 h-3" /> : <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: color }} />}
+                {p.label}
+              </button>
+            );
+          })}
+          {hasMorePurposes && (
+            <button
+              type="button"
+              onClick={() => onOpenDetails(vis)}
+              className="px-2 py-1 rounded-md text-xs font-medium text-blue-700 hover:bg-blue-50 transition"
+            >
+              More…
+            </button>
+          )}
+          {!tagged && <span className="sr-only">Untagged</span>}
+        </div>
+      </td>
+
+      <td className="py-2.5 px-3">
+        {vis.assignedSalesperson ? (
+          <span className="text-slate-800 truncate block max-w-[150px]">{vis.assignedSalesperson}</span>
+        ) : (
+          <span className="text-slate-400">Not assigned</span>
+        )}
+      </td>
+
+      <td className="py-2.5 px-3 text-slate-600 max-w-[220px] truncate" title={vis.staffNotes || undefined}>
+        {vis.staffNotes || <span className="text-slate-300">None</span>}
+      </td>
+
+      <td className="py-2.5 px-4 text-right">
+        <button
+          type="button"
+          onClick={() => onOpenDetails(vis)}
+          className="px-2.5 py-1 rounded-md text-sm font-medium text-slate-700 border border-slate-300 bg-white hover:bg-slate-50 hover:border-slate-400 transition focus-visible:outline-2 focus-visible:outline-blue-600"
+        >
+          {tagged ? 'Edit' : 'Details'}
+        </button>
+      </td>
+    </tr>
+  );
+});
+PurposeRow.displayName = 'PurposeRow';

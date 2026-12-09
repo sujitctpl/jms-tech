@@ -2,6 +2,7 @@ from datetime import date
 from typing import Any, List, Optional
 import uuid
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.schemas.employee import (
@@ -127,7 +128,10 @@ async def upload_employee_face_image(
         )
 
     contents_list = [await f.read() for f in upload_list]
-    return service.enroll_faces_from_bytes(
+    # Face detection + ArcFace take seconds: run them on a worker thread so the event loop keeps
+    # answering the edge detectors (exits time out otherwise) while photos are enrolled.
+    return await run_in_threadpool(
+        service.enroll_faces_from_bytes,
         employee_id=employee_id,
         images_bytes=contents_list,
         append=append,
@@ -161,7 +165,8 @@ async def add_employee_photos(
         )
 
     contents_list = [await f.read() for f in upload_list]
-    return service.add_photos_from_bytes(
+    return await run_in_threadpool(
+        service.add_photos_from_bytes,
         employee_id=employee_id,
         images_bytes=contents_list,
         set_as_primary=set_as_profile,
@@ -189,11 +194,25 @@ def record_attendance_punch(
 )
 def get_daily_attendance_report(
     attendance_date: Optional[date] = Query(None, description="Report date (defaults to today)"),
+    start_date: Optional[date] = Query(None, description="Inclusive start date for range queries"),
+    end_date: Optional[date] = Query(None, description="Inclusive end date for range queries"),
     department: Optional[str] = Query(None, description="Filter by department"),
     auto_mark_absent: bool = Query(True, description="Automatically mark absent for employees with no punch"),
     db: Session = Depends(get_db),
 ) -> Any:
     service = EmployeeService(db)
+    if start_date is not None or end_date is not None:
+        if start_date is not None and end_date is not None and start_date == end_date:
+            return service.get_daily_report(
+                report_date=start_date,
+                department=department,
+                auto_mark_absent=auto_mark_absent,
+            )
+        return service.get_attendance_range_report(
+            start_date=start_date,
+            end_date=end_date,
+            department=department,
+        )
     target_date = attendance_date or date.today()
     return service.get_daily_report(
         report_date=target_date,

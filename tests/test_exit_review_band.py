@@ -153,3 +153,51 @@ def test_band_disabled_without_config(db_session, svc, monkeypatch):
     svc._scores[1] = (0.804, 0.88, 0.45, False, None)
 
     assert _exit(svc) is None
+
+
+def _latest_exit_note(notes: str) -> str:
+    return "Exit Match:" + notes.rsplit("Exit Match:", 1)[-1]
+
+
+def test_only_visitor_left_is_marked_only_candidate(db_session, svc):
+    """2026-12-08 11:08: a man whose entry was missed left last. VIS-2026-1041 was the only visitor inside
+    (reid 0.795, cloth 0.939) and got the exit. It must say it was never compared against anyone."""
+    _visitor(db_session, 1, "V-1041")
+    svc._scores[1] = (0.795, 0.939, 0.45, False, None)
+
+    res = _exit(svc)
+
+    assert res is not None and res.visitorId == "V-1041"
+    latest = _latest_exit_note(svc.repo.get_by_person_id("V-1041").notes)
+    assert "Only Candidate" in latest and "Needs Review" in latest
+
+
+def test_only_candidate_also_marks_a_full_match(db_session, svc):
+    """Above the auto-match bar, but every other visitor was ruled out by clothing: still by elimination."""
+    _visitor(db_session, 1, "V-A")
+    _visitor(db_session, 2, "V-B")
+    svc._scores.update({
+        1: (0.90, 0.92, 0.908, True, None),
+        2: (0.70, 0.20, 0.10, False, "incompatible_torso"),
+    })
+
+    res = _exit(svc)
+
+    assert res is not None and res.visitorId == "V-A"
+    latest = _latest_exit_note(svc.repo.get_by_person_id("V-A").notes)
+    assert "Only Candidate" in latest and "Needs Review" in latest
+
+
+def test_match_with_plausible_rival_is_not_only_candidate(db_session, svc):
+    _visitor(db_session, 1, "V-A")
+    _visitor(db_session, 2, "V-B")
+    svc._scores.update({
+        1: (0.90, 0.92, 0.908, True, None),
+        2: (0.72, 0.75, 0.73, True, None),
+    })
+
+    res = _exit(svc)
+
+    assert res is not None and res.visitorId == "V-A"
+    latest = _latest_exit_note(svc.repo.get_by_person_id("V-A").notes)
+    assert "Only Candidate" not in latest and "Needs Review" not in latest

@@ -9,49 +9,57 @@
           "id": "test_ride",
           "label": "Test Ride",
           "color": "#ef4444",
-          "isActive": true
+          "isActive": true,
+          "isSales": null
         },
         {
           "id": "vehicle_enquiry",
           "label": "Vehicle Enquiry",
           "color": "#2563eb",
-          "isActive": true
+          "isActive": true,
+          "isSales": null
         },
         {
           "id": "booking",
           "label": "Booking",
           "color": "#10b981",
-          "isActive": true
+          "isActive": true,
+          "isSales": null
         },
         {
           "id": "service",
           "label": "Service",
           "color": "#8b5cf6",
-          "isActive": true
+          "isActive": true,
+          "isSales": null
         },
         {
           "id": "vehicle_delivery",
           "label": "Vehicle Delivery",
           "color": "#f59e0b",
-          "isActive": true
+          "isActive": true,
+          "isSales": null
         },
         {
           "id": "spare_parts",
           "label": "Spare Parts",
           "color": "#06b6d4",
-          "isActive": true
+          "isActive": true,
+          "isSales": null
         },
         {
           "id": "general_enquiry",
           "label": "General Enquiry",
           "color": "#64748b",
-          "isActive": true
+          "isActive": true,
+          "isSales": null
         },
         {
           "id": "other",
           "label": "Other",
           "color": "#94a3b8",
-          "isActive": true
+          "isActive": true,
+          "isSales": null
         }
       ]
     }
@@ -61,49 +69,57 @@
       "id": "test_ride",
       "label": "Test Ride",
       "color": "#ef4444",
-      "isActive": true
+      "isActive": true,
+      "isSales": null
     },
     {
       "id": "vehicle_enquiry",
       "label": "Vehicle Enquiry",
       "color": "#2563eb",
-      "isActive": true
+      "isActive": true,
+      "isSales": null
     },
     {
       "id": "booking",
       "label": "Booking",
       "color": "#10b981",
-      "isActive": true
+      "isActive": true,
+      "isSales": null
     },
     {
       "id": "service",
       "label": "Service",
       "color": "#8b5cf6",
-      "isActive": true
+      "isActive": true,
+      "isSales": null
     },
     {
       "id": "vehicle_delivery",
       "label": "Vehicle Delivery",
       "color": "#f59e0b",
-      "isActive": true
+      "isActive": true,
+      "isSales": null
     },
     {
       "id": "spare_parts",
       "label": "Spare Parts",
       "color": "#06b6d4",
-      "isActive": true
+      "isActive": true,
+      "isSales": null
     },
     {
       "id": "general_enquiry",
       "label": "General Enquiry",
       "color": "#64748b",
-      "isActive": true
+      "isActive": true,
+      "isSales": null
     },
     {
       "id": "other",
       "label": "Other",
       "color": "#94a3b8",
-      "isActive": true
+      "isActive": true,
+      "isSales": null
     }
   ],
   "staffFieldLabel": "Assign Sales / Floor Consultant",

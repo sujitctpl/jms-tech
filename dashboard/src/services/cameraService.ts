@@ -74,6 +74,8 @@ export interface CameraChannelConfig {
   is_active?: boolean;
   is_entrance?: boolean;
   is_exit?: boolean;
+  // Drawn shapes (exit_zone, entry_line points, section boxes) are 0..1 fractions of the frame.
+  // Configs saved before that hold pixels (any value > 1); the detector still reads those.
   exit_zone?: [number, number, number, number];
   entry_line?: {
     enabled: boolean;
@@ -541,8 +543,11 @@ class CameraService {
   async saveCameraConfig(
     config: Partial<DynamicCameraConfig>
   ): Promise<{ success: boolean; message: string; config?: DynamicCameraConfig }> {
+    // Merge into the offline cache: callers may send a partial update (e.g. only the waiting cutoff),
+    // and replacing the cache with it would leave getCameraConfig's fallback without any cameras.
     try {
-      localStorage.setItem('jms_dynamic_camera_config', JSON.stringify(config));
+      const cached = JSON.parse(localStorage.getItem('jms_dynamic_camera_config') || '{}');
+      localStorage.setItem('jms_dynamic_camera_config', JSON.stringify({ ...cached, ...config }));
     } catch (_) {}
 
     try {
@@ -751,6 +756,58 @@ class CameraService {
     } catch (e) {
       console.warn('[CameraService] Failed to clear all visitors:', e);
       return false;
+    }
+  }
+
+  /**
+   * Delete visitors whose visit started on the given IST date (YYYY-MM-DD)
+   */
+  async clearVisitorsForDay(date: string): Promise<{ deleted_count: number } | null> {
+    try {
+      const res = await fetch(`${this.getBaseUrl()}/api/v1/visitors/clear-day?date=${encodeURIComponent(date)}`, {
+        method: 'POST',
+      });
+      if (!res.ok) return null;
+      return await res.json();
+    } catch (e) {
+      console.warn('[CameraService] Failed to clear visitors for day:', e);
+      return null;
+    }
+  }
+
+  /**
+   * Delete a single visitor record and its snapshots
+   */
+  async deleteVisitor(personId: string): Promise<boolean> {
+    try {
+      const res = await fetch(`${this.getBaseUrl()}/api/v1/visitors/${encodeURIComponent(personId)}`, {
+        method: 'DELETE',
+      });
+      if (!res.ok) return false;
+      const data = await res.json();
+      return Boolean(data?.success);
+    } catch (e) {
+      console.warn('[CameraService] Failed to delete visitor:', e);
+      return false;
+    }
+  }
+
+  /** Staff correction: this visitor record is really an employee. Removes it from visitor counts. */
+  async markVisitorAsEmployee(personId: string, employeeId: string): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const res = await fetch(`${this.getBaseUrl()}/api/v1/visitors/${encodeURIComponent(personId)}/mark-employee`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ employee_id: employeeId }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        return { ok: false, error: data?.detail || `HTTP ${res.status}` };
+      }
+      return { ok: true };
+    } catch (e) {
+      console.warn('[CameraService] Failed to mark visitor as employee:', e);
+      return { ok: false, error: 'Backend not reachable' };
     }
   }
 

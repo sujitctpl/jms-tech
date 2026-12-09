@@ -2,7 +2,7 @@ import os
 import uuid
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -23,6 +23,21 @@ engine = create_engine(
     connect_args={"check_same_thread": False},
     poolclass=StaticPool,
 )
+
+
+# pysqlite opens transactions lazily and ignores SAVEPOINT semantics, so a session savepoint
+# (begin_nested, used when minting visitor IDs) would start and RELEASE-commit its own transaction,
+# leaking rows past the per-test rollback below. SQLAlchemy's documented fix: let SQLAlchemy emit BEGIN.
+@event.listens_for(engine, "connect")
+def _sqlite_disable_driver_transactions(dbapi_connection, connection_record):
+    dbapi_connection.isolation_level = None
+
+
+@event.listens_for(engine, "begin")
+def _sqlite_emit_begin(conn):
+    conn.exec_driver_sql("BEGIN")
+
+
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 

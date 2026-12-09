@@ -1435,3 +1435,33 @@ def test_owner_editing_checkout_time_replaces_camera_photo(db_session, client, t
     assert len(moved["segments"]) == 1
     assert moved["segments"][0]["check_out"] is not None
     assert moved["segments"][0]["check_out_image_url"] is None
+
+
+def test_daily_attendance_single_date_and_range_filter(db_session, client):
+    """GET /api/v1/attendance/daily supports both attendance_date and start_date/end_date range queries."""
+    EmployeeRepository(db_session).create(employee_id="EMP-RANGE-01", name="Range User", department="Sales")
+
+    d1 = "2026-10-10"
+    d2 = "2026-10-12"
+    d3 = "2026-10-15"
+    for d, st in [(d1, "PRESENT"), (d2, "LATE"), (d3, "ON_LEAVE")]:
+        res = client.post("/api/v1/attendance/override", json={
+            "employee_id": "EMP-RANGE-01",
+            "date": d,
+            "status": st,
+        })
+        assert res.status_code == 200, res.text
+
+    # Single date query
+    r_single = client.get(f"/api/v1/attendance/daily?attendance_date={d2}")
+    assert r_single.status_code == 200
+    recs_single = [r for r in r_single.json()["records"] if r["employee_id"] == "EMP-RANGE-01"]
+    assert len(recs_single) == 1
+    assert recs_single[0]["date"] == d2
+    assert recs_single[0]["status"] == "LATE"
+
+    # Range query covering d1..d2 (should exclude d3)
+    r_range = client.get(f"/api/v1/attendance/daily?start_date={d1}&end_date={d2}")
+    assert r_range.status_code == 200
+    recs_range = [r for r in r_range.json()["records"] if r["employee_id"] == "EMP-RANGE-01"]
+    assert {r["date"] for r in recs_range} == {d1, d2}

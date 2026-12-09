@@ -318,6 +318,24 @@ class IdentityRecoveryManager:
         self.track_embeddings.pop(tid, None)
         self.track_reliable_frames.pop(tid, None)
 
+    def forget_track(self, tracker_id: str) -> None:
+        """Drops everything tied to a tracker number once that track is gone for good.
+
+        Tracker numbers are reused (the tracker restarts its count after a reset), so a kept
+        tracker_id -> person_id link would hand a stranger who later gets the same number the old
+        visitor's identity.
+        """
+        tid = str(tracker_id)
+        self.on_track_lost(tid)
+        self.counted_tracks.discard(tid)
+        pid = self.track_to_person.pop(tid, None)
+        if pid is not None:
+            tracks = self.person_to_tracks.get(pid)
+            if tracks is not None:
+                tracks.discard(tid)
+                if not tracks:
+                    self.person_to_tracks.pop(pid, None)
+
     def clear_active_session(self) -> None:
         """Resets active session tracking structures."""
         self.track_to_person.clear()

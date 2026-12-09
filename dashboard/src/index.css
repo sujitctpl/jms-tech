@@ -75,10 +75,12 @@ button:focus-visible {
 
 /* Page header pinned below the sticky Navbar on every tab.
    --navbar-h is kept in sync by Navbar.tsx (ResizeObserver).
-   Negative top & inline margins bleed the background flush to <main>'s padding edges. */
+   Negative top & inline margins bleed the background flush to <main>'s padding edges.
+   margin-top is !important because a parent's space-y-* utility resets the first child's
+   top margin, which left a gap above the header on every page except Settings. */
 @layer components {
   .page-header {
-    margin-top: -1rem;
+    margin-top: -1rem !important;
     margin-inline: -1rem;
     padding: 0.875rem 1rem;
     border-bottom: 1px solid rgb(226 232 240 / 0.85);
@@ -89,7 +91,7 @@ button:focus-visible {
       position: sticky;
       top: var(--navbar-h, 64px);
       z-index: 20;
-      margin-top: -1.5rem;
+      margin-top: -1.5rem !important;
       margin-inline: -1.5rem;
       padding: 0.875rem 1.5rem;
       backdrop-filter: blur(12px);
@@ -98,7 +100,7 @@ button:focus-visible {
   }
   @media (min-width: 1024px) {
     .page-header {
-      margin-top: -2rem;
+      margin-top: -2rem !important;
       margin-inline: -2rem;
       padding: 1rem 2rem;
     }

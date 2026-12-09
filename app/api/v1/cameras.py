@@ -8,6 +8,7 @@ import cv2
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
+from app.core.config_file import config_lock, write_json_atomic
 from app.api.routes import (
     CAMERA_CONFIG,
     CAMERA_FRAME,
@@ -127,9 +128,9 @@ def get_camera_config(
                     "is_active": True,
                     "entry_line": {
                         "enabled": True,
-                        "p1": [200, 500],
-                        "p2": [1000, 500],
-                        "direction": "top_to_bottom",
+                        "p1": [0.15, 0.7],
+                        "p2": [0.8, 0.7],
+                        "direction": "forward",
                     } if db_cam.entry_line_config else None,
                 }
         except Exception as e:
@@ -148,6 +149,57 @@ def save_camera_config(
 ) -> Dict[str, Any]:
     """Updates camera_config.json dynamically and synchronizes with PostgreSQL database."""
     config_path = "camera_config.json"
+    # Detectors write this file too (drawing on the detector window): hold the shared lock so
+    # neither side overwrites the other's change.
+    with config_lock(config_path):
+        return _save_camera_config_locked(payload, db, config_path)
+
+
+DEFAULT_ENTRANCE_CHANNEL = "101"
+
+
+def _is_entrance(ch: str, cam: Any) -> bool:
+    """Same default as local_detector.py: a camera without the flag is the entrance only if it is 101."""
+    if not isinstance(cam, dict):
+        return False
+    return bool(cam.get("is_entrance", str(ch) == DEFAULT_ENTRANCE_CHANNEL))
+
+
+def enforce_single_entrance(new_cams: Dict[str, Any], old_cams: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Only one camera may be the entrance (it alone counts walk-ins and handles visitor exits).
+
+    The entrance moves to a camera that was just marked as one (the last such camera if several);
+    otherwise the existing entrance is kept, preferring channel 101. Every other camera is written
+    with is_entrance false explicitly, so a missing flag can never make a second one. Returns
+    {"entrance": ch, "unmarked": [...]} when cameras were unmarked, else None.
+    """
+    entrances = [ch for ch, cam in new_cams.items() if _is_entrance(ch, cam)]
+    if not entrances:
+        return None
+    newly = [ch for ch in entrances if not _is_entrance(ch, old_cams.get(ch))]
+    if newly:
+        winner = newly[-1]
+    elif DEFAULT_ENTRANCE_CHANNEL in entrances:
+        winner = DEFAULT_ENTRANCE_CHANNEL
+    else:
+        winner = entrances[0]
+    unmarked = []
+    for ch, cam in new_cams.items():
+        if not isinstance(cam, dict):
+            continue
+        if ch == winner:
+            cam["is_entrance"] = True
+            continue
+        if _is_entrance(ch, cam):
+            unmarked.append(ch)
+        cam["is_entrance"] = False
+    if unmarked:
+        logger.info("Single entrance camera: %s; unmarked %s.", winner, ", ".join(unmarked))
+        return {"entrance": winner, "unmarked": unmarked}
+    return None
+
+
+def _save_camera_config_locked(payload: Dict[str, Any], db: Session, config_path: str) -> Dict[str, Any]:
     existing_data: Dict[str, Any] = {}
     if os.path.exists(config_path):
         try:
@@ -155,6 +207,8 @@ def save_camera_config(
                 existing_data = json.load(f)
         except Exception:
             pass
+
+    entrance_change: Optional[Dict[str, Any]] = None
 
     # Update global config keys
     for key, val in payload.items():
@@ -194,8 +248,14 @@ def save_camera_config(
                         cam_dict["camera_id"] = source_template["camera_id"]
                     if "is_exit" not in cam_dict and "is_exit" in source_template:
                         cam_dict["is_exit"] = source_template["is_exit"]
+                    if "is_entrance" not in cam_dict and "is_entrance" in source_template:
+                        cam_dict["is_entrance"] = source_template["is_entrance"]
                     if ("exit_zone" not in cam_dict or not cam_dict.get("exit_zone")) and "exit_zone" in source_template:
                         cam_dict["exit_zone"] = source_template["exit_zone"]
+                    # Edge-only GPU budget settings (local_detector.py); the dashboard does not edit them
+                    for edge_key in ("max_fps", "idle_fps"):
+                        if edge_key not in cam_dict and edge_key in source_template:
+                            cam_dict[edge_key] = source_template[edge_key]
                 
                 # Channel-specific hardcoded fallbacks
                 if ch in CHANNEL_CALIBRATIONS:
@@ -205,6 +265,7 @@ def save_camera_config(
                     if "exclusion_zones" not in cam_dict or not cam_dict.get("exclusion_zones"):
                         cam_dict["exclusion_zones"] = calib["exclusion_zones"]
 
+        entrance_change = enforce_single_entrance(new_cams, old_cams)
         existing_data["cameras"] = new_cams
 
         # Sync cameras to PostgreSQL database
@@ -221,7 +282,7 @@ def save_camera_config(
                 if entry_line_cfg and isinstance(entry_line_cfg, dict) and "p1" in entry_line_cfg and "p2" in entry_line_cfg:
                     entry_line_db = {
                         "line": [entry_line_cfg["p1"], entry_line_cfg["p2"]],
-                        "direction": entry_line_cfg.get("direction", "top_to_bottom"),
+                        "direction": entry_line_cfg.get("direction", "forward"),
                     }
 
                 try:
@@ -262,16 +323,20 @@ def save_camera_config(
 
     # Atomically write to camera_config.json
     try:
-        with open(config_path, "w", encoding="utf-8") as f:
-            json.dump(existing_data, f, indent=2)
+        write_json_atomic(config_path, existing_data)
         logger.info("Successfully saved dynamic settings to camera_config.json")
     except Exception as e:
         logger.error("Failed to write to camera_config.json: %s", str(e))
         raise HTTPException(status_code=500, detail=f"Failed to write config: {str(e)}")
 
+    message = "Camera configuration saved and dynamically hot-reloaded for Edge Detector."
+    if entrance_change:
+        message += (f" Entrance camera is now {entrance_change['entrance']}; "
+                    f"unmarked: {', '.join(entrance_change['unmarked'])}.")
     return {
         "success": True,
-        "message": "Camera configuration saved and dynamically hot-reloaded for Edge Detector.",
+        "message": message,
+        "entrance_change": entrance_change,
         "config": existing_data,
     }
 
@@ -333,35 +398,35 @@ def delete_camera_channel(
     target_cam_id = None
 
     if os.path.exists(config_path):
-        try:
-            with open(config_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            cams = data.get("cameras", {})
-            if channel_or_id in cams:
-                if isinstance(cams[channel_or_id], dict):
-                    target_cam_id = cams[channel_or_id].get("camera_id")
-                    # Archive calibrated profile (exclusion zones, floor filter, entry line) so it can be restored
-                    archive = data.setdefault("archived_camera_profiles", {})
-                    archive[channel_or_id] = copy.deepcopy(cams[channel_or_id])
-                del cams[channel_or_id]
-                deleted = True
-            else:
-                target_key = None
-                for k, v in cams.items():
-                    if isinstance(v, dict) and str(v.get("camera_id")) == channel_or_id:
-                        target_key = k
-                        target_cam_id = channel_or_id
+        with config_lock(config_path):
+            try:
+                with open(config_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                cams = data.get("cameras", {})
+                if channel_or_id in cams:
+                    if isinstance(cams[channel_or_id], dict):
+                        target_cam_id = cams[channel_or_id].get("camera_id")
+                        # Archive calibrated profile (exclusion zones, floor filter, entry line) so it can be restored
                         archive = data.setdefault("archived_camera_profiles", {})
-                        archive[k] = copy.deepcopy(v)
-                        break
-                if target_key:
-                    del cams[target_key]
+                        archive[channel_or_id] = copy.deepcopy(cams[channel_or_id])
+                    del cams[channel_or_id]
                     deleted = True
-            if deleted:
-                with open(config_path, "w", encoding="utf-8") as f:
-                    json.dump(data, f, indent=2)
-        except Exception as e:
-            logger.error("Failed to delete camera from config: %s", str(e))
+                else:
+                    target_key = None
+                    for k, v in cams.items():
+                        if isinstance(v, dict) and str(v.get("camera_id")) == channel_or_id:
+                            target_key = k
+                            target_cam_id = channel_or_id
+                            archive = data.setdefault("archived_camera_profiles", {})
+                            archive[k] = copy.deepcopy(v)
+                            break
+                    if target_key:
+                        del cams[target_key]
+                        deleted = True
+                if deleted:
+                    write_json_atomic(config_path, data)
+            except Exception as e:
+                logger.error("Failed to delete camera from config: %s", str(e))
 
     # Deactivate in PostgreSQL
     lookup_id = target_cam_id or channel_or_id

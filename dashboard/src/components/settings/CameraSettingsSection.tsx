@@ -10,19 +10,19 @@ import {
 import {
   Field,
   Modal,
-  NoticeState,
   Notice,
   SaveBar,
   SectionCard,
   SettingRow,
   SettingsSectionProps,
-  Switch,
-} from './ui';
+  Switch } from './ui';
+import { useNotice } from './useNotice';
 import { useReportDirty } from './useReportDirty';
 import { btnGhost, btnPrimary, btnSecondary, inputClass } from './styles';
 
 type EntryLine = NonNullable<CameraChannelConfig['entry_line']>;
-const DEFAULT_LINE: EntryLine = { enabled: true, p1: [200, 500], p2: [1000, 500], direction: 'both' };
+// Points are 0..1 fractions of the camera frame, so the line fits any stream resolution.
+const DEFAULT_LINE: EntryLine = { enabled: true, p1: [0.15, 0.7], p2: [0.8, 0.7], direction: 'both' };
 
 const MODELS = [
   {
@@ -52,29 +52,43 @@ const newCamera = (ch: string): CameraChannelConfig => ({
   entry_line: DEFAULT_LINE,
 });
 
+/**
+ * The backend owns `archived_camera_profiles` (removing a camera archives its calibration there).
+ * Sending the copy loaded with the page would overwrite archives made since, so it is never sent.
+ */
+const toPayload = (c: DynamicCameraConfig): DynamicCameraConfig => {
+  const { archived_camera_profiles: _archived, ...rest } = c;
+  return rest as DynamicCameraConfig;
+};
+
+// Unset means the detector's default: only channel 101 is an entrance.
+const isEntranceCam = (ch: string, c?: CameraChannelConfig) => c?.is_entrance ?? ch === '101';
+
+// Only one camera can be the entry camera (it alone counts walk-ins and visitor exits). Marking one
+// unmarks the others; the backend enforces the same rule on save.
+const withSingleEntrance = (cameras: Record<string, CameraChannelConfig>, entrance: string) =>
+  Object.fromEntries(
+    Object.entries(cameras).map(([ch, c]) => [ch, { ...c, is_entrance: ch === entrance }]),
+  ) as Record<string, CameraChannelConfig>;
+
 export const CameraSettingsSection: React.FC<SettingsSectionProps> = ({ onDirtyChange }) => {
   const [config, setConfig] = useState<DynamicCameraConfig>(DEFAULT_CAMERA_CONFIG);
   const [savedJson, setSavedJson] = useState<string>(JSON.stringify(DEFAULT_CAMERA_CONFIG));
   const [selected, setSelected] = useState<string>('101');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [notice, setNotice] = useState<NoticeState>(null);
+  const [notice, flash] = useNotice();
 
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<StreamTestResult | null>(null);
   const [showSource, setShowSource] = useState(false);
 
   const [addOpen, setAddOpen] = useState(false);
-  const [addForm, setAddForm] = useState({ channel: '', name: '', source: '', location: '', isExit: false });
+  const [addForm, setAddForm] = useState({ channel: '', name: '', source: '', location: '', isEntrance: false });
   const [addError, setAddError] = useState<string | null>(null);
 
   const dirty = !loading && JSON.stringify(config) !== savedJson;
   useReportDirty(dirty, onDirtyChange);
-
-  const flash = (n: NoticeState) => {
-    setNotice(n);
-    setTimeout(() => setNotice(null), n?.tone === 'error' ? 6000 : 3500);
-  };
 
   const markSaved = (c: DynamicCameraConfig) => {
     setConfig(c);
@@ -91,11 +105,11 @@ export const CameraSettingsSection: React.FC<SettingsSectionProps> = ({ onDirtyC
         setSelected((cur) => (data.cameras[cur] ? cur : data.default_channel || channels[0]));
       }
     } catch {
-      setNotice({ tone: 'error', text: 'Couldn’t load camera settings. Check the backend is running, then reload the page.' });
+      flash({ tone: 'error', text: 'Couldn’t load camera settings. Check the backend is running, then reload the page.' });
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [flash]);
 
   useEffect(() => {
     load();
@@ -103,6 +117,23 @@ export const CameraSettingsSection: React.FC<SettingsSectionProps> = ({ onDirtyC
 
   const channels = Object.keys(config.cameras);
   const cam: CameraChannelConfig = config.cameras[selected] || newCamera(selected);
+  const entranceChannel = channels.find((ch) => isEntranceCam(ch, config.cameras[ch]));
+  const entranceName = (ch?: string) => (ch ? config.cameras[ch]?.name || `Camera ${ch}` : '');
+
+  const setEntrance = (on: boolean) => {
+    if (!on) return updateCam({ is_entrance: false });
+    const previous = entranceChannel && entranceChannel !== selected ? entranceChannel : undefined;
+    setConfig((prev) => ({
+      ...prev,
+      cameras: withSingleEntrance({ ...prev.cameras, [selected]: { ...cam, is_exit: false } }, selected),
+    }));
+    if (previous) {
+      flash({
+        tone: 'success',
+        text: `Entry camera moved from “${entranceName(previous)}” to “${cam.name || `Camera ${selected}`}”. Save to apply, then restart both detectors.`,
+      });
+    }
+  };
 
   const updateCam = (updates: Partial<CameraChannelConfig>) =>
     setConfig((prev) => ({ ...prev, cameras: { ...prev.cameras, [selected]: { ...cam, ...updates } } }));
@@ -116,7 +147,7 @@ export const CameraSettingsSection: React.FC<SettingsSectionProps> = ({ onDirtyC
   const saveAll = async () => {
     setSaving(true);
     try {
-      const res = await cameraService.saveCameraConfig(config);
+      const res = await cameraService.saveCameraConfig(toPayload(config));
       if (res.success) {
         markSaved(res.config || config);
         flash({ tone: 'success', text: 'Camera settings saved. Running detectors pick them up automatically.' });
@@ -161,15 +192,25 @@ export const CameraSettingsSection: React.FC<SettingsSectionProps> = ({ onDirtyC
       default_channel: config.default_channel === selected ? remaining[0] : config.default_channel,
     };
     const removedName = cam.name;
+    const removedChannel = selected;
+    // Archives the camera's calibration on the backend; the save below must not overwrite that archive.
+    if (!(await cameraService.deleteCameraChannel(removedChannel))) {
+      flash({ tone: 'error', text: `Couldn’t remove “${removedName}”. Check the backend is running and try again.` });
+      return;
+    }
     selectChannel(remaining[0]);
-    await cameraService.deleteCameraChannel(selected);
-    await cameraService.saveCameraConfig(next);
-    markSaved(next);
+    const res = await cameraService.saveCameraConfig(toPayload(next));
+    if (!res.success) {
+      markSaved(next);
+      flash({ tone: 'error', text: `Removed “${removedName}”, but the default camera wasn’t updated: ${res.message}` });
+      return;
+    }
+    markSaved(res.config || next);
     flash({ tone: 'success', text: `Removed “${removedName}”.` });
   };
 
   const openAdd = () => {
-    setAddForm({ channel: '', name: '', source: '', location: '', isExit: false });
+    setAddForm({ channel: '', name: '', source: '', location: '', isEntrance: false });
     setAddError(null);
     setAddOpen(true);
   };
@@ -188,24 +229,39 @@ export const CameraSettingsSection: React.FC<SettingsSectionProps> = ({ onDirtyC
     const base = archived || template;
     const added: CameraChannelConfig = {
       ...newCamera(ch),
-      name: addForm.name.trim() || base?.name || (addForm.isExit ? `Exit camera ${ch}` : `Camera ${ch}`),
+      name: addForm.name.trim() || base?.name || `Camera ${ch}`,
       camera_id: base?.camera_id,
       source: addForm.source.trim(),
       location: addForm.location.trim() || base?.location || '',
       confidence: base?.confidence ?? config.confidence,
       min_feet_y: base?.min_feet_y ?? 0.08,
-      is_entrance: addForm.isExit ? false : base?.is_entrance,
-      is_exit: addForm.isExit,
+      is_entrance: addForm.isEntrance,
+      is_exit: false,
       entry_line: base?.entry_line || DEFAULT_LINE,
       exclusion_zones: base?.exclusion_zones || [],
       sections: base?.sections || [],
     };
-    const next: DynamicCameraConfig = { ...config, cameras: { ...config.cameras, [ch]: added } };
+    const withAdded = { ...config.cameras, [ch]: added };
+    const replaced = addForm.isEntrance && entranceChannel ? entranceChannel : undefined;
+    const next: DynamicCameraConfig = {
+      ...config,
+      cameras: addForm.isEntrance ? withSingleEntrance(withAdded, ch) : withAdded,
+    };
+    const res = await cameraService.saveCameraConfig(toPayload(next));
+    if (!res.success) {
+      // Keep the dialog open with what was typed, so nothing is lost.
+      setAddError(res.message || 'Couldn’t add the camera. Try again.');
+      return;
+    }
     setAddOpen(false);
     selectChannel(ch);
-    const res = await cameraService.saveCameraConfig(next);
-    markSaved(res?.config || next);
-    flash({ tone: 'success', text: `Added “${added.name}”. Start a detector for channel ${ch} to begin counting.` });
+    markSaved(res.config || next);
+    flash({
+      tone: 'success',
+      text: replaced
+        ? `Added “${added.name}” as the entry camera; “${entranceName(replaced)}” is now a floor camera. Restart both detectors.`
+        : `Added “${added.name}”. Start a detector for channel ${ch} to begin counting.`,
+    });
   };
 
   const activeModel = config.model || MODELS[0].model;
@@ -221,11 +277,11 @@ export const CameraSettingsSection: React.FC<SettingsSectionProps> = ({ onDirtyC
             Add camera
           </button>
         }
-        notice={notice && <Notice notice={notice} onDismiss={() => setNotice(null)} />}
+        notice={notice && <Notice notice={notice} onDismiss={() => flash(null)} />}
       >
         {/* Camera picker */}
         <div className="py-5">
-          <div role="tablist" aria-label="Cameras" className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-1">
+          <div role="tablist" aria-label="Cameras" className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
             {channels.map((ch) => {
               const c = config.cameras[ch];
               const on = ch === selected;
@@ -236,8 +292,8 @@ export const CameraSettingsSection: React.FC<SettingsSectionProps> = ({ onDirtyC
                   role="tab"
                   aria-selected={on}
                   onClick={() => selectChannel(ch)}
-                  className={`min-w-[9.5rem] max-w-[15rem] shrink-0 rounded-xl border px-3.5 py-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
-                    on ? 'border-blue-600 bg-blue-50/60 ring-1 ring-blue-600' : 'border-slate-200 bg-white hover:border-slate-300'
+                  className={`min-w-0 rounded-xl border px-3.5 py-2.5 text-left transition-[border-color,background-color,color,box-shadow] duration-200 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                    on ? 'border-blue-600 bg-blue-50/60 ring-1 ring-blue-600' : 'border-slate-200 bg-white hover:border-blue-400 hover:bg-blue-50/50'
                   }`}
                 >
                   <span className={`block truncate text-sm font-semibold ${on ? 'text-blue-800' : 'text-slate-800'}`}>
@@ -246,7 +302,9 @@ export const CameraSettingsSection: React.FC<SettingsSectionProps> = ({ onDirtyC
                   <span className="mt-0.5 flex items-center gap-1.5 text-xs text-slate-500">
                     Channel {ch}
                     {config.default_channel === ch && <Star className="h-3 w-3 fill-current text-amber-500" aria-label="Default" />}
-                    {c?.is_exit && <span className="rounded bg-amber-100 px-1.5 text-[11px] font-medium text-amber-800">Exit</span>}
+                    {isEntranceCam(ch, c) && (
+                      <span className="rounded bg-emerald-100 px-1.5 text-[11px] font-medium text-emerald-800">Entrance</span>
+                    )}
                   </span>
                 </button>
               );
@@ -255,7 +313,7 @@ export const CameraSettingsSection: React.FC<SettingsSectionProps> = ({ onDirtyC
         </div>
 
         <SettingRow title="Camera details" description="How this camera appears across the dashboard.">
-          <div className="grid gap-4 sm:grid-cols-2">
+          <div className="grid gap-4">
             <Field label="Name" htmlFor="cam-name">
               <input
                 id="cam-name"
@@ -276,11 +334,13 @@ export const CameraSettingsSection: React.FC<SettingsSectionProps> = ({ onDirtyC
             </Field>
           </div>
           <Switch
-            id="cam-exit"
-            checked={Boolean(cam.is_exit)}
-            onChange={(v) => updateCam({ is_exit: v, ...(v ? { is_entrance: false } : {}) })}
-            label="Exit camera"
-            description="Staff seen on this camera are checked out automatically."
+            id="cam-entrance"
+            checked={isEntranceCam(selected, cam)}
+            onChange={setEntrance}
+            label="Entry camera"
+            description={`Visitors are counted in and out as they cross this camera's entry line. Only one camera can be the entry camera${
+              entranceChannel && entranceChannel !== selected ? `: turning this on turns it off on “${entranceName(entranceChannel)}”` : ''
+            }. Off: this camera only follows visitors already inside. Restart the camera's detector after changing this.`}
           />
           <div className="flex flex-wrap items-center gap-2 pt-1">
             {config.default_channel === selected ? (
@@ -327,7 +387,7 @@ export const CameraSettingsSection: React.FC<SettingsSectionProps> = ({ onDirtyC
                 type="button"
                 onClick={() => setShowSource((s) => !s)}
                 aria-label={showSource ? 'Hide stream address' : 'Show stream address'}
-                className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-1.5 text-slate-400 hover:text-slate-700"
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-1.5 text-slate-400 hover:text-blue-700 transition-colors duration-200 ease-out"
               >
                 {showSource ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
               </button>
@@ -361,8 +421,8 @@ export const CameraSettingsSection: React.FC<SettingsSectionProps> = ({ onDirtyC
               return (
                 <label
                   key={m.model}
-                  className={`flex cursor-pointer gap-3 rounded-xl border p-4 focus-within:ring-2 focus-within:ring-blue-600 ${
-                    on ? 'border-blue-600 bg-blue-50/50 ring-1 ring-blue-600' : 'border-slate-200 hover:border-slate-300'
+                  className={`flex cursor-pointer gap-3 rounded-xl border p-4 transition-[border-color,background-color,color,box-shadow] duration-200 ease-out focus-within:ring-2 focus-within:ring-blue-600 ${
+                    on ? 'border-blue-600 bg-blue-50/50 ring-1 ring-blue-600' : 'border-slate-200 hover:border-blue-400 hover:bg-blue-50/50'
                   }`}
                 >
                   <input
@@ -393,21 +453,27 @@ export const CameraSettingsSection: React.FC<SettingsSectionProps> = ({ onDirtyC
               <legend className="mb-1.5 text-[13px] font-medium text-slate-700">Camera type</legend>
               <div className="grid grid-cols-2 gap-2">
                 {[
-                  { exit: false, title: 'Entrance or floor', body: 'Counts and follows visitors' },
-                  { exit: true, title: 'Exit', body: 'Checks staff out automatically' },
+                  {
+                    entrance: true,
+                    title: 'Entry camera',
+                    body: entranceChannel
+                      ? `Counts visitors in and out. Replaces “${entranceName(entranceChannel)}”`
+                      : 'Counts visitors in and out',
+                  },
+                  { entrance: false, title: 'Floor camera', body: 'Follows visitors already inside' },
                 ].map((t) => (
                   <label
                     key={t.title}
                     className={`cursor-pointer rounded-lg border p-3 focus-within:ring-2 focus-within:ring-blue-600 ${
-                      addForm.isExit === t.exit ? 'border-blue-600 bg-blue-50/50 ring-1 ring-blue-600' : 'border-slate-200 hover:border-slate-300'
+                      addForm.isEntrance === t.entrance ? 'border-blue-600 bg-blue-50/50 ring-1 ring-blue-600' : 'border-slate-200 hover:border-blue-400 hover:bg-blue-50/50'
                     }`}
                   >
                     <input
                       type="radio"
                       name="camera-type"
                       className="sr-only"
-                      checked={addForm.isExit === t.exit}
-                      onChange={() => setAddForm({ ...addForm, isExit: t.exit })}
+                      checked={addForm.isEntrance === t.entrance}
+                      onChange={() => setAddForm({ ...addForm, isEntrance: t.entrance })}
                     />
                     <span className="block text-sm font-semibold text-slate-900">{t.title}</span>
                     <span className="mt-0.5 block text-xs text-slate-500">{t.body}</span>

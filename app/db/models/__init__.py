@@ -7,6 +7,7 @@ from app.db.models.person_identity import PersonIdentity
 from app.db.models.employee import Employee, EmployeeFace
 from app.db.models.employee_attendance import EmployeeAttendanceLog, EmployeeDailyAttendance
 from app.db.models.department import Department
+from app.db.models.unmatched_exit import UnmatchedExit
 
 __all__ = [
     "Camera",
@@ -20,4 +21,5 @@ __all__ = [
     "EmployeeAttendanceLog",
     "EmployeeDailyAttendance",
     "Department",
+    "UnmatchedExit",
 ]

@@ -3,14 +3,13 @@ import { useShowroom } from '../../context/ShowroomContext';
 import { cameraService } from '../../services/cameraService';
 import {
   ChoiceChips,
-  NoticeState,
   Notice,
   SaveBar,
   SectionCard,
   SettingRow,
   SettingsSectionProps,
-  Switch,
-} from './ui';
+  Switch } from './ui';
+import { useNotice } from './useNotice';
 import { useReportDirty } from './useReportDirty';
 import { btnSecondary, inputBase } from './styles';
 
@@ -104,15 +103,17 @@ export const WaitingTimeSection: React.FC<SettingsSectionProps> = ({ onDirtyChan
     soundAlertEnabled: waitingConfig.soundAlertEnabled,
     excludeDepartmentZones: waitingConfig.excludeDepartmentZones,
   };
-  const [draft, setDraft] = useState(saved);
+  type Waiting = typeof saved;
+  // Only the fields the user changed, so settings that load after this section opens still show.
+  const [edits, setEdits] = useState<Partial<Waiting>>({});
+  const draft: Waiting = { ...saved, ...edits };
   const [saving, setSaving] = useState(false);
-  const [notice, setNotice] = useState<NoticeState>(null);
+  const [notice, flash] = useNotice(5000);
 
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
   useReportDirty(dirty, onDirtyChange);
 
-  const set = <K extends keyof typeof draft>(key: K, value: (typeof draft)[K]) =>
-    setDraft((d) => ({ ...d, [key]: value }));
+  const set = <K extends keyof Waiting>(key: K, value: Waiting[K]) => setEdits((e) => ({ ...e, [key]: value }));
 
   const { slaCutoffMinutes: sla, warningThresholdMinutes: warn, staffProximityMeters: prox } = draft;
   const problem =
@@ -130,19 +131,19 @@ export const WaitingTimeSection: React.FC<SettingsSectionProps> = ({ onDirtyChan
     if (problem) return;
     setSaving(true);
     updateWaitingConfig(draft);
-    try {
-      // The edge detector reads the cutoff from camera_config.json.
-      await cameraService.saveCameraConfig({ waiting_cutoff_seconds: sla * 60 } as never);
-      setNotice({ tone: 'success', text: 'Waiting time settings saved and sent to the cameras.' });
-    } catch {
-      setNotice({
-        tone: 'error',
-        text: 'Saved here, but the cameras didn’t receive the new red alert time. Check the detector is running and save again.',
-      });
-    } finally {
-      setSaving(false);
-      setTimeout(() => setNotice(null), 5000);
-    }
+    setEdits({});
+    // The edge detector reads the cutoff from camera_config.json. saveCameraConfig reports failure
+    // through `success` rather than throwing.
+    const res = await cameraService.saveCameraConfig({ waiting_cutoff_seconds: sla * 60 } as never);
+    setSaving(false);
+    flash(
+      res.success
+        ? { tone: 'success', text: 'Waiting time settings saved and sent to the cameras.' }
+        : {
+            tone: 'error',
+            text: 'Saved here, but the cameras didn’t receive the new red alert time. Check the backend is running and save again.',
+          },
+    );
   };
 
   return (
@@ -151,11 +152,11 @@ export const WaitingTimeSection: React.FC<SettingsSectionProps> = ({ onDirtyChan
         title="Waiting time"
         description="Flag customers on the floor who haven’t been attended to by staff."
         actions={
-          <button type="button" className={btnSecondary} onClick={() => setDraft(DEFAULTS)}>
+          <button type="button" className={btnSecondary} onClick={() => setEdits(DEFAULTS)}>
             Restore defaults
           </button>
         }
-        notice={notice && <Notice notice={notice} onDismiss={() => setNotice(null)} />}
+        notice={notice && <Notice notice={notice} onDismiss={() => flash(null)} />}
       >
         <SettingRow
           title="How it works"
@@ -239,7 +240,7 @@ export const WaitingTimeSection: React.FC<SettingsSectionProps> = ({ onDirtyChan
         </SettingRow>
       </SectionCard>
 
-      <SaveBar visible={dirty} saving={saving} problem={problem} onSave={save} onDiscard={() => setDraft(saved)} />
+      <SaveBar visible={dirty} saving={saving} problem={problem} onSave={save} onDiscard={() => setEdits({})} />
     </>
   );
 };

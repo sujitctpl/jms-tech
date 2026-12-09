@@ -102,7 +102,22 @@ class PgVectorStoreManager:
         for eid, emb in records:
             self.add(eid, emb)
 
-    def _ensure_normalized(self, embedding: np.ndarray) -> np.ndarray:
+    @classmethod
+    def build_gallery(cls, records: List[Tuple[str, np.ndarray]]) -> dict[str, list[np.ndarray]]:
+        """Builds the same multi-angle gallery rebuild_from_records() would, without touching any store.
+        Safe to call from a background thread; hand the result to swap_gallery() on the thread that
+        searches the store."""
+        gallery: dict[str, list[np.ndarray]] = {}
+        for eid, emb in records:
+            gallery.setdefault(str(eid), []).append(cls._ensure_normalized(emb))
+        return gallery
+
+    def swap_gallery(self, gallery: dict[str, list[np.ndarray]]) -> None:
+        """Replaces the in-memory gallery in one step, so a search never sees it half-rebuilt."""
+        self._in_memory_vectors = gallery
+
+    @staticmethod
+    def _ensure_normalized(embedding: np.ndarray) -> np.ndarray:
         norm = np.linalg.norm(embedding)
         if norm > 0:
             return (embedding / norm).astype(np.float32)

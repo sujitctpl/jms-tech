@@ -34,14 +34,15 @@ graph TD
     end
 
     subgraph Central Backend [FastAPI & Express Backend]
-        API["FastAPI Backend (:8000)\n• /api/v1/cameras (Config, CRUD, Stream Testing)\n• /api/v1/visitors (Detect, Tag, Dwell, Exit, Merge)\n• /api/v1/departments (Dynamic CRUD)\n• /api/v1/employees (Profiles, Photos, Gallery)\n• /api/v1/attendance (Punch + Snapshots, Daily, Override)\n• /api/v1/analytics (Footfall & Heatmaps)\n• /api/v1/identity (Retention & Cleanup)"]
+        API["FastAPI Backend (:8000)\n• /api/v1/cameras (Config, CRUD, Stream Testing)\n• /api/v1/visitors (Detect, Tag, Dwell, Exit, Merge, Mark-Employee)\n• /api/v1/departments (Dynamic CRUD)\n• /api/v1/employees (Profiles, Photos, Gallery)\n• /api/v1/attendance (Punch + Snapshots, Daily/Range, Override)\n• /api/v1/analytics (Footfall & Heatmaps)\n• /api/v1/identity (Retention & Cleanup)"]
         RetentionWorker["Scheduled Retention Worker\n(7-Day Rolling Biometric Purge\n& Physical Snapshot Cleanup)"]
+        ExitRecheckWorker["Delayed Exit Recheck Scheduler\n(30m / 60m Recheck of Likely Exits\nvs unmatched_exits)"]
         AuthSrv["Express Auth Server (:5000)\n• /api/auth/login & /register\n• Admin Role-Based Access"]
         ServerWorker["Optional Server VideoWorker\n(app/workers/video_worker.py)"]
     end
 
     subgraph Persistence [PostgreSQL Database with pgvector]
-        DB[("PostgreSQL 14+ (:5432)\n• cameras & departments\n• employees & employee_attendance_logs\n• employee_daily_attendance\n• person_identities (pgvector 512 face + 512 body Re-ID)\n• visitor_tracks & footfall_events\n• detection_events & processing_runs\n• admins")]
+        DB[("PostgreSQL 14+ (:5432)\n• cameras & departments\n• employees & employee_attendance_logs\n• employee_daily_attendance\n• person_identities (pgvector 512 face + 512 body Re-ID)\n• unmatched_exits (Unmatched exit crops for delayed recheck)\n• visitor_tracks & footfall_events\n• detection_events & processing_runs\n• admins")]
     end
 
     subgraph Client Layer [Modern Web UI]
@@ -69,6 +70,7 @@ graph TD
     ServerWorker -->|Ingestion| DB
     API -->|SQLAlchemy 2.x ORM| DB
     RetentionWorker -->|Purge Expired Vectors & Physical Files| DB
+    ExitRecheckWorker -->|Recheck Likely Exits vs unmatched_exits| DB
     AuthSrv -->|pg Pool / bcrypt| DB
     UI -->|REST API Requests| API
     UI -->|Authentication Requests| AuthSrv
@@ -250,7 +252,7 @@ When punches are ingested (`POST /api/v1/attendance/punch`):
 The system provides two production tracker configurations:
 * **ByteTrack (`bytetrack.yaml`)**:
   - Associates both high-confidence ($> 0.20$) and low-confidence ($> 0.10$) detection boxes across frames.
-  - Maintains lost tracks for up to `track_buffer: 150` frames (~5–7 seconds), bridging temporary occlusions when visitors walk behind showroom display cases or pillars.
+  - Maintains lost tracks for `track_buffer: 150` frames at 19 fps (7.9 seconds; `TrackMemoryScaler` rescales the frame count to the camera's measured rate so the time stays the same), bridging temporary occlusions when visitors walk behind showroom display cases or pillars.
 * **BoT-SORT (`botsort.yaml`)**:
   - Extends tracking with **Global Motion Compensation (GMC)** via sparse optical flow (`sparseOptFlow`).
   - Mitigates false track drift caused by camera pole vibration, wind sway, or manual PTZ adjustments.
@@ -458,14 +460,14 @@ sequenceDiagram
 * **Backend Resolution Order (`update_visitor_zone`, when `exit_time` is set)**:
   1. **Direct lookup**: `person_id` (unless it equals `exclude_person_id`), then exact `Tracker #N` token among not-departed visitors.
   2. **Inside-today gate**: a direct record that is expired, already departed, or created before today (IST) is dropped.
-  3. **Direct vetoes**: reliable exit face $< 0.40$ against the record, or body contradiction ($\text{reid} < 0.45 \land \text{clothing} < 0.15$, front-to-back turnarounds lower clothing naturally). Either veto drops the record and excludes it from the search.
-  4. **Evidence gate**: if the tracker is not the record's registration tracker (first `Tracker #N`), the exit photo must back it: body `is_match` or reliable face $\ge 0.52$ (`DIRECT_EXIT_FACE_EVIDENCE`). Otherwise the record is dropped, without a veto, and re-scored in the search like everyone else.
-  5. **Fallback search** over today's not-departed visitors (after auto-closing prior-day ones): face path, then body path, then weak Re-ID band (details below). If nothing passes, the exit is not attached and the request returns `404`.
+  3. **Direct vetoes**: reliable exit face $< 0.40$ against the record, reliable exit face $\ge 0.52$ that contradicts the stored clothing (`_face_exit_clothing_veto`), or body contradiction ($\text{reid} < 0.45 \land \text{clothing} < 0.15$, front-to-back turnarounds lower clothing naturally). Any veto drops the record and excludes it from the search.
+  4. **Evidence gate & Track ID reuse guard**: a directly addressed record is trusted outright only when `tracker_id` matches `visit_start_tracker(notes)` (the latest re-entry tracker or registration `Tracker #N`) AND `same_track_as_entry` is not `False` (since tracker numbers are reused after resets, and `IdentityRecoveryManager.forget_track()` clears stale track links). Otherwise the exit photo must back it: body `is_match` or reliable face $\ge 0.52$ (without clothing contradiction); else the record is dropped without a veto and re-scored in the search like everyone else.
+  5. **Fallback search** over today's not-departed visitors (after auto-closing prior-day ones): face path, then body path, then weak Re-ID band (details below). If nothing passes, the entrance exit crop is saved to `unmatched_exits` for delayed recheck, and the request returns `404`.
 * **Turnaround Fallback Search & Stale Record Auto-Closure**:
   If tracker ID flipped on a 180° exit turnaround (e.g. #2 became #6):
   - Stale unclosed visitor records from prior calendar days are automatically closed (`exit_time = "Timed out"`, `is_expired = True`) to prevent contamination.
   - Only visitors created today who have **not yet departed** (`exit_time IS NULL`) are candidates, so a later stranger's exit can never overwrite an earlier departure.
-  - **Face path**: used only when the exit face is reliable ($eye\_d \ge 16\text{ px}$ and $w \ge 28\text{ px}$). Match requires cosine $\ge 0.52$ and a Top-1 vs Top-2 margin $\ge 0.035$ (or a single candidate). The body must not clearly contradict ($\text{reid} < 0.40 \land \text{clothing} < 0.20$ rejects). Blurry or side-profile faces skip this path, because ArcFace scores on them are poorly separated.
+  - **Face path**: used only when the exit face is reliable ($eye\_d \ge 16\text{ px}$ and $w \ge 28\text{ px}$). Match requires cosine $\ge 0.52$ and a Top-1 vs Top-2 margin $\ge 0.035$ (or a single candidate). Rejected if `_face_exit_clothing_veto` triggers or the body clearly contradicts ($\text{reid} < 0.40 \land \text{clothing} < 0.20$). Blurry or side-profile faces skip this path, because ArcFace scores on them are poorly separated.
   - **Body path**: `verify_appearance` must pass with combined score $\ge 0.48$ and time in store $\ge 4.0\text{s}$. The highest combined score wins, unless another eligible visitor's Re-ID beats every other eligible one by $\ge 0.08$ (`REID_OVERRIDE_MARGIN`, the **Re-ID override**). A smaller lead of $\ge 0.04$ (`REID_DISAGREE_MARGIN`, the **disagreement guard**) also overrides, but flags the exit `Needs Review`. Without an override, a runner-up within $0.03$ of the best (two similarly dressed visitors) leaves the exit unattached rather than departing the wrong person. An ambiguous result also skips the weak band.
   - **Multi-frame clothing and head checks**: the edge sends up to 4 extra sharp crops of the exiting person (`exit_extra_images_base64`). Body Re-ID embeddings are pooled across all frames; torso/leg colour similarity is the median over frames; each appearance veto (shirt colour, trousers, head) needs a strict majority of frames. Hair/headwear colour (non-skin pixels in a pose-located head ellipse, at least 400 px and 2 head keypoints) vetoes only a clear dark-vs-light contradiction (lightness gap $\ge 0.45$, darker side $\le 0.30$, Re-ID $< 0.80$, no strong shirt agreement) and adds $+0.05$ to clothing similarity only for a distinctive non-dark match. Plain dark hair is never positive evidence.
   - Any candidate whose reliable face contradicts the exit face ($< 0.40$, or $< 0.38$ on the body path) is vetoed, as is any `exclude_person_id` sent by the edge.
@@ -479,19 +481,21 @@ sequenceDiagram
 * **Safe Collision-Resistant Visitor ID Minting**:
   - `VisitorService._mint_person_id()` uses atomic count-based generation (`VIS-2026-XXXX`) with rigorous database uniqueness checks.
   - Guarantees that even if visitor rows are deleted or concurrent transactions run, new visitors never overwrite existing active identities.
-* **Persisted Match Score**: Every attached exit appends `Exit Match: XX% (...)` to notes (face, body or weak-band score), so `exitMatchConfidence` is read from notes instead of recomputing OSNet on every dashboard poll. A visitor can carry several scores from exits that were later re-opened. Both `latest_exit_match_pct` (backend) and `VisitorsView.tsx` use the **last** one.
-* **Grey-Zone Exit Recheck (`VisitorService._recheck_exit_match`)**: an attached body exit whose latest `Exit Match` score is in `[EXIT_RECHECK_BAND_LOW, EXIT_RECHECK_BAND_HIGH)` (default $0.60 \le 	ext{score} < 0.75$) gets a second, stricter clothing check against the entry photo: torso similarity must be $\ge$ `EXIT_RECHECK_TORSO_MIN` (0.60) and the shirt colour tags must agree (patterned or unreadable shirts are exempt). Face-based exit scores are not rechecked. The exit is still recorded; on failure `Needs Review: <reason>` is appended to notes (when it fits the 500-char column) and the Visitors table shows **⚠ Verify exit match** with an **Undo exit** button. Example: VIS-2026-1103, a 67% match with ReID 0.703, white shirt at entry vs gray at exit.
-* **Human review of doubtful exits, duplicate ties & merge.** Body Re-ID and clothing colour cannot reliably separate similar-looking people on the Main Gate camera (12 of 38 labelled automatic matches were wrong, with overlapping scores), so any body-matched exit scoring below `EXIT_CONFIDENT_SCORE` (0.85)—as well as any ViT review-band match—is flagged `Needs Review`. Face-based exits and exits on the same continuous track that registered the visitor are not flagged. On an exit tie between two open records whose entry photos match at `EXIT_DUPLICATE_REID_MIN` (0.86), the newer visit departs and is flagged `"possible duplicate"`. Staff answer with **Confirm exit** (`POST /api/v1/visitors/{person_id}/confirm-exit`, keeps the exit and clears the flag), **Not them, undo** (`undo-exit`, below), or **Merge** (`POST /api/v1/visitors/{person_id}/merge`, keeps the earlier record, absorbs the later one's `visit_log` segments, and removes the duplicate). Both confirm/undo verdicts are appended to `logs/exit_review_labels.jsonl` (file names and score only) as labelled data for later model testing.
+* **Persisted Match Score & Note Pruning (`append_note`)**: Every attached exit appends `Exit Match: XX% (...)` to notes (face, body or weak-band score), so `exitMatchConfidence` is read from notes instead of recomputing OSNet on every dashboard poll. A visitor can carry several scores from exits that were later re-opened. Both `latest_exit_match_pct` (backend) and `VisitorsView.tsx` use the **last** one. To keep system notes within the 500-character column on long visits, `append_note()` prunes old middle `Tracker #N` tokens first so the registration tracker, latest trackers, `Re-entry`, `Needs Review`, and `Exit Match:` flags are never truncated.
+* **Grey-Zone Exit Recheck (`VisitorService._recheck_exit_match`)**: an attached body exit whose latest `Exit Match` score is in `[EXIT_RECHECK_BAND_LOW, EXIT_RECHECK_BAND_HIGH)` (default $0.60 \le \text{score} < 0.75$) gets a second, stricter clothing check against the entry photo: torso similarity must be $\ge$ `EXIT_RECHECK_TORSO_MIN` (0.60) and the shirt colour tags must agree (patterned or unreadable shirts are exempt). Face-based exit scores are not rechecked. The exit is still recorded; on failure `Needs Review: <reason>` is appended to notes and the Visitors table shows **⚠ Verify exit match** with an **Undo exit** button. Example: VIS-2026-1103, a 67% match with ReID 0.703, white shirt at entry vs gray at exit.
+* **Delayed Exit Recheck (`ExitRecheckScheduler` / `app/services/exit_recheck_service.py`)**: An exit is matched when the person walks out, so if it went to the wrong visitor, that visitor's real exit arrives later and matches nobody—it is saved in `unmatched_exits` (`static/uploads/visitors/`, purged by retention). At `EXIT_DELAYED_RECHECK_MINUTES` (`30,60` minutes after a **"Likely"** exit; confirmed exits and best-guesses are untouched), `ExitRecheckScheduler` (polling every `EXIT_DELAYED_RECHECK_POLL_SECONDS = 300` s) compares those later unmatched photos with the visitor's entry photo. If a later photo fits clearly better (Re-ID ahead of the current exit photo by `EXIT_DELAYED_RECHECK_MARGIN = 0.06`, clothing agreeing, no veto) and no other visitor inside at the time fits within that margin, the exit is replaced and flagged `Recheck` + `Needs Review` (while the displaced exit photo is reassigned to a still-inside visitor or stored in `unmatched_exits`). Otherwise the stage is marked `Recheck 30m: kept`. Outcomes are logged to `logs/exit_recheck.jsonl`.
+* **Human review of doubtful exits, duplicate ties, merge & staff reclassification.** Body Re-ID and clothing colour cannot reliably separate similar-looking people on the Main Gate camera (12 of 38 labelled automatic matches were wrong, with overlapping scores), so any body-matched exit scoring below `EXIT_CONFIDENT_SCORE` (0.85)—as well as any ViT review-band match—is flagged `Needs Review`. Face-based exits and exits on the same continuous track that registered the visitor are not flagged. On an exit tie between two open records whose entry photos match at `EXIT_DUPLICATE_REID_MIN` (0.86), the newer visit departs and is flagged `"possible duplicate"`. Staff answer with **Confirm exit** (`POST /api/v1/visitors/{person_id}/confirm-exit`, keeps the exit and clears the flag), **Not them, undo** (`undo-exit`, below), **Merge** (`POST /api/v1/visitors/{person_id}/merge`, keeps the earlier record, absorbs the later one's `visit_log` segments, and removes the duplicate), or **Mark as Employee** (`POST /api/v1/visitors/{person_id}/mark-employee`, removes the misclassified visitor from counts/reports without creating an attendance punch, moves its photos to `static/uploads/reclassified_staff/`, and logs an audit entry to `logs/visitor_reclassified.jsonl`). Both confirm/undo verdicts are appended to `logs/exit_review_labels.jsonl` (file names and score only) as labelled data for later model testing.
 * **Undo Exit (`POST /api/v1/visitors/{person_id}/undo-exit`)**: staff correction for a wrong exit. Reopens the last `visit_log` segment (no re-entry is counted), clears `exit_time` and `exit_avatar_url` (deleting the exit photo), drops the `Needs Review` flag, appends `Exit undone by staff` to notes and restores the waiting state. The visitor is again a candidate for the real exit. Returns `404` for an unknown/expired visitor and `409` if there is no exit to undo.
 * **Exit Debug Logs**: one JSON line per decision.
   - `logs/exit_debug_edge.jsonl` (edge): `edge_entry_confirmed`, `edge_reverse_crossing` (branch `staff_reverse_crossing_ignored` / `bounce_cancelled_pending_entry` / `visitor_departure` / `ignored_not_entrance_camera`), `edge_exit_suppressed`, `edge_exit_resolved`, `edge_exit_sent`, `edge_send_dropped`.
   - `logs/exit_debug_backend.jsonl` (backend, `stage: backend_exit`): direct record and why it was rejected, per-candidate face/reid/clothing scores and eligibility, `reid_override`, `ambiguous`, `weak_band`, `resolved_to`. The crop of each unresolved exit is saved to `logs/exit_debug/`. Backend logging is off when `APP_ENV=testing`.
+  - `logs/exit_recheck.jsonl`: delayed recheck decisions (`replaced`, `kept`, `reassigned`).
 * **Indian Standard Time (IST) Clock**: When reverse crossing is confirmed, the departure timestamp is calculated in `Asia/Kolkata` time (`UTC+05:30`) and recorded:
   ```python
   exit_time = datetime.fromtimestamp(now_ts, tz=IST).strftime("%I:%M %p")
   ```
-* **Bounced Visitor Removal Endpoint (`DELETE /api/v1/visitors/{person_id}`)**:
-  If a visitor record needs to be removed (e.g. bounce cancellation or mistaken manual tag), the endpoint completely removes the `person_identities` record, linked `footfall_events`, `detection_events`, and unlinks image snapshots from disk.
+* **Bounced Visitor Removal & Day Cleanup (`DELETE /api/v1/visitors/{person_id}`, `POST /api/v1/visitors/clear-day`)**:
+  If a visitor record needs to be removed (e.g. bounce cancellation or mistaken manual tag), `DELETE /api/v1/visitors/{person_id}` removes the `person_identities` record, linked `footfall_events`, `detection_events`, and unlinks image snapshots from disk. `POST /api/v1/visitors/clear-day?date=YYYY-MM-DD` performs the same cleanup (plus `unmatched_exits`) for an entire IST calendar day.
 * **Summary Telemetry**: The final zone dwell breakdown is emitted to system logs and persisted to the visitor's database record.
 
 ### 6.3 Staff Proximity Detection & Ground-Plane Proximity Engine
@@ -600,7 +604,9 @@ $$\text{Point}_{\text{feet}} = \left( \frac{x_1 + x_2}{2}, \; y_2 \right)$$
 A track moving from position $A(x_A, y_A)$ to $B(x_B, y_B)$ crosses calibrated line segment $P_1(x_1, y_1) \to P_2(x_2, y_2)$ if:
 1. Segments $AB$ and $P_1P_2$ intersect (tested via orientation cross products):
    $$\text{ccw}(A, B, C) = (C_y - A_y) \cdot (B_x - A_x) > (B_y - A_y) \cdot (C_x - A_x)$$
-2. Vector $A \to B$ matches the configured direction (`top_to_bottom`, `bottom_to_top`, `left_to_right`, or `right_to_left`).
+2. Vector $A \to B$ matches the configured direction (`forward`, `backward`, `both`, `top_to_bottom`, `bottom_to_top`, `left_to_right`, or `right_to_left`).
+3. **Resolution-Independent Normalized Coordinates (`app/core/zone_coords.py`)**: `camera_config.json` stores `entry_line`, `sections[].box`, and `exit_zone` as `0.0`–`1.0` frame fractions (with automatic fallback for legacy pixel values), and `EntryLineCounter.set_frame_size()` resolves them to current stream pixels so drawn shapes stay aligned if stream resolution changes.
+4. **Cross-Process Config Locking (`app/core/config_file.py`)**: Both the backend and edge detector processes acquire `camera_config.json.lock` and write atomically via `os.replace` so concurrent UI saves and detector-window drawings never overwrite each other.
 
 ### 7.3 Multi-Tier Duplicate Prevention
 Double counting is strictly prevented at two architectural tiers:
@@ -908,6 +914,17 @@ erDiagram
         varchar role
         timestamp created_at
     }
+
+    unmatched_exits {
+        uuid id PK
+        timestamp created_at
+        timestamp exit_at
+        varchar exit_time
+        varchar tracker_id
+        varchar image_url
+        varchar source "suppressed / recheck_freed"
+        varchar freed_from
+    }
 ```
 
 ---
@@ -976,9 +993,10 @@ erDiagram
                                                     ├─► Turnaround Track Departure Forwarding (< 4s fresh tracks)
                                                     ├─► Grab high-DPI departure portrait crop (exit_avatar_url)
                                                     ├─► Reliable Face Biometrics (eye_d >= 16px, w >= 42px) & Appearance Check
-                                                    ├─► Evidence Gate for Edge IDs & Re-ID Override (margin >= 0.08)
+                                                    ├─► Evidence Gate, Track Reuse Guard & Face-Exit Clothing Veto
                                                     ├─► ViT Review Band (0.78-0.86) / OSNet Weak Band (0.60-0.70)
-                                                    ├─► Exit Tie Duplicate Flag & Confirm / Undo / Merge Actions
+                                                    ├─► Unmatched Exits Saved -> Delayed Recheck (30m / 60m)
+                                                    ├─► Exit Tie Duplicate Flag & Confirm / Undo / Merge / Mark-Employee Actions
                                                     ├─► Exact Tracker Token Lookup & Edge Exclusion Propagation
                                                     ├─► Auto-close Stale Prior-Day Unclosed Visits ("Timed out")
                                                     ├─► Resolve Entry-Exit Match Confidence (exitMatchConfidence)

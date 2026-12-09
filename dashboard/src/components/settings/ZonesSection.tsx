@@ -2,7 +2,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Pencil, Plus, RefreshCw, Trash2, Video } from 'lucide-react';
 import { useShowroom } from '../../context/ShowroomContext';
 import { cameraService, CameraModel, DepartmentModel } from '../../services/cameraService';
-import { Field, Modal, NoticeState, Notice, SectionCard, Switch } from './ui';
+import { Field, Modal, Notice, SectionCard, Switch } from './ui';
+import { useNotice } from './useNotice';
 import { btnIcon, btnIconDanger, btnPrimary, btnSecondary, inputClass } from './styles';
 
 const ZONE_COLORS = ['#00D7FF', '#10B981', '#F59E0B', '#8B5CF6', '#F43F5E', '#3B82F6', '#FF8C00', '#14B8A6'];
@@ -22,17 +23,12 @@ export const ZonesSection: React.FC = () => {
   const [zones, setZones] = useState<DepartmentModel[]>([]);
   const [cameras, setCameras] = useState<CameraModel[]>([]);
   const [loading, setLoading] = useState(true);
-  const [notice, setNotice] = useState<NoticeState>(null);
+  const [notice, flash] = useNotice();
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<ZoneForm | null>(null);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
-
-  const flash = (n: NoticeState) => {
-    setNotice(n);
-    if (n?.tone === 'success') setTimeout(() => setNotice(null), 3500);
-  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -41,11 +37,11 @@ export const ZonesSection: React.FC = () => {
       setZones(z || []);
       setCameras(c || []);
     } catch {
-      setNotice({ tone: 'error', text: 'Couldn’t load floor zones. Check the backend is running, then reload.' });
+      flash({ tone: 'error', text: 'Couldn’t load floor zones. Check the backend is running, then reload.' });
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [flash]);
 
   useEffect(() => {
     load();
@@ -148,7 +144,7 @@ export const ZonesSection: React.FC = () => {
             </button>
           </>
         }
-        notice={notice && <Notice notice={notice} onDismiss={() => setNotice(null)} />}
+        notice={notice && <Notice notice={notice} onDismiss={() => flash(null)} />}
       >
         <div className="py-4">
           {loading && zones.length === 0 ? (
@@ -281,7 +277,7 @@ export const ZonesSection: React.FC = () => {
                     style={{ backgroundColor: c }}
                   />
                 ))}
-                <label className="relative ml-1 inline-flex h-7 cursor-pointer items-center rounded-full border border-dashed border-slate-300 px-2.5 text-xs text-slate-600 hover:border-slate-400">
+                <label className="relative ml-1 inline-flex h-7 cursor-pointer items-center rounded-full border border-dashed border-slate-300 px-2.5 text-xs text-slate-600 hover:border-blue-400 hover:bg-blue-50 hover:text-blue-700 transition-colors duration-200 ease-out">
                   Custom
                   <input
                     type="color"

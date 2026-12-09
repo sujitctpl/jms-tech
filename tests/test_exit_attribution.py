@@ -12,7 +12,14 @@ import pytest
 
 from app.db.models.person_identity import PersonIdentity
 from app.schemas.visitor import VisitorZoneUpdateRequest
-from app.services.visitor_service import VisitorService, latest_exit_match_pct, registration_tracker
+from app.services.visitor_service import (
+    VisitorService,
+    append_note,
+    has_tracker_token,
+    latest_exit_match_pct,
+    registration_tracker,
+    visit_start_tracker,
+)
 
 
 def _exit_image_b64() -> str:
@@ -51,17 +58,22 @@ def svc_with_scores(db_session, monkeypatch):
     monkeypatch.setattr(svc.embedder, "detect_and_crop_face", lambda img: (None, None, None))
     monkeypatch.setattr(svc.body_embedder, "extract_embedding", lambda img: np.ones(512, dtype=np.float32))
 
+    # The body embedder is a shared singleton: never inherit another test's veto.
+    monkeypatch.setattr(svc.body_embedder, "last_veto", None, raising=False)
+
     def fake_verify(crop1=None, crop2=None, emb1=None, emb2=None, extra_crops1=None):
+        svc.body_embedder.last_veto = None
         return scores[int(np.argmax(emb2))]
 
     monkeypatch.setattr(svc.body_embedder, "verify_appearance", fake_verify)
     return svc, scores
 
 
-def _exit(svc, person_id=None, tracker="999"):
+def _exit(svc, person_id=None, tracker="999", same_track_as_entry=None):
     return svc.update_visitor_zone(
         VisitorZoneUpdateRequest(
-            person_id=person_id, tracker_id=tracker, exit_time="04:45 PM", exit_image_base64=_exit_image_b64()
+            person_id=person_id, tracker_id=tracker, exit_time="04:45 PM", exit_image_base64=_exit_image_b64(),
+            same_track_as_entry=same_track_as_entry,
         )
     )
 
@@ -125,6 +137,40 @@ def test_registration_track_exit_stays_trusted(db_session, svc_with_scores):
     scores[1] = (0.60, 0.50, 0.45, False)  # back view: not is_match, but no hard contradiction
 
     res = _exit(svc, person_id="VIS-T-A", tracker="10")
+
+    assert res is not None and res.visitorId == "VIS-T-A"
+
+
+def test_reused_tracker_number_is_not_trusted_when_edge_says_new_track(db_session, svc_with_scores):
+    """VIS-2026-1075 at 18:54: a different person got the reused tracker #24 and was departed at 45%."""
+    svc, scores = svc_with_scores
+    _visitor(db_session, 1, "VIS-T-A", tracker=24)
+    scores[1] = (0.724, 0.806, 0.45, False)
+
+    assert _exit(svc, person_id="VIS-T-A", tracker="24", same_track_as_entry=False) is None
+    assert svc.repo.get_by_person_id("VIS-T-A").exit_time is None
+
+
+def test_registration_tracker_of_an_earlier_visit_is_not_trusted_after_reentry(db_session, svc_with_scores):
+    """After a re-entry, only the re-entry's tracker is this visit's continuous track (older edges send no flag)."""
+    svc, scores = svc_with_scores
+    rec = _visitor(db_session, 1, "VIS-T-A", tracker=24)
+    rec.notes += " | Exit Match: 84.6% (Re-ID: 88%, Cloth: 80%) | Tracker #35 | Re-entry #1 (Tracker #1363)"
+    db_session.commit()
+    scores[1] = (0.724, 0.806, 0.45, False)
+
+    assert _exit(svc, person_id="VIS-T-A", tracker="24") is None
+    assert svc.repo.get_by_person_id("VIS-T-A").exit_time is None
+
+
+def test_reentry_track_exit_is_trusted(db_session, svc_with_scores):
+    svc, scores = svc_with_scores
+    rec = _visitor(db_session, 1, "VIS-T-A", tracker=24)
+    rec.notes += " | Tracker #35 | Re-entry #1 (Tracker #1363)"
+    db_session.commit()
+    scores[1] = (0.60, 0.50, 0.45, False)  # back view: not is_match, but no hard contradiction
+
+    res = _exit(svc, person_id="VIS-T-A", tracker="1363", same_track_as_entry=True)
 
     assert res is not None and res.visitorId == "VIS-T-A"
 
@@ -229,6 +275,8 @@ def test_note_helpers():
     notes = "Appearance: X | Tracker #1485 | Tracker #3078 | Exit Match: 75.6% (Re-ID: 70%) | Tracker #7139 | Exit Match: 7.0% (Re-ID: 47%)"
     assert registration_tracker(notes) == "1485"
     assert registration_tracker("Tracker #auto") is None
+    assert visit_start_tracker(notes) == "1485"
+    assert visit_start_tracker(notes + " | Re-entry #1 (Tracker #50) | Tracker #60 | Re-entry #2 (Tracker #70)") == "70"
     assert latest_exit_match_pct(notes) == 7.0
     assert latest_exit_match_pct("no score") is None
 
@@ -301,3 +349,74 @@ def test_with_appearance_replaces_only_the_tag():
     assert f(notes, "Gray Attire", "10") == "Appearance: Gray Attire | Tracker #10 | Exit Match: 78.8% (Re-ID: 70%)"
     assert f("Appearance: X", "Gray Attire", "1") == "Appearance: Gray Attire"
     assert f("Merged from VIS-1", "Gray Attire", "1") == "Merged from VIS-1"  # unknown format: untouched
+
+
+def test_continuous_track_non_match_reports_uncapped_photo_score(db_session, svc_with_scores):
+    """VIS-2026-1065: same unbroken track, Re-ID 82% / cloth 97% was shown as the capped '45% low confidence'."""
+    svc, scores = svc_with_scores
+    _visitor(db_session, 1, "VIS-T-A", tracker=7772)
+    scores[1] = (0.82, 0.969, 0.45, False)
+
+    res = _exit(svc, person_id="VIS-T-A", tracker="7772", same_track_as_entry=True)
+
+    assert res is not None and res.visitorId == "VIS-T-A"
+    notes = svc.repo.get_by_person_id("VIS-T-A").notes
+    assert latest_exit_match_pct(notes) == 88.0
+    assert "Continuous Track" in notes
+    assert "Needs Review" not in notes
+
+
+def test_continuous_track_with_weak_appearance_is_flagged(db_session, svc_with_scores):
+    """An unbroken track whose photos clearly disagree may be a tracker ID swap: keep it, but ask staff."""
+    svc, scores = svc_with_scores
+    _visitor(db_session, 1, "VIS-T-A", tracker=662)
+    scores[1] = (0.55, 0.50, 0.45, False)
+
+    res = _exit(svc, person_id="VIS-T-A", tracker="662", same_track_as_entry=True)
+
+    assert res is not None and res.visitorId == "VIS-T-A"
+    notes = svc.repo.get_by_person_id("VIS-T-A").notes
+    assert "Needs Review: continuous track, but appearance differs" in notes.rsplit("Exit Match:", 1)[-1]
+
+
+def test_edge_supplied_id_competes_with_other_visitors(db_session, svc_with_scores):
+    """A non-registration edge ID with a body match must not skip the comparison with everyone else inside."""
+    svc, scores = svc_with_scores
+    _visitor(db_session, 1, "VIS-T-A", tracker=10)
+    _visitor(db_session, 2, "VIS-T-B", tracker=20)
+    scores[1] = (0.75, 0.80, 0.77, True)
+    scores[2] = (0.93, 0.90, 0.92, True)
+
+    res = _exit(svc, person_id="VIS-T-A", tracker="555")
+
+    assert res is not None and res.visitorId == "VIS-T-B"
+    assert svc.repo.get_by_person_id("VIS-T-A").exit_time is None
+
+
+def test_review_flag_survives_long_notes(db_session, svc_with_scores):
+    """Notes past 500 characters used to silently drop the 'Needs Review' flag (VIS-2026-1054: 2,334 chars)."""
+    svc, scores = svc_with_scores
+    rec = _visitor(db_session, 1, "VIS-T-A", tracker=725)
+    rec.notes += "".join(f" | Tracker #{1000 + i}" for i in range(120))
+    db_session.commit()
+    scores[1] = (0.75, 0.70, 0.73, True)  # 73%: below EXIT_CONFIDENT_SCORE, so it is flagged
+
+    res = _exit(svc, tracker="99999")
+
+    assert res is not None and res.visitorId == "VIS-T-A"
+    notes = svc.repo.get_by_person_id("VIS-T-A").notes
+    assert len(notes) <= 500
+    assert registration_tracker(notes) == "725"
+    assert latest_exit_match_pct(notes) == 73.0
+    assert "Needs Review" in notes.rsplit("Exit Match:", 1)[-1]
+    assert "Tracker #99999" in notes  # newest tracker token kept
+
+
+def test_append_note_keeps_reentry_marker_on_long_notes():
+    notes = "Appearance: X | Tracker #1" + "".join(f" | Tracker #{100 + i}" for i in range(100))
+    out = append_note(notes, "Re-entry #1 (Tracker #777) | Entry Match: 90.0%")
+    assert len(out) <= 500
+    assert out.startswith("Appearance: X | Tracker #1 |")
+    assert visit_start_tracker(out) == "777"
+    assert has_tracker_token(out, 199) and not has_tracker_token(out, 150)
+    assert not has_tracker_token("Tracker #42", 4)

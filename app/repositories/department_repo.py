@@ -4,6 +4,7 @@ import re
 import uuid
 from typing import List, Optional
 from sqlalchemy.orm import Session
+from app.core.config_file import config_lock, write_json_atomic
 from app.core.logging import logger
 from app.db.models.department import Department
 from app.schemas.department import DepartmentCreate, DepartmentUpdate
@@ -115,6 +116,11 @@ class DepartmentRepository:
 
     def sync_to_camera_config(self, config_path: str = "camera_config.json") -> bool:
         """Synchronizes database departments to camera_config.json sections, preserving existing drawn coordinates."""
+        # Detectors write this file too; hold the shared lock for the read-modify-write.
+        with config_lock(config_path):
+            return self._sync_to_camera_config_locked(config_path)
+
+    def _sync_to_camera_config_locked(self, config_path: str) -> bool:
         try:
             if not os.path.exists(config_path):
                 return False
@@ -129,31 +135,36 @@ class DepartmentRepository:
                 if isinstance(cam_data, dict):
                     cam_id = cam_data.get("camera_id")
                     existing_sections = cam_data.get("sections", [])
-                    # Map existing section id -> box to preserve user-drawn boxes
+                    # Map existing section id -> box / poly to preserve user-drawn coordinates
                     existing_boxes = {}
+                    existing_polys = {}
                     if isinstance(existing_sections, list):
                         for es in existing_sections:
                             if isinstance(es, dict) and "id" in es and "box" in es:
                                 if es["box"] and es["box"] != [0, 0, 0, 0]:
                                     existing_boxes[es["id"]] = es["box"]
+                                    if isinstance(es.get("poly"), list) and len(es["poly"]) == 4:
+                                        existing_polys[es["id"]] = es["poly"]
 
                     cam_sections = []
                     for d in active_depts:
                         if d.camera_id is None or (cam_id and str(d.camera_id) == str(cam_id)):
                             box_val = d.box or [0, 0, 0, 0]
-                            cam_sections.append({
+                            sec_entry = {
                                 "id": d.id,
                                 "name": d.name,
                                 "color": hex_to_bgr(d.color),
                                 "box": box_val,
-                            })
+                            }
+                            if box_val != [0, 0, 0, 0] and d.id in existing_polys:
+                                sec_entry["poly"] = existing_polys[d.id]
+                            cam_sections.append(sec_entry)
                     cam_data["sections"] = cam_sections
 
             # Commit any box updates preserved back to DB
             self.db.commit()
 
-            with open(config_path, "w", encoding="utf-8") as f:
-                json.dump(config_data, f, indent=2)
+            write_json_atomic(config_path, config_data)
 
             logger.info("Synchronized %d departments to %s", len(active_depts), config_path)
             return True

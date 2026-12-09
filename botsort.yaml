@@ -5,7 +5,7 @@ tracker_type: botsort # (str) Tracker backend: botsort
 track_high_thresh: 0.25 # (float) First-stage match threshold
 track_low_thresh: 0.10 # (float) Second-stage threshold for low-score matches
 new_track_thresh: 0.25 # (float) Minimum confidence to initiate a new tracklet
-track_buffer: 120 # (int) Frames to keep lost tracks alive (~4-5s across temporary occlusions & seated pauses)
+track_buffer: 120 # (int) Frames AT 19 FPS to keep lost tracks alive (6.3 s); the detector rescales it to its measured fps
 match_thresh: 0.70 # (float) Association similarity threshold (IoU/cost)
 fuse_score: True # (bool) Fuse detection score with motion/IoU for matching
 

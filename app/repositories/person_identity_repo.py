@@ -4,6 +4,7 @@ from typing import List, Optional, Tuple
 import uuid
 import numpy as np
 from sqlalchemy import func, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.core.logging import logger
 from app.db.models.person_identity import PersonIdentity
@@ -15,6 +16,14 @@ _IST = timezone(timedelta(hours=5, minutes=30))
 def _ist_day_start_utc(day: date) -> datetime:
     """Midnight of an IST calendar day, converted to UTC (same convention as _ist_today_start_utc)."""
     return datetime.combine(day, time.min, tzinfo=_IST).astimezone(timezone.utc)
+
+
+class DuplicatePersonIdError(Exception):
+    """The person_id is already taken (another request minted the same ID first)."""
+
+    def __init__(self, person_id: str):
+        super().__init__(f"person_id {person_id} already exists")
+        self.person_id = person_id
 
 
 class PersonIdentityRepository:
@@ -70,6 +79,57 @@ class PersonIdentityRepository:
             db=self.db,
             only_active=only_active,
         )
+
+    def create_new(
+        self,
+        person_id: str,
+        embedding: Optional[np.ndarray] = None,
+        body_embedding: Optional[np.ndarray] = None,
+        timestamp: Optional[datetime] = None,
+        avatar_url: Optional[str] = None,
+        camera_source: Optional[str] = None,
+        zone_entered: Optional[str] = None,
+        notes: Optional[str] = None,
+        visit_purpose: Optional[str] = None,
+        assigned_salesperson: Optional[str] = None,
+    ) -> PersonIdentity:
+        """Inserts a brand-new visitor and never touches an existing one.
+
+        For freshly minted IDs. Unlike create_or_update, an ID that is already taken (two requests minted
+        the same number at once) raises DuplicatePersonIdError instead of overwriting or merging into the
+        other visitor's record; the caller mints the next number and retries. Relies on the unique
+        constraint on person_id.
+        """
+        ts = timestamp or datetime.now(timezone.utc)
+        record = PersonIdentity(
+            person_id=str(person_id),
+            face_embedding=embedding.astype(np.float32).tolist() if embedding is not None else None,
+            body_embedding=(body_embedding.astype(np.float32).tolist()
+                            if (body_embedding is not None and hasattr(body_embedding, "astype")) else None),
+            created_at=ts,
+            last_seen_at=ts,
+            is_expired=False,
+            avatar_url=avatar_url,
+            camera_source=camera_source or "Entrance Camera",
+            zone_entered=zone_entered or "Main Showroom",
+            notes=notes or "Walk-in visitor tracked via CCTV AI Detection Line",
+            visit_purpose=visit_purpose,
+            assigned_salesperson=assigned_salesperson,
+            tagging_status="Tagged" if visit_purpose else "Untagged",
+            visitor_type="New",
+        )
+        # Insert inside a savepoint: a taken ID rolls back only this insert, not other pending work of the
+        # request's session.
+        try:
+            with self.db.begin_nested():
+                self.db.add(record)
+        except IntegrityError:
+            if self.get_by_person_id(person_id) is not None:
+                raise DuplicatePersonIdError(str(person_id))
+            raise
+        self.db.commit()
+        self.db.refresh(record)
+        return record
 
     def create_or_update(
         self,

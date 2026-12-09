@@ -14,6 +14,7 @@ from app.repositories.employee_repo import EmployeeRepository
 from app.repositories.department_repo import DepartmentRepository
 from app.services.employee_service import global_employee_recognizer
 from app.services.retention_service import retention_scheduler
+from app.services.exit_recheck_service import exit_recheck_scheduler
 from app.workers.video_worker import worker_manager
 
 
@@ -71,9 +72,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     if settings.APP_ENV != "testing" and settings.RETENTION_AUTO_CLEANUP_ENABLED:
         retention_scheduler.start()
+    if settings.APP_ENV != "testing" and settings.EXIT_DELAYED_RECHECK_ENABLED:
+        exit_recheck_scheduler.start()
     yield
     logger.info("Shutting down %s. Terminating all background video workers...", settings.APP_NAME)
     retention_scheduler.stop()
+    exit_recheck_scheduler.stop()
     worker_manager.stop_all()
 
 

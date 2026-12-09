@@ -98,4 +98,3 @@ if __name__ == "__main__":
         designation=args.designation,
         camera_idx=args.cam,
     )
-

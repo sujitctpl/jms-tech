@@ -1,9 +1,24 @@
 import json
 import os
-import random
-import tempfile
 import time
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Set, Tuple
+
+from app.core.config_file import try_config_lock
+
+# A save waits at most this long for another camera process to finish its own (millisecond) write,
+# so the detector's frame loop is never stalled; a skipped save is retried on the next call.
+_LOCK_WAIT_S = 0.05
+_REPLACE_RETRY_S = 0.1
+_PURGE_AFTER_S = 86400.0
+
+
+def _newer(a: Optional[dict], b: Optional[dict]) -> bool:
+    """True when entry a should replace entry b (b missing, or a seen at the same time or later)."""
+    if not b:
+        return True
+    if not a:
+        return False
+    return float(a.get("last_seen_ts", 0)) >= float(b.get("last_seen_ts", 0))
 
 
 class CrossCameraTracker:
@@ -12,7 +27,13 @@ class CrossCameraTracker:
     When a staff member or visitor moves between cameras (e.g. Camera 101 -> Camera 201):
     1. Preserves their initial global track ID (e.g. #7).
     2. Preserves their continuous arrival timer (e.g. 04:24 -> 04:30), preventing stopwatch resets to 00:00.
-    Synchronizes across independent Python detector processes using atomic file-backed state.
+    Synchronizes across independent Python detector processes through one JSON file.
+
+    Every save is a locked read-merge-write: it re-reads the file under a cross-process lock and writes
+    back only the entries this process changed (newest last_seen_ts wins per entry), so one camera never
+    erases another camera's update by writing a stale copy. Changed entries stay marked until a save
+    succeeds: a busy lock or file (Windows refuses os.replace while another process reads it) delays
+    the save instead of losing it.
     """
 
     def __init__(
@@ -28,71 +49,121 @@ class CrossCameraTracker:
         self._memory_state: Dict[str, dict] = {}
         self._last_disk_read: float = 0.0
         self._last_disk_write: float = 0.0
-        self._dirty: bool = False
+        self._dirty_keys: Set[str] = set()
 
         # Load initial state if file exists
         self._load_from_disk(force=True)
+
+    @property
+    def _dirty(self) -> bool:
+        return bool(self._dirty_keys)
+
+    def _mark(self, key: str) -> None:
+        self._dirty_keys.add(key)
+
+    def _read_disk(self) -> Optional[Dict[str, dict]]:
+        """The file's entries, {} if it does not exist, None if it could not be read right now."""
+        if not os.path.exists(self.state_file):
+            return {}
+        try:
+            with open(self.state_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except ValueError:
+            # Corrupt (every writer swaps in complete files, so this is not a half-written one):
+            # start over rather than never saving again.
+            return {}
+        except OSError:
+            return None  # momentarily locked by another camera process: retry later
+        if not isinstance(data, dict):
+            return {}
+        return {k: v for k, v in data.items() if isinstance(v, dict)}
 
     def _load_from_disk(self, force: bool = False) -> None:
         now = time.time()
         if not force and (now - self._last_disk_read < self.sync_interval):
             return
-
         self._last_disk_read = now
-        if not os.path.exists(self.state_file):
+        disk = self._read_disk()
+        if not disk:
             return
+        for key, val in disk.items():
+            mem_val = self._memory_state.get(key)
+            if key in self._dirty_keys:
+                # Our unsaved change wins unless another camera saw this person strictly later.
+                if mem_val and float(val.get("last_seen_ts", 0)) <= float(mem_val.get("last_seen_ts", 0)):
+                    continue
+            if _newer(val, mem_val):
+                self._memory_state[key] = val
 
-        try:
-            with open(self.state_file, "r", encoding="utf-8") as f:
-                disk_data = json.load(f)
-                if isinstance(disk_data, dict):
-                    # Merge disk data into memory state, prioritizing newer timestamps
-                    for key, val in disk_data.items():
-                        if not isinstance(val, dict):
-                            continue
-                        mem_val = self._memory_state.get(key)
-                        if not mem_val or val.get("last_seen_ts", 0) >= mem_val.get("last_seen_ts", 0):
-                            self._memory_state[key] = val
-        except Exception:
-            # File may be momentarily locked by another camera process; non-critical
-            pass
-
-    def _save_to_disk(self, force: bool = False) -> None:
-        now = time.time()
-        if not self._dirty:
-            return
-        if not force and (now - self._last_disk_write < self.sync_interval):
-            return
-
-        self._last_disk_write = now
-        self._dirty = False
-
+    def _write_atomic(self, data: Dict[str, dict]) -> bool:
         dirname = os.path.dirname(self.state_file) or "."
         os.makedirs(dirname, exist_ok=True)
-        tmp_file = os.path.join(
-            dirname,
-            f".cross_cam_tmp_{os.getpid()}_{random.randint(10000, 99999)}.json"
-        )
-
+        tmp_file = os.path.join(dirname, f".cross_cam_tmp_{os.getpid()}_{id(self)}.json")
         try:
-            # Purge entries older than 24 hours to keep file tiny (< 10 KB)
-            cutoff = now - 86400.0
-            clean_state = {
-                k: v for k, v in self._memory_state.items()
-                if v.get("last_seen_ts", 0) > cutoff
-            }
-            self._memory_state = clean_state
-
             with open(tmp_file, "w", encoding="utf-8") as f:
-                json.dump(clean_state, f)
-
-            os.replace(tmp_file, self.state_file)
+                json.dump(data, f)
+            deadline = time.monotonic() + _REPLACE_RETRY_S
+            while True:
+                try:
+                    os.replace(tmp_file, self.state_file)
+                    return True
+                except PermissionError:
+                    if time.monotonic() >= deadline:
+                        return False
+                    time.sleep(0.005)
         except Exception:
+            return False
+        finally:
             if os.path.exists(tmp_file):
                 try:
                     os.remove(tmp_file)
-                except Exception:
+                except OSError:
                     pass
+
+    def _save_to_disk(self, force: bool = False) -> bool:
+        """Merges this process's changed entries into the file. Returns True when nothing is left unsaved."""
+        if not self._dirty_keys:
+            return True
+        now = time.time()
+        if not force and (now - self._last_disk_write < self.sync_interval):
+            return False
+        self._last_disk_write = now
+
+        with try_config_lock(self.state_file, _LOCK_WAIT_S) as locked:
+            if not locked:
+                return False
+            disk = self._read_disk()
+            if disk is None:
+                return False  # unreadable right now: never overwrite other cameras' entries blindly
+            saving = set(self._dirty_keys)
+            for key in saving:
+                mine = self._memory_state.get(key)
+                theirs = disk.get(key)
+                if mine is None:
+                    continue
+                if _newer(mine, theirs):
+                    merged = dict(mine)
+                    if theirs and key.startswith("visitor:"):
+                        # A waiting-time breach is sticky across cameras.
+                        merged["waiting_breach"] = bool(mine.get("waiting_breach") or theirs.get("waiting_breach"))
+                    disk[key] = merged
+            cutoff = now - _PURGE_AFTER_S  # keep the file tiny (< 10 KB)
+            disk = {k: v for k, v in disk.items() if float(v.get("last_seen_ts", 0)) > cutoff}
+            if not self._write_atomic(disk):
+                return False
+        # Saved: adopt the merged view (other cameras' entries included) and clear what was written,
+        # keeping anything changed meanwhile.
+        self._dirty_keys -= saving
+        for key, val in disk.items():
+            if key not in self._dirty_keys and _newer(val, self._memory_state.get(key)):
+                self._memory_state[key] = val
+        self._memory_state = {k: v for k, v in self._memory_state.items()
+                              if float(v.get("last_seen_ts", 0)) > cutoff or k in self._dirty_keys}
+        return True
+
+    def flush(self) -> bool:
+        """Saves pending changes now (e.g. at shutdown)."""
+        return self._save_to_disk(force=True)
 
     def has_active_visitor(self, person_id: str) -> bool:
         """Checks if person_id is an active recognized visitor who entered via an entrance camera."""
@@ -126,7 +197,7 @@ class CrossCameraTracker:
             # Ongoing active session across cameras: preserve original track ID and start time!
             existing["last_seen_ts"] = now_ts
             existing["last_camera"] = str(camera_channel)
-            self._dirty = True
+            self._mark(key)
             self._save_to_disk()
             return int(existing.get("global_track_id", local_track_id)), float(existing.get("first_seen_ts", local_start_ts))
 
@@ -142,7 +213,7 @@ class CrossCameraTracker:
             "last_camera": str(camera_channel),
         }
         self._memory_state[key] = new_entry
-        self._dirty = True
+        self._mark(key)
         self._save_to_disk(force=True)
 
         return int(local_track_id), float(local_start_ts)
@@ -168,7 +239,7 @@ class CrossCameraTracker:
             # Ongoing active visit across cameras
             existing["last_seen_ts"] = now_ts
             existing["last_camera"] = str(camera_channel)
-            self._dirty = True
+            self._mark(key)
             self._save_to_disk()
             return int(existing.get("global_track_id", local_track_id)), float(existing.get("first_seen_ts", local_start_ts))
 
@@ -185,7 +256,7 @@ class CrossCameraTracker:
             "waiting_breach": False,
         }
         self._memory_state[key] = new_entry
-        self._dirty = True
+        self._mark(key)
         self._save_to_disk(force=True)
 
         return int(local_track_id), float(local_start_ts)
@@ -209,7 +280,7 @@ class CrossCameraTracker:
             existing["waiting_seconds"] = float(waiting_seconds)
             existing["waiting_breach"] = bool(existing.get("waiting_breach", False) or waiting_breach)
             existing["last_seen_ts"] = float(now_ts)
-            self._dirty = True
+            self._mark(key)
             self._save_to_disk()
 
     def get_visitor_waiting(self, person_id: str) -> Tuple[float, bool]:

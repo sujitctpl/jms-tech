@@ -163,6 +163,8 @@ class VideoWorker(threading.Thread):
 
                 frame_counter += 1
                 self.frames_processed = frame_counter
+                # Places an entry line stored as 0..1 fractions; no-op once the size is known.
+                entry_counter.set_frame_size(frame.shape[1], frame.shape[0])
 
                 # Encode latest frame for live preview snapshot/streaming
                 try:

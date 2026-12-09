@@ -22,7 +22,54 @@ import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+# CPU thread cap per camera process (--cpu-threads, default 2; 0 = library defaults). Every detector
+# process otherwise lets OpenMP/MKL/OpenBLAS/torch/OpenCV each assume all cores, so 7 cameras put ~84
+# busy threads on 12 cores. Thread pools read these variables once at import, so this runs before
+# numpy/torch/cv2 load. Only when run as the detector: importing this module (tests) changes nothing.
+DEFAULT_CPU_THREADS = 2
+
+
+def _early_cpu_threads(argv: List[str]) -> int:
+    for i, arg in enumerate(argv):
+        value = None
+        if arg == "--cpu-threads" and i + 1 < len(argv):
+            value = argv[i + 1]
+        elif arg.startswith("--cpu-threads="):
+            value = arg.split("=", 1)[1]
+        if value is not None:
+            try:
+                return max(0, int(value))
+            except ValueError:
+                return DEFAULT_CPU_THREADS
+    return DEFAULT_CPU_THREADS
+
+
+if __name__ == "__main__":
+    _cpu_threads = _early_cpu_threads(sys.argv[1:])
+    if _cpu_threads > 0:
+        for _var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            os.environ.setdefault(_var, str(_cpu_threads))  # an explicit environment value still wins
+
+
+def apply_cpu_thread_cap(cpu_threads: int) -> None:
+    """Caps torch and OpenCV CPU thread pools (the env vars above cover OpenMP/BLAS)."""
+    if cpu_threads <= 0:
+        return
+    try:
+        import torch
+        torch.set_num_threads(cpu_threads)
+    except Exception:
+        pass
+    try:
+        import cv2 as _cv2
+        _cv2.setNumThreads(cpu_threads)
+    except Exception:
+        pass
+    print(f"[*] CPU threads    : capped at {cpu_threads} per pool (--cpu-threads 0 to disable)")
+
 from app.core.config import settings
+from app.core.config_file import locked_json
+from app.core.zone_coords import box_to_normalized, box_to_pixels, is_normalized, line_to_pixels, point_to_normalized, point_to_pixels
 from app.vision.cross_camera_tracker import CrossCameraTracker
 from app.vision.clothing_color import TagVoter
 
@@ -122,6 +169,49 @@ def _is_unreachable_error(exc: Exception) -> bool:
                                    "network is unreachable", "getaddrinfo failed"))
 
 
+class PendingJpeg:
+    """
+    A snapshot handed to the sync worker still un-encoded, so the JPEG + base64 work happens on the
+    worker thread (cv2.imencode releases the GIL) instead of stalling the main detection loop.
+
+    Put it where a base64 string would go (face_image_base64 / exit_image_base64 / snapshot_base64).
+    The worker turns it into that string before sending or spilling the event. The image is copied
+    on creation, so the caller may keep using or overwriting its own array.
+    """
+
+    __slots__ = ("image", "quality", "_b64")
+
+    def __init__(self, image: np.ndarray, quality: int = 95):
+        self.image: Optional[np.ndarray] = image.copy()
+        self.quality = int(quality)
+        self._b64: Optional[str] = None
+
+    def to_base64(self) -> Optional[str]:
+        """Encodes once and caches the result; the raw image is released after encoding."""
+        if self._b64 is None and self.image is not None:
+            try:
+                ok, buf = cv2.imencode(".jpg", self.image, [cv2.IMWRITE_JPEG_QUALITY, self.quality])
+                self._b64 = base64.b64encode(buf).decode("ascii") if ok else ""
+            except Exception as enc_err:
+                print(f"[!] Snapshot JPEG encode error: {enc_err}")
+                self._b64 = ""
+            self.image = None
+        return self._b64 or None
+
+
+# Payload fields that may carry a PendingJpeg instead of a base64 string
+_IMAGE_PAYLOAD_FIELDS = ("face_image_base64", "exit_image_base64", "snapshot_base64")
+
+
+def resolve_pending_images(payload: dict) -> dict:
+    """Replaces every PendingJpeg in `payload` with its base64 string (in place)."""
+    for key in _IMAGE_PAYLOAD_FIELDS:
+        value = payload.get(key)
+        if isinstance(value, PendingJpeg):
+            payload[key] = value.to_base64()
+    return payload
+
+
 class DashboardSyncClient:
     """Non-blocking background client sending footfall events & telemetry to FastAPI."""
 
@@ -137,22 +227,77 @@ class DashboardSyncClient:
         self.camera_id = camera_id
         self.camera_name = camera_name
         self.is_entrance = is_entrance
+        # Called by drain_registrations() on the thread that owns the tracking state (the main loop),
+        # never on the worker thread: the callback mutates tracker/zone/identity state.
         self.on_visitor_registered = on_visitor_registered
-        self.queue: queue.Queue = queue.Queue(maxsize=1000)
+        self.registrations: "queue.SimpleQueue[Tuple[str, str]]" = queue.SimpleQueue()
+        # Unbounded: an event the backend must receive is never discarded in memory. Droppable events
+        # (heartbeats) are refused past _DROPPABLE_BACKLOG. While the backend is down the worker spills
+        # to disk instead of waiting, so the backlog stays short.
+        self.queue: queue.Queue = queue.Queue()
         self.stop_event = threading.Event()
+        # True after an event exhausted its retry window: retryable events then go straight to the
+        # spill file (in order) until a probe sees the backend again.
+        self._offline = False
+        self._last_probe = 0.0
+        self._spill_count: Optional[int] = None
+        self._last_backlog_warn = 0.0
         self.is_connected = False
         self.last_heartbeat_time = 0.0
         self.total_synced_entries = 0
         self.last_error = ""
         self.last_unreachable = False
         self._dropped = False
-        self._last_replay_check = 0.0
         self.spill_path = os.path.join(SPILL_DIR, f"{re.sub(r'[^A-Za-z0-9_-]', '_', str(camera_id))}.jsonl")
         # Set by the main loop: track_id -> True on an exit camera / inside the drawn exit box.
         self.exit_area_checker: Optional[Callable[[Any], bool]] = None
 
         self.worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
         self.worker_thread.start()
+
+    # Images normally travel through the queue raw (PendingJpeg) and are encoded by the worker.
+    # A raw crop is several times larger than its JPEG, so once this many events are waiting
+    # (backend down and the worker stuck retrying) images are encoded on enqueue instead.
+    _ENCODE_INLINE_BACKLOG = 25
+    # Heartbeats are dropped past this backlog; they are superseded by the next one anyway.
+    _DROPPABLE_BACKLOG = 1000
+    # Memory guard for a backend that answers but hangs (timeouts are not "offline"). Reaching it is
+    # logged, never silent. At ~100 KB per encoded event this is ~0.5 GB.
+    _HARD_BACKLOG = 5000
+    _OFFLINE_PROBE_S = 5.0
+
+    def _enqueue(self, event_type: str, payload: dict) -> None:
+        backlog = self.queue.qsize()
+        if event_type not in self._RETRY_EVENTS:
+            if backlog >= self._DROPPABLE_BACKLOG:
+                return
+        elif backlog >= self._HARD_BACKLOG:
+            now = time.time()
+            if now - self._last_backlog_warn > 30.0:
+                self._last_backlog_warn = now
+                print(f"[!] Sync backlog at {backlog} events (backend slow); dropping {event_type}.")
+            log_exit_debug({"stage": "edge_backlog_dropped", "event": event_type, "backlog": backlog,
+                            "tracker_id": payload.get("tracker_id"), "has_exit": bool(payload.get("exit_time"))})
+            return
+        if backlog >= self._ENCODE_INLINE_BACKLOG:
+            resolve_pending_images(payload)
+        self.queue.put_nowait((event_type, payload))
+
+    def drain_registrations(self) -> int:
+        """Applies visitor IDs the backend returned, on the caller's thread. Call once per frame from the
+        main loop; returns how many were applied."""
+        applied = 0
+        while True:
+            try:
+                t_id, p_id = self.registrations.get_nowait()
+            except queue.Empty:
+                return applied
+            applied += 1
+            if self.on_visitor_registered:
+                try:
+                    self.on_visitor_registered(t_id, p_id)
+                except Exception as cb_err:
+                    print(f"[!] Visitor registration apply error: {cb_err}")
 
     def _in_exit_area(self, tracker_id: Any) -> bool:
         if self.exit_area_checker is None or tracker_id is None:
@@ -174,10 +319,7 @@ class DashboardSyncClient:
             "person_id": str(person_id) if person_id else None,
             "occurred_at": datetime.now(timezone.utc).isoformat(),
         }
-        try:
-            self.queue.put_nowait(("entry", payload))
-        except queue.Full:
-            pass
+        self._enqueue("entry", payload)
 
     def send_section_entry_event(self, tracker_id: str, section_id: str, section_name: str) -> None:
         """Enqueue a section visit event detected locally."""
@@ -188,17 +330,14 @@ class DashboardSyncClient:
             "section_name": str(section_name),
             "occurred_at": datetime.now(timezone.utc).isoformat(),
         }
-        try:
-            self.queue.put_nowait(("section_entry", payload))
-        except queue.Full:
-            pass
+        self._enqueue("section_entry", payload)
 
     def send_employee_punch_event(
         self,
         employee_id: str,
         event_type: str = "CHECK_IN",
         confidence: float = 0.95,
-        snapshot_base64: Optional[str] = None,
+        snapshot_base64: "Optional[str | PendingJpeg]" = None,
     ) -> None:
         """Enqueue an employee check-in/out punch event detected locally."""
         payload = {
@@ -209,14 +348,11 @@ class DashboardSyncClient:
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "snapshot_base64": snapshot_base64,
         }
-        try:
-            self.queue.put_nowait(("employee_punch", payload))
-        except queue.Full:
-            pass
+        self._enqueue("employee_punch", payload)
 
     def send_visitor_detect(
         self,
-        face_image_base64: Optional[str] = None,
+        face_image_base64: "Optional[str | PendingJpeg]" = None,
         tracker_id: Optional[str] = None,
         person_id: Optional[str] = None,
         confidence: float = 0.95,
@@ -244,25 +380,16 @@ class DashboardSyncClient:
             "waiting_seconds": waiting_seconds,
             "in_exit_area": self._in_exit_area(tracker_id),
         }
-        try:
-            self.queue.put_nowait(("visitor_detect", payload))
-        except queue.Full:
-            pass
+        self._enqueue("visitor_detect", payload)
 
     def send_visitor_zone_update(self, payload: dict) -> None:
         """Enqueue live visitor zone dwell update or departure."""
-        try:
-            self.queue.put_nowait(("visitor_zone_update", payload))
-        except queue.Full:
-            pass
+        self._enqueue("visitor_zone_update", payload)
 
     def send_delete_visitor(self, person_id: str) -> None:
         """Enqueue cancellation/deletion of a bounced visitor who departed under 7s."""
         if person_id:
-            try:
-                self.queue.put_nowait(("delete_visitor", {"person_id": person_id}))
-            except queue.Full:
-                pass
+            self._enqueue("delete_visitor", {"person_id": person_id})
 
 
     def send_heartbeat(
@@ -286,10 +413,7 @@ class DashboardSyncClient:
             "section_occupancy": section_occupancy or {},
             "staff_dwell": staff_dwell or {},
         }
-        try:
-            self.queue.put_nowait(("heartbeat", payload))
-        except queue.Full:
-            pass
+        self._enqueue("heartbeat", payload)
 
     def _post_json(self, endpoint: str, data: dict, timeout: float = 3.5) -> Tuple[bool, Optional[dict]]:
         url = f"{self.base_url}{endpoint}"
@@ -356,125 +480,221 @@ class DashboardSyncClient:
         ok, _ = self._send_with_retry(event_type, lambda: self._post_json(endpoint, data, timeout=timeout))
         return ok
 
+    @staticmethod
+    def _is_superseded_kind(event_type: str, payload: dict) -> bool:
+        """A dwell/zone update without an exit is replaced by the visitor's next one, so it is the first
+        thing given up when the spill file is full. Entries, detections, punches and exits are kept."""
+        return event_type == "visitor_zone_update" and not payload.get("exit_time")
+
+    def _init_spill_count(self) -> None:
+        try:
+            with open(self.spill_path, "r", encoding="utf-8") as f:
+                self._spill_count = sum(1 for line in f if line.strip())
+        except FileNotFoundError:
+            self._spill_count = 0
+        except Exception:
+            self._spill_count = 0
+
     def _spill(self, event_type: str, payload: dict) -> None:
-        """Persist an undeliverable event to disk (bounded) for replay."""
+        """Appends an undeliverable event to the spill file for in-order replay. Worker thread only.
+        Past SPILL_MAX_EVENTS the oldest dwell-only updates are trimmed first (logged, never silent)."""
+        if self._spill_count is None:
+            self._init_spill_count()
         try:
             os.makedirs(SPILL_DIR, exist_ok=True)
-            lines = []
-            if os.path.isfile(self.spill_path):
-                with open(self.spill_path, "r", encoding="utf-8") as f:
-                    lines = f.read().splitlines()
-            lines.append(json.dumps({"event": event_type, "payload": payload}, default=str))
-            with open(self.spill_path, "w", encoding="utf-8") as f:
-                f.write("\n".join(lines[-SPILL_MAX_EVENTS:]) + "\n")
-            log_exit_debug({"stage": "edge_event_spilled", "event": event_type, "pending": min(len(lines), SPILL_MAX_EVENTS)})
+            with open(self.spill_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"event": event_type, "payload": payload}, default=str) + "\n")
+            self._spill_count = (self._spill_count or 0) + 1
+            log_exit_debug({"stage": "edge_event_spilled", "event": event_type, "pending": self._spill_count,
+                            "has_exit": bool(payload.get("exit_time"))})
+            if self._spill_count > SPILL_MAX_EVENTS:
+                self._trim_spill()
         except Exception as e:
             print(f"[!] Could not spill {event_type} to disk: {e}")
+            log_exit_debug({"stage": "edge_spill_failed", "event": event_type, "error": str(e),
+                            "has_exit": bool(payload.get("exit_time"))})
+
+    def _trim_spill(self) -> None:
+        with open(self.spill_path, "r", encoding="utf-8") as f:
+            lines = [line for line in f.read().splitlines() if line.strip()]
+        excess = len(lines) - SPILL_MAX_EVENTS
+        if excess <= 0:
+            self._spill_count = len(lines)
+            return
+        drop: Set[int] = set()
+        for i, line in enumerate(lines):  # oldest dwell-only updates first
+            if len(drop) >= excess:
+                break
+            try:
+                item = json.loads(line)
+                if self._is_superseded_kind(item.get("event", ""), item.get("payload") or {}):
+                    drop.add(i)
+            except Exception:
+                drop.add(i)  # unreadable line
+        dropped_important = 0
+        for i in range(len(lines)):  # still too many: oldest of anything
+            if len(drop) >= excess:
+                break
+            if i not in drop:
+                drop.add(i)
+                dropped_important += 1
+        kept = [line for i, line in enumerate(lines) if i not in drop]
+        tmp = self.spill_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join(kept) + "\n")
+        os.replace(tmp, self.spill_path)
+        self._spill_count = len(kept)
+        log_exit_debug({"stage": "edge_spill_trimmed", "dropped": len(drop), "dropped_important": dropped_important})
+        if dropped_important:
+            print(f"[!] Spill file full ({SPILL_MAX_EVENTS}); discarded {dropped_important} oldest undelivered event(s).")
+
+    def _probe_backend(self) -> bool:
+        """True when the backend answers at all (an HTTP error status still means it is up)."""
+        ok, _ = self._post_json(f"/api/v1/cameras/{self.camera_id}/heartbeat", {}, timeout=2.0)
+        return ok or self.is_connected
 
     def _replay_spilled(self) -> None:
-        """Re-queue spilled events once the backend answers. Runs only from the (idle) worker thread."""
+        """Sends spilled events directly, oldest first, before anything still in the queue (which is newer).
+        If the backend drops again mid-replay, the failed event and the rest go back to the file in order."""
         if not os.path.isfile(self.spill_path):
+            self._spill_count = 0
             return
         try:
             with open(self.spill_path, "r", encoding="utf-8") as f:
-                lines = f.read().splitlines()
+                lines = [line for line in f.read().splitlines() if line.strip()]
             os.remove(self.spill_path)
         except Exception:
             return
-        requeued = 0
+        self._spill_count = 0
+        items: List[Tuple[str, dict]] = []
         for line in lines:
             try:
                 item = json.loads(line)
-                self.queue.put_nowait((item["event"], item["payload"]))
-                requeued += 1
-            except queue.Full:
-                self._spill(item["event"], item["payload"])
+                items.append((item["event"], item["payload"]))
             except Exception:
                 continue
-        if requeued:
-            print(f"[+] Backend reachable; replaying {requeued} spilled event(s).")
-            log_exit_debug({"stage": "edge_events_replayed", "count": requeued})
+        if not items:
+            return
+        print(f"[+] Backend reachable; replaying {len(items)} spilled event(s).")
+        log_exit_debug({"stage": "edge_events_replayed", "count": len(items)})
+        for i, (event_type, payload) in enumerate(items):
+            if self.stop_event.is_set() or self._spill_count:
+                # Stopping, or the backend went away again (the failed event was spilled): keep order.
+                for rest_type, rest_payload in items[i:]:
+                    self._spill(rest_type, rest_payload)
+                return
+            self._dispatch(event_type, payload)
+
+    def _dispatch(self, event_type: str, payload: dict) -> None:
+        """Sends one event (with the in-memory retry); spills it if the backend stayed unreachable."""
+        self._dropped = False
+        # JPEG-encode snapshots here, off the main loop, before the event is sent or spilled
+        resolve_pending_images(payload)
+
+        if event_type in ("entry", "section_entry"):
+            endpoint = f"/api/v1/cameras/{self.camera_id}/footfall"
+            ok = self._post(endpoint, payload, event_type=event_type)
+            if ok:
+                self.total_synced_entries += 1
+        elif event_type == "employee_punch":
+            endpoint = "/api/v1/attendance/punch"
+            self._post(endpoint, payload, event_type=event_type)
+        elif event_type == "visitor_detect":
+            endpoint = "/api/v1/visitors/detect"
+            ok, resp = self._send_with_retry(event_type, lambda: self._post_json(endpoint, payload))
+            if ok and resp and isinstance(resp, dict):
+                returned_pid = resp.get("person_id")
+                t_id = payload.get("tracker_id")
+                if returned_pid and t_id:
+                    # Applied later by the main loop (drain_registrations), which owns the tracking state.
+                    self.registrations.put((str(t_id), str(returned_pid)))
+        elif event_type == "visitor_zone_update":
+            endpoint = "/api/v1/visitors/update-zone"
+            ok = self._post(endpoint, payload, timeout=EXIT_POST_TIMEOUT_S if payload.get("exit_time") else 2.5,
+                            event_type=event_type)
+            if payload.get("exit_time"):
+                log_exit_debug({
+                    "stage": "edge_exit_sent",
+                    "person_id": payload.get("person_id"),
+                    "tracker_id": payload.get("tracker_id"),
+                    "has_exit_image": bool(payload.get("exit_image_base64")),
+                    "backend_accepted": ok,
+                    "error": None if ok else self.last_error,
+                })
+        elif event_type == "delete_visitor":
+            pid = payload.get("person_id")
+            if pid:
+                url = f"{self.base_url}/api/v1/visitors/{pid}"
+
+                def _delete(url: str = url) -> Tuple[bool, Optional[dict]]:
+                    self.last_unreachable = False
+                    req = urllib.request.Request(url, headers={"User-Agent": "Capermint-Local-Edge/1.0"}, method="DELETE")
+                    try:
+                        with urllib.request.urlopen(req, timeout=2.5):
+                            return True, None
+                    except urllib.error.HTTPError:
+                        return False, None
+                    except Exception as e:
+                        self.last_error = str(e)
+                        self.last_unreachable = _is_unreachable_error(e)
+                        return False, None
+
+                self._send_with_retry(event_type, _delete)
+        elif event_type == "heartbeat":
+            endpoint = f"/api/v1/cameras/{self.camera_id}/heartbeat"
+            self._post(endpoint, payload)
+
+        if self._dropped and event_type in self._RETRY_EVENTS:
+            self._spill(event_type, payload)
+            self._dropped = False
+            self._last_probe = time.time()  # it just failed: the next probe can wait a full interval
 
     def _worker_loop(self) -> None:
-        self._replay_spilled()
+        self._init_spill_count()
         while not self.stop_event.is_set():
+            # Offline (events waiting on disk): probe every few seconds, replay in order once it answers.
+            if self._spill_count:
+                now = time.time()
+                if now - self._last_probe >= self._OFFLINE_PROBE_S:
+                    self._last_probe = now
+                    if self._probe_backend():
+                        self._replay_spilled()
             try:
                 event_type, payload = self.queue.get(timeout=0.5)
             except queue.Empty:
-                now = time.time()
-                if now - self._last_replay_check > 20.0:
-                    self._last_replay_check = now
-                    if os.path.isfile(self.spill_path):
-                        # Probe with a cheap heartbeat; only replay if the backend answers.
-                        ok, _ = self._post_json(f"/api/v1/cameras/{self.camera_id}/heartbeat", {}, timeout=2.0)
-                        if ok or self.is_connected:
-                            self._replay_spilled()
                 continue
-            self._dropped = False
+            try:
+                if self._spill_count and event_type in self._RETRY_EVENTS:
+                    # Older events are still on disk: this one goes behind them, without a retry wait.
+                    resolve_pending_images(payload)
+                    self._spill(event_type, payload)
+                else:
+                    self._dispatch(event_type, payload)
+            except Exception as e:
+                print(f"[!] Sync worker error on {event_type}: {e}")
+            finally:
+                self.queue.task_done()
 
-            if event_type in ("entry", "section_entry"):
-                endpoint = f"/api/v1/cameras/{self.camera_id}/footfall"
-                ok = self._post(endpoint, payload, event_type=event_type)
-                if ok:
-                    self.total_synced_entries += 1
-            elif event_type == "employee_punch":
-                endpoint = "/api/v1/attendance/punch"
-                self._post(endpoint, payload, event_type=event_type)
-            elif event_type == "visitor_detect":
-                endpoint = "/api/v1/visitors/detect"
-                ok, resp = self._send_with_retry(event_type, lambda: self._post_json(endpoint, payload))
-                if ok and resp and isinstance(resp, dict):
-                    returned_pid = resp.get("person_id")
-                    t_id = payload.get("tracker_id")
-                    if returned_pid and t_id and self.on_visitor_registered:
-                        try:
-                            self.on_visitor_registered(str(t_id), returned_pid)
-                        except Exception as cb_err:
-                            pass
-            elif event_type == "visitor_zone_update":
-                endpoint = "/api/v1/visitors/update-zone"
-                ok = self._post(endpoint, payload, timeout=EXIT_POST_TIMEOUT_S if payload.get("exit_time") else 2.5,
-                                event_type=event_type)
-                if payload.get("exit_time"):
-                    log_exit_debug({
-                        "stage": "edge_exit_sent",
-                        "person_id": payload.get("person_id"),
-                        "tracker_id": payload.get("tracker_id"),
-                        "has_exit_image": bool(payload.get("exit_image_base64")),
-                        "backend_accepted": ok,
-                        "error": None if ok else self.last_error,
-                    })
-            elif event_type == "delete_visitor":
-                pid = payload.get("person_id")
-                if pid:
-                    url = f"{self.base_url}/api/v1/visitors/{pid}"
-
-                    def _delete(url: str = url) -> Tuple[bool, Optional[dict]]:
-                        self.last_unreachable = False
-                        req = urllib.request.Request(url, headers={"User-Agent": "Capermint-Local-Edge/1.0"}, method="DELETE")
-                        try:
-                            with urllib.request.urlopen(req, timeout=2.5):
-                                return True, None
-                        except urllib.error.HTTPError:
-                            return False, None
-                        except Exception as e:
-                            self.last_error = str(e)
-                            self.last_unreachable = _is_unreachable_error(e)
-                            return False, None
-
-                    self._send_with_retry(event_type, _delete)
-            elif event_type == "heartbeat":
-                endpoint = f"/api/v1/cameras/{self.camera_id}/heartbeat"
-                self._post(endpoint, payload)
-
-            if self._dropped and event_type in self._RETRY_EVENTS:
-                self._spill(event_type, payload)
-                self._dropped = False
-
-            self.queue.task_done()
-
-    def stop(self) -> None:
+    def stop(self, timeout: float = 5.0) -> None:
+        """Stops the worker and spills events still queued, so a detector restart replays them."""
         self.stop_event.set()
+        if self.worker_thread.is_alive() and self.worker_thread is not threading.current_thread():
+            self.worker_thread.join(timeout)
+        if self.worker_thread.is_alive():
+            return  # mid-send: never touch the spill file concurrently with the worker
+        spilled = 0
+        while True:
+            try:
+                event_type, payload = self.queue.get_nowait()
+            except queue.Empty:
+                break
+            if event_type in self._RETRY_EVENTS:
+                resolve_pending_images(payload)
+                self._spill(event_type, payload)
+                spilled += 1
+            self.queue.task_done()
+        if spilled:
+            print(f"[*] Saved {spilled} unsent event(s) to {self.spill_path} for replay on next start.")
 
 
 # ---------------------------------------------------------------------------
@@ -791,6 +1011,116 @@ class RobustFallbackTracker:
 
 # Backward compatibility alias
 LocalTracker = RobustFallbackTracker
+
+
+# The frame-counted track-memory settings (ByteTrack/BoT-SORT track_buffer, body_persistence,
+# max_visual_coast, face_persistence) are read as "frames at this speed": entrance camera 101's
+# measured processing rate when exits were validated on real snapshots (2026-12). They are converted to
+# seconds once and back to frames at each camera's measured rate, so a faster or slower camera keeps
+# people in memory for the same time instead of forgetting them sooner (new tracker IDs at the door,
+# exits then matched by clothing instead of by track).
+TRACK_MEMORY_REFERENCE_FPS = 19.0
+
+
+class TrackMemoryScaler:
+    """Keeps track memory constant in seconds by rescaling frame counts to the measured frame rate.
+
+    Fed the interval between processed frames while someone is tracked (idle-throttled gaps and stalls
+    are ignored). Every `apply_interval_s` it re-derives the scale (measured fps / reference fps) and
+    applies it only when it moved by at least `min_change`, so frame counts do not jitter.
+    Until the first measurement the scale is 1.0: identical to the configured frames.
+    """
+
+    MIN_FRAMES = {"face": 2, "body": 4, "coast": 2, "primary": 10}
+
+    def __init__(
+        self,
+        face_persistence: int,
+        body_persistence: int,
+        max_visual_coast: int,
+        reference_fps: float = TRACK_MEMORY_REFERENCE_FPS,
+        apply_interval_s: float = 5.0,
+        min_change: float = 0.10,
+        fps_bounds: Tuple[float, float] = (3.0, 60.0),
+        ema_alpha: float = 0.05,
+    ):
+        self.base = {"face": int(face_persistence), "body": int(body_persistence), "coast": int(max_visual_coast)}
+        self.reference_fps = float(reference_fps)
+        self.apply_interval_s = float(apply_interval_s)
+        self.min_change = float(min_change)
+        self.fps_bounds = fps_bounds
+        self.ema_alpha = float(ema_alpha)
+        self.scale = 1.0
+        self._dt_ema: Optional[float] = None
+        self._last_check = 0.0
+        self._primary_done: Set[int] = set()  # id() of Ultralytics trackers already set at this scale
+
+    def observe_frame_interval(self, dt: float) -> None:
+        """Seconds between two consecutive processed frames while the scene is active."""
+        if not (1.0 / (2.0 * self.fps_bounds[1]) <= dt <= 1.0):
+            return  # sub-60fps noise or a stall/idle gap: not the tracking rate
+        self._dt_ema = dt if self._dt_ema is None else self._dt_ema + self.ema_alpha * (dt - self._dt_ema)
+
+    def measured_fps(self) -> Optional[float]:
+        if not self._dt_ema:
+            return None
+        lo, hi = self.fps_bounds
+        return min(hi, max(lo, 1.0 / self._dt_ema))
+
+    def frames(self, key: str, base: Optional[int] = None) -> int:
+        b = self.base[key] if base is None else int(base)
+        return max(self.MIN_FRAMES[key], int(round(b * self.scale)))
+
+    def seconds(self, key: str, base: Optional[int] = None) -> float:
+        b = self.base[key] if base is None else int(base)
+        return b / self.reference_fps
+
+    def maybe_rescale(self, now: float) -> bool:
+        """Returns True when the scale changed (callers then re-apply the local settings)."""
+        if now - self._last_check < self.apply_interval_s:
+            return False
+        self._last_check = now
+        fps = self.measured_fps()
+        if fps is None:
+            return False
+        new_scale = fps / self.reference_fps
+        if abs(new_scale / self.scale - 1.0) < self.min_change:
+            return False
+        self.scale = new_scale
+        self._primary_done.clear()
+        return True
+
+    def apply_local(self, local_tracker: Any, smoother: Any) -> None:
+        body = self.frames("body")
+        if local_tracker is not None:
+            local_tracker.max_disappeared = body
+        if smoother is not None:
+            smoother.face_persistence = self.frames("face")
+            smoother.body_persistence = body
+            smoother.max_visual_coast = self.frames("coast")
+
+    def apply_primary(self, trackers: Any) -> None:
+        """Sets ByteTrack/BoT-SORT max_frames_lost from each tracker's own track_buffer. Cheap per frame:
+        a tracker is only touched once per scale (and again if Ultralytics recreates it)."""
+        for trk in trackers or ():
+            if id(trk) in self._primary_done:
+                continue
+            base = getattr(getattr(trk, "args", None), "track_buffer", None)
+            if base is None:
+                base = getattr(trk, "max_frames_lost", None)
+            if base is None:
+                continue
+            trk.max_frames_lost = self.frames("primary", base)
+            self._primary_done.add(id(trk))
+
+    def describe(self, primary_base: Optional[int] = None) -> str:
+        parts = []
+        if primary_base:
+            parts.append(f"track buffer {self.frames('primary', primary_base)}f/{self.seconds('primary', primary_base):.1f}s")
+        parts += [f"body {self.frames('body')}f/{self.seconds('body'):.2f}s",
+                  f"coast {self.frames('coast')}f/{self.seconds('coast'):.2f}s",
+                  f"face {self.frames('face')}f/{self.seconds('face'):.2f}s"]
+        return ", ".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -1781,22 +2111,35 @@ class VisitorZoneTracker:
             # because the customer is still inside browsing other zones or camera views!
             self._sync_session(session, now_ts, is_departure=False)
 
-    def record_visitor_exit(self, track_id: int, now_ts: float, exit_image: Optional[np.ndarray] = None) -> None:
-        """Triggered when a visitor physically walks out through the entrance door in reverse."""
+    def forget_track(self, track_id: int) -> None:
+        """Drops the tracker_id -> visitor link once the track is gone for good. Tracker numbers are reused
+        after a tracker reset, and a kept link sent a stranger's exit as that visitor's (VIS-2026-1075)."""
+        self.track_to_pid.pop(track_id, None)
+        self.last_sync_times.pop(str(track_id), None)
+
+    def record_visitor_exit(
+        self,
+        track_id: int,
+        now_ts: float,
+        exit_image: Optional[np.ndarray] = None,
+        same_track_as_entry: Optional[bool] = None,
+    ) -> None:
+        """Triggered when a visitor physically walks out through the entrance door in reverse.
+
+        `same_track_as_entry`: this track is the unbroken one that crossed in. The backend only treats a
+        matching tracker number as proof of identity when this is not False.
+        """
         tid_str = str(track_id)
         session = self.sessions.get(tid_str)
 
         # Extract exit image crop & face embedding if available
-        exit_b64 = None
+        exit_b64: Optional[PendingJpeg] = None  # JPEG-encoded later by the sync worker
         exit_face_emb = None
         if exit_image is not None and exit_image.size > 0:
             try:
-                ret_e, buf_e = cv2.imencode('.jpg', exit_image, [cv2.IMWRITE_JPEG_QUALITY, 95])
-                if ret_e:
-                    import base64
-                    exit_b64 = base64.b64encode(buf_e).decode('utf-8')
+                exit_b64 = PendingJpeg(exit_image, quality=95)
             except Exception as img_err:
-                print(f"[!] Exit snapshot encode error: {img_err}")
+                print(f"[!] Exit snapshot capture error: {img_err}")
             try:
                 if hasattr(self, "identity_manager") and self.identity_manager and getattr(self.identity_manager, "embedder", None):
                     c_face, c_lms, raw_lms = self.identity_manager.embedder.detect_and_crop_face(exit_image)
@@ -1883,6 +2226,9 @@ class VisitorZoneTracker:
             self.last_sync_times.pop(str(session.get("track_id", tid_str)), None)
             if exit_b64:
                 session["exit_image_base64"] = exit_b64
+            if same_track_as_entry is not None:
+                # A session borrowed from another track by face match is not this track's own entry.
+                session["same_track_as_entry"] = bool(same_track_as_entry) and not matched_cand_tid
             self._sync_session(session, now_ts, is_departure=True)
         else:
             pid = None
@@ -1917,6 +2263,8 @@ class VisitorZoneTracker:
                     exit_payload["exit_image_base64"] = exit_b64
                 if contradicted_pid:
                     exit_payload["exclude_person_id"] = str(contradicted_pid)
+                if same_track_as_entry is not None:
+                    exit_payload["same_track_as_entry"] = bool(same_track_as_entry)
                 self.sync_client.send_visitor_zone_update(exit_payload)
 
     def _sync_session(self, session: dict, now_ts: float, is_departure: bool = False) -> None:
@@ -1962,6 +2310,8 @@ class VisitorZoneTracker:
             payload["face_image_base64"] = session.pop("face_image_base64")
         if "exit_image_base64" in session:
             payload["exit_image_base64"] = session.pop("exit_image_base64")
+        if is_departure and "same_track_as_entry" in session:
+            payload["same_track_as_entry"] = session.pop("same_track_as_entry")
         self.sync_client.send_visitor_zone_update(payload)
 
 
@@ -2002,25 +2352,16 @@ class ZoneManager:
         self.api_url = str(api_url).rstrip("/")
         self.is_entrance = is_entrance
         self.is_exit = is_exit
-        self.exit_zone: List[int] = (
-            [int(v) for v in exit_zone_cfg]
-            if (isinstance(exit_zone_cfg, (list, tuple)) and len(exit_zone_cfg) == 4)
-            else [0, 0, 0, 0]
-        )
+        # Shapes are kept in frame pixels here; camera_config.json holds them as 0..1 fractions
+        # (legacy pixel configs still load). See app/core/zone_coords.py.
+        self.exit_zone: List[int] = box_to_pixels(exit_zone_cfg, self.frame_w, self.frame_h)
         self.exit_zone_flash_timer: int = 0
 
         # Load entry line if explicitly saved by user, or initialize default entry line ONLY for entrance cameras
         self.entry_line = None
-        if entry_line_cfg and isinstance(entry_line_cfg, dict) and "p1" in entry_line_cfg and "p2" in entry_line_cfg and entry_line_cfg.get("enabled", True):
-            p1 = entry_line_cfg["p1"]
-            p2 = entry_line_cfg["p2"]
-            if len(p1) == 2 and len(p2) == 2:
-                self.entry_line = {
-                    "enabled": True,
-                    "p1": [int(p1[0]), int(p1[1])],
-                    "p2": [int(p2[0]), int(p2[1])],
-                    "direction": entry_line_cfg.get("direction", direction),
-                }
+        parsed_line = self._parse_entry_line(entry_line_cfg, default_direction=direction)
+        if parsed_line and parsed_line["enabled"]:
+            self.entry_line = parsed_line
 
         # ONLY synthesize a default entry line if this camera is a designated Store Entrance Camera
         if self.entry_line is None and self.is_entrance:
@@ -2035,16 +2376,7 @@ class ZoneManager:
             }
 
         # Load sections only if explicitly saved by user previously
-        self.sections: List[dict] = []
-        if sections_cfg and isinstance(sections_cfg, list):
-            for s in sections_cfg:
-                if isinstance(s, dict):
-                    self.sections.append({
-                        "id": str(s.get("id", "section")),
-                        "name": str(s.get("name", "Section")),
-                        "color": tuple(s.get("color", [0, 215, 255])),
-                        "box": [int(s["box"][0]), int(s["box"][1]), int(s["box"][2]), int(s["box"][3])] if ("box" in s and len(s["box"]) == 4) else [0, 0, 0, 0],
-                    })
+        self.sections: List[dict] = self._parse_sections(sections_cfg)
 
         # Multi-Zone Counters
         self.attendance_total = 0
@@ -2077,6 +2409,7 @@ class ZoneManager:
         self.is_mouse_down = False
         self.mouse_start = (0, 0)
         self.mouse_current = (0, 0)
+        self._edit_op: Optional[tuple] = None  # (mode, kind, target_id, handle, orig_box, start_xy)
         self.status_msg = "CLICK & DRAG TO DRAW ENTRY LINE OR SELECT A DEPARTMENT TOOL ABOVE"
         self.status_timer = 250
         self.dept_tracker: Optional[Any] = None
@@ -2084,30 +2417,134 @@ class ZoneManager:
 
         # Dynamic Toolbar button layout (computes dynamic department buttons)
         self.btn_sections: List[Tuple[int, int, int, int, dict]] = []
+        self.btn_edit: Tuple[int, int, int, int] = (0, 0, 0, 0)
+        self.btn_clear_one: Tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._close_targets: List[Tuple[str, str, Tuple[int, int, int, int]]] = []
         resolved_cfg = get_resource_path(self.config_path)
         self._last_config_mtime = os.path.getmtime(resolved_cfg) if os.path.exists(resolved_cfg) else 0.0
         self._compute_toolbar_layout()
 
     def _compute_toolbar_layout(self):
-        """Dynamically computes top toolbar button boundaries for entry line and all configured departments."""
-        self.btn_line = (10, 8, 135, 46)
-        curr_x = 143
-        self.btn_sections = []
-        for i, s in enumerate(self.sections):
-            short_name = s["name"].split()[0][:8]
-            btn_w = max(80, min(120, len(short_name) * 9 + 44))
-            x1 = curr_x
-            x2 = curr_x + btn_w
-            self.btn_sections.append((x1, 8, x2, 46, s))
-            curr_x = x2 + 8
+        """Dynamically computes top toolbar button boundaries, wrapping to a second row if needed."""
+        max_w = max(320, int(getattr(self, "frame_w", 1280) or 1280))
+        pad_x = 10
+        btn_h = 34
+        btn_gap = 8
+        row_gap = 6
+        curr_x = pad_x
+        curr_y = 8
 
-        self.btn_exit = (curr_x, 8, curr_x + 95, 46)
-        curr_x += 103
-        self.btn_flip = (curr_x, 8, curr_x + 115, 46)
-        curr_x += 123
-        self.btn_reset = (curr_x, 8, curr_x + 95, 46)
-        curr_x += 103
-        self.btn_clear = (curr_x, 8, curr_x + 85, 46)
+        def place(btn_w: int) -> Tuple[int, int, int, int]:
+            nonlocal curr_x, curr_y
+            if curr_x + btn_w > max_w - pad_x and curr_x > pad_x:
+                curr_x = pad_x
+                curr_y += btn_h + row_gap
+            box = (curr_x, curr_y, curr_x + btn_w, curr_y + btn_h)
+            curr_x += btn_w + btn_gap
+            return box
+
+        self.btn_line = place(120)
+        self.btn_sections = []
+        for s in self.sections:
+            short_name = s["name"].split()[0][:8]
+            btn_w = max(84, min(124, len(short_name) * 9 + 46))
+            bx1, by1, bx2, by2 = place(btn_w)
+            self.btn_sections.append((bx1, by1, bx2, by2, s))
+
+        self.btn_exit = place(95)
+        self.btn_edit = place(126)
+        self.btn_clear_one = place(92)
+        self.btn_flip = place(120)
+        self.btn_reset = place(95)
+        self.toolbar_h = curr_y + btn_h + 8
+
+    # --- camera_config.json <-> in-memory shapes -------------------------------------------------
+    # Config stores 0..1 fractions of the frame; in memory everything is frame pixels.
+
+    def _parse_entry_line(self, cfg: Any, default_direction: str = "forward") -> Optional[dict]:
+        """A config `entry_line` (fractions or legacy pixels) -> pixel dict, or None if unusable."""
+        if not isinstance(cfg, dict):
+            return None
+        p1, p2 = cfg.get("p1"), cfg.get("p2")
+        if not (isinstance(p1, (list, tuple)) and isinstance(p2, (list, tuple)) and len(p1) == 2 and len(p2) == 2):
+            return None
+        try:
+            px1, px2 = line_to_pixels(p1, p2, self.frame_w, self.frame_h)
+        except (TypeError, ValueError):
+            return None
+        line = {
+            "enabled": bool(cfg.get("enabled", True)),
+            "p1": px1,
+            "p2": px2,
+            "direction": str(cfg.get("direction", default_direction)),
+        }
+        if cfg.get("is_default"):
+            line["is_default"] = True
+        return line
+
+    @staticmethod
+    def _poly_from_box(box: List[int]) -> List[List[int]]:
+        x1, y1, x2, y2 = box
+        return [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+
+    @staticmethod
+    def _box_from_poly(poly: List[List[int]]) -> List[int]:
+        xs = [p[0] for p in poly]
+        ys = [p[1] for p in poly]
+        return [min(xs), min(ys), max(xs), max(ys)]
+
+    def _parse_poly(self, poly_cfg: Any, fallback_box: List[int]) -> List[List[int]]:
+        if isinstance(poly_cfg, (list, tuple)) and len(poly_cfg) == 4:
+            try:
+                flat = [float(c) for pt in poly_cfg for c in pt]
+                if len(flat) == 8:
+                    norm = is_normalized(flat)
+                    return [point_to_pixels(pt, self.frame_w, self.frame_h, norm) for pt in poly_cfg]
+            except (TypeError, ValueError):
+                pass
+        return self._poly_from_box(fallback_box)
+
+    def _parse_sections(self, sections_cfg: Any) -> List[dict]:
+        sections: List[dict] = []
+        if not isinstance(sections_cfg, list):
+            return sections
+        for s in sections_cfg:
+            if isinstance(s, dict):
+                box = box_to_pixels(s.get("box"), self.frame_w, self.frame_h)
+                poly = self._parse_poly(s.get("poly"), box)
+                if any(c for pt in poly for c in pt):
+                    box = self._box_from_poly(poly)
+                sections.append({
+                    "id": str(s.get("id", "section")),
+                    "name": str(s.get("name", "Section")),
+                    "color": tuple(s.get("color", [0, 215, 255])),
+                    "box": box,
+                    "poly": poly,
+                })
+        return sections
+
+    def _entry_line_for_config(self) -> Optional[dict]:
+        if not self.entry_line:
+            return None
+        out = dict(self.entry_line)
+        out["p1"] = point_to_normalized(self.entry_line["p1"], self.frame_w, self.frame_h)
+        out["p2"] = point_to_normalized(self.entry_line["p2"], self.frame_w, self.frame_h)
+        return out
+
+    def _section_for_config(self, s: dict) -> dict:
+        poly = s.get("poly") or self._poly_from_box(s["box"])
+        has_poly = any(c for pt in poly for c in pt)
+        out = {
+            "id": s["id"],
+            "name": s["name"],
+            "color": list(s["color"]),
+            "box": box_to_normalized(s["box"], self.frame_w, self.frame_h),
+        }
+        if has_poly:
+            out["poly"] = [point_to_normalized(pt, self.frame_w, self.frame_h) for pt in poly]
+        else:
+            out["poly"] = [[0, 0], [0, 0], [0, 0], [0, 0]]
+        return out
 
     def find_section_for_box(self, box: Tuple[float, float, float, float]) -> Optional[Tuple[str, str]]:
         """
@@ -2129,20 +2566,28 @@ class ZoneManager:
             if (bx2 - bx1) <= 15 or (by2 - by1) <= 15:
                 continue
 
-            # Ground-plane contact: feet coordinates inside department boundaries
-            feet_inside = (bx1 <= feet_x <= bx2) and (by1 <= feet_y <= by2)
+            poly = s.get("poly") or self._poly_from_box(s["box"])
+            pts = np.array(poly, dtype=np.int32)
 
-            # Torso center inside department boundaries
-            center_inside = (bx1 <= cx <= bx2) and (by1 <= cy <= by2)
+            # Fast bounding-box reject before polygon check
+            if x2 < bx1 or x1 > bx2 or y2 < by1 or y1 > by2:
+                continue
 
-            # Lower-body base check (bottom 30% of bounding box)
+            # Ground-plane contact, torso center, and lower-body checks inside polygon
+            feet_inside = cv2.pointPolygonTest(pts, (float(feet_x), float(feet_y)), False) >= 0
+            center_inside = cv2.pointPolygonTest(pts, (float(cx), float(cy)), False) >= 0
             lower_body_y = y2 - 0.30 * (y2 - y1)
-            lower_inside = (bx1 <= feet_x <= bx2) and (by1 <= lower_body_y <= by2)
+            lower_inside = cv2.pointPolygonTest(pts, (float(feet_x), float(lower_body_y)), False) >= 0
 
-            # Compute intersection overlap ratio
-            inter_w = max(0.0, min(x2, bx2) - max(x1, bx1))
-            inter_h = max(0.0, min(y2, by2) - max(y1, by1))
-            overlap_ratio = (inter_w * inter_h) / person_area
+            # Sample a 3x3 grid inside person box to estimate polygon overlap ratio
+            overlap_hits = 0
+            for gx in (0.25, 0.5, 0.75):
+                px = float(x1 + (x2 - x1) * gx)
+                for gy in (0.25, 0.5, 0.75):
+                    py = float(y1 + (y2 - y1) * gy)
+                    if cv2.pointPolygonTest(pts, (px, py), False) >= 0:
+                        overlap_hits += 1
+            overlap_ratio = overlap_hits / 9.0
 
             if feet_inside or center_inside or lower_inside or overlap_ratio >= 0.20:
                 score = 1.0 if feet_inside else (0.9 if center_inside else (0.8 if lower_inside else overlap_ratio))
@@ -2182,12 +2627,19 @@ class ZoneManager:
             bx1, by1, bx2, by2 = s["box"]
             if (bx2 - bx1) <= 15 or (by2 - by1) <= 15:
                 continue
-            if bx1 <= px <= bx2 and by1 <= py <= by2:
+            poly = s.get("poly") or self._poly_from_box(s["box"])
+            pts = np.array(poly, dtype=np.int32)
+            if cv2.pointPolygonTest(pts, (float(px), float(py)), False) >= 0:
                 return s["id"], s["name"]
         return None
 
     def check_and_reload_config(self) -> bool:
-        """Dynamically reloads departments and entry line if camera_config.json was modified."""
+        """Reloads departments, entry line, exit zone and camera role when camera_config.json changes.
+
+        Returns True if any drawn shape changed. The file's mtime is only recorded after a successful
+        parse, so a version caught mid-write (or briefly invalid) is retried on the next check instead
+        of being skipped for good.
+        """
         try:
             resolved = get_resource_path(self.config_path)
             if not os.path.exists(resolved):
@@ -2195,85 +2647,86 @@ class ZoneManager:
             mtime = os.path.getmtime(resolved)
             if mtime <= self._last_config_mtime:
                 return False
-            self._last_config_mtime = mtime
-
             with open(resolved, "r", encoding="utf-8") as f:
                 data = json.load(f)
+        except (OSError, ValueError):
+            return False
+        self._last_config_mtime = mtime
+        try:
+            return self._apply_config(data)
+        except Exception as e:
+            print(f"[!] Warning: could not apply {self.config_path}: {e}")
+            return False
 
-            # Dynamic SLA Cutoff Reload from camera_config.json (camera-specific or global)
-            cams = data.get("cameras", {})
-            cam_data = cams.get(self.camera_channel, {}) if isinstance(cams, dict) else {}
-            new_cutoff = None
-            if isinstance(cam_data, dict) and "waiting_cutoff_seconds" in cam_data and cam_data["waiting_cutoff_seconds"]:
-                new_cutoff = float(cam_data["waiting_cutoff_seconds"])
-            elif "waiting_cutoff_seconds" in data and data["waiting_cutoff_seconds"]:
-                new_cutoff = float(data["waiting_cutoff_seconds"])
+    def _apply_config(self, data: dict) -> bool:
+        cams = data.get("cameras", {}) if isinstance(data, dict) else {}
+        cam_data = cams.get(self.camera_channel, {}) if isinstance(cams, dict) else {}
+        if not isinstance(cam_data, dict):
+            cam_data = {}
 
-            if new_cutoff is not None and new_cutoff > 0 and hasattr(self, "visitor_tracker") and self.visitor_tracker:
-                if getattr(self.visitor_tracker, "waiting_cutoff_seconds", 900.0) != new_cutoff:
-                    self.visitor_tracker.waiting_cutoff_seconds = new_cutoff
-                    print(f"[*] Dynamically reloaded SLA Cutoff limit: {new_cutoff/60:.1f} mins ({int(new_cutoff)}s) from {self.config_path}")
+        # Dynamic SLA Cutoff Reload from camera_config.json (camera-specific or global)
+        new_cutoff = None
+        if cam_data.get("waiting_cutoff_seconds"):
+            new_cutoff = float(cam_data["waiting_cutoff_seconds"])
+        elif data.get("waiting_cutoff_seconds"):
+            new_cutoff = float(data["waiting_cutoff_seconds"])
+        if new_cutoff is not None and new_cutoff > 0 and getattr(self, "visitor_tracker", None):
+            if getattr(self.visitor_tracker, "waiting_cutoff_seconds", 900.0) != new_cutoff:
+                self.visitor_tracker.waiting_cutoff_seconds = new_cutoff
+                print(f"[*] Dynamically reloaded SLA Cutoff limit: {new_cutoff/60:.1f} mins ({int(new_cutoff)}s) from {self.config_path}")
 
-            cams = data.get("cameras", {})
-            cam_data = cams.get(self.camera_channel, {})
-            if isinstance(cam_data, dict) and "is_exit" in cam_data:
-                new_is_exit = bool(cam_data.get("is_exit", False))
-                if new_is_exit != self.is_exit:
-                    self.is_exit = new_is_exit
-                    print(f"[*] Dynamically reloaded camera role: is_exit={self.is_exit} from {self.config_path}")
-            if isinstance(cam_data, dict) and "exit_zone" in cam_data:
-                ez = cam_data.get("exit_zone")
-                new_ez = [int(v) for v in ez] if (isinstance(ez, (list, tuple)) and len(ez) == 4) else [0, 0, 0, 0]
-                if new_ez != self.exit_zone:
-                    self.exit_zone = new_ez
-                    print(f"[*] Dynamically reloaded employee exit zone: {self.exit_zone} from {self.config_path}")
-            sections_cfg = cam_data.get("sections")
-            if sections_cfg is not None and isinstance(sections_cfg, list):
-                new_sections = []
-                for s in sections_cfg:
-                    if isinstance(s, dict):
-                        sid = str(s.get("id", "section"))
-                        s_box = [int(s["box"][0]), int(s["box"][1]), int(s["box"][2]), int(s["box"][3])] if ("box" in s and len(s["box"]) == 4) else [0, 0, 0, 0]
-                        new_sections.append({
-                            "id": sid,
-                            "name": str(s.get("name", "Section")),
-                            "color": tuple(s.get("color", [0, 215, 255])),
-                            "box": s_box,
-                        })
-                old_state = [(s["id"], s.get("box", [0, 0, 0, 0])) for s in self.sections]
-                new_state = [(s["id"], s.get("box", [0, 0, 0, 0])) for s in new_sections]
-                if old_state != new_state:
-                    self.sections = new_sections
-                    for s in self.sections:
-                        self.section_totals.setdefault(s["id"], 0)
-                        self.live_occupancy.setdefault(s["id"], 0)
-                        self.section_flash_timers.setdefault(s["id"], 0)
-                    self._compute_toolbar_layout()
-                    self.status_msg = f"[+] Departments synced with Dashboard ({len(self.sections)} active)"
-                    self.status_timer = 140
-                    print(f"[*] Dynamically reloaded {len(self.sections)} departments from {self.config_path}")
-                    return True
+        if "is_exit" in cam_data:
+            new_is_exit = bool(cam_data.get("is_exit", False))
+            if new_is_exit != self.is_exit:
+                self.is_exit = new_is_exit
+                print(f"[*] Dynamically reloaded camera role: is_exit={self.is_exit} from {self.config_path}")
 
-            # Dynamic Entry Line Reload
-            entry_line_cfg = cam_data.get("entry_line")
-            if entry_line_cfg is not None and isinstance(entry_line_cfg, dict):
-                p1 = entry_line_cfg.get("p1")
-                p2 = entry_line_cfg.get("p2")
-                if p1 and p2 and len(p1) == 2 and len(p2) == 2:
-                    new_entry_line = {
-                        "enabled": bool(entry_line_cfg.get("enabled", True)),
-                        "p1": [int(p1[0]), int(p1[1])],
-                        "p2": [int(p2[0]), int(p2[1])],
-                        "direction": str(entry_line_cfg.get("direction", "forward")),
-                    }
-                    if self.entry_line != new_entry_line:
-                        self.entry_line = new_entry_line
-                        self.status_msg = "[+] Entry line dynamically updated from Settings"
-                        self.status_timer = 120
-                        print(f"[*] Dynamically reloaded entry line from {self.config_path}")
-                        return True
-        except Exception:
-            pass
+        changes: List[str] = []
+
+        if "exit_zone" in cam_data:
+            new_ez = box_to_pixels(cam_data.get("exit_zone"), self.frame_w, self.frame_h)
+            if new_ez != self.exit_zone:
+                self.exit_zone = new_ez
+                changes.append("exit zone")
+                print(f"[*] Dynamically reloaded employee exit zone: {self.exit_zone} from {self.config_path}")
+
+        # Departments: compare everything that is drawn or shown, so a rename or recolour also lands.
+        sections_cfg = cam_data.get("sections")
+        if isinstance(sections_cfg, list):
+            new_sections = self._parse_sections(sections_cfg)
+            def _sig(secs):
+                return [(s["id"], s["name"], tuple(s["color"]), list(s["box"]), [list(p) for p in s.get("poly", [])]) for s in secs]
+            if _sig(new_sections) != _sig(self.sections):
+                self.sections = new_sections
+                for s in self.sections:
+                    self.section_totals.setdefault(s["id"], 0)
+                    self.live_occupancy.setdefault(s["id"], 0)
+                    self.section_flash_timers.setdefault(s["id"], 0)
+                    self.section_occupants.setdefault(s["id"], [])
+                self._compute_toolbar_layout()
+                changes.append(f"{len(self.sections)} departments")
+                print(f"[*] Dynamically reloaded {len(self.sections)} departments from {self.config_path}")
+
+        # Entry line. Checked independently of departments: a save that changes both must apply both.
+        if "entry_line" in cam_data:
+            line_cfg = cam_data.get("entry_line")
+            new_line = self._parse_entry_line(line_cfg)
+            if new_line is None:
+                # Removed in Settings. A built-in default line on an entrance camera is kept, since
+                # the config never held it in the first place.
+                if line_cfg is None and self.entry_line and not self.entry_line.get("is_default"):
+                    self.entry_line = None
+                    changes.append("entry line removed")
+                    print(f"[*] Entry line removed via {self.config_path}")
+            elif new_line != self.entry_line:
+                self.entry_line = new_line
+                changes.append("entry line")
+                print(f"[*] Dynamically reloaded entry line from {self.config_path}")
+
+        if changes:
+            self.status_msg = "[+] Synced from Settings: " + ", ".join(changes)
+            self.status_timer = 140
+            return True
         return False
 
     def reset_counts(self):
@@ -2385,47 +2838,26 @@ class ZoneManager:
         arrow_color = (0, 255, 128) if is_flashing else (0, 215, 255)
         bg_outline = (15, 23, 42)
 
-        # 1. Chevrons / arrows along the line (28%, 50%, and 72% of segment length)
-        fractions = [0.28, 0.50, 0.72] if length > 140 else [0.50]
-        arrow_len = 34 if length > 140 else 24
+        # Draw crisp, anti-aliased directional arrows at 24% and 76% (leaving center clear for the pill badge)
+        fractions = [0.24, 0.76] if length > 160 else [0.25]
+        arrow_len = 28 if length > 160 else 20
 
         for frac in fractions:
             mx = int(p1[0] + dx * frac)
             my = int(p1[1] + dy * frac)
 
             if direction == "both":
-                # Double-headed arrow (bidirectional)
                 p_fwd = (int(mx + ux * arrow_len), int(my + uy * arrow_len))
                 p_bwd = (int(mx - ux * arrow_len), int(my - uy * arrow_len))
-                cv2.arrowedLine(frame, (mx, my), p_fwd, bg_outline, 5, tipLength=0.36)
-                cv2.arrowedLine(frame, (mx, my), p_bwd, bg_outline, 5, tipLength=0.36)
-                cv2.arrowedLine(frame, (mx, my), p_fwd, arrow_color, 2, tipLength=0.36)
-                cv2.arrowedLine(frame, (mx, my), p_bwd, arrow_color, 2, tipLength=0.36)
+                cv2.arrowedLine(frame, (mx, my), p_fwd, bg_outline, 5, cv2.LINE_AA, tipLength=0.38)
+                cv2.arrowedLine(frame, (mx, my), p_bwd, bg_outline, 5, cv2.LINE_AA, tipLength=0.38)
+                cv2.arrowedLine(frame, (mx, my), p_fwd, arrow_color, 2, cv2.LINE_AA, tipLength=0.38)
+                cv2.arrowedLine(frame, (mx, my), p_bwd, arrow_color, 2, cv2.LINE_AA, tipLength=0.38)
             else:
                 start_pt = (int(mx - ux * 4), int(my - uy * 4))
                 end_pt = (int(mx + ux * arrow_len), int(my + uy * arrow_len))
-                # High-contrast outline for any floor color (carpet, marble, tiles)
-                cv2.arrowedLine(frame, start_pt, end_pt, bg_outline, 5, tipLength=0.38)
-                cv2.arrowedLine(frame, start_pt, end_pt, arrow_color, 2, tipLength=0.38)
-
-        # 2. Prominent Direction Badge at Center Arrow Tip
-        center_mx = int((p1[0] + p2[0]) / 2)
-        center_my = int((p1[1] + p2[1]) / 2)
-
-        if direction == "both":
-            badge_text = "◄ BIDIRECTIONAL ENTRY ►"
-            bx = max(10, min(frame.shape[1] - 220, center_mx - 90))
-            by = max(60, min(frame.shape[0] - 30, center_my - 18))
-        else:
-            dir_tag = "ENTRY DIRECTION" if not is_flashing else "ENTRY DETECTED!"
-            badge_text = f"➔ {dir_tag}"
-            bx = max(10, min(frame.shape[1] - 180, int(center_mx + ux * (arrow_len + 16)) - 50))
-            by = max(60, min(frame.shape[0] - 30, int(center_my + uy * (arrow_len + 16)) - 10))
-
-        (tw, th), _ = cv2.getTextSize(badge_text, cv2.FONT_HERSHEY_SIMPLEX, 0.44, 1)
-        cv2.rectangle(frame, (bx - 6, by - 4), (bx + tw + 6, by + th + 6), bg_outline, -1)
-        cv2.rectangle(frame, (bx - 6, by - 4), (bx + tw + 6, by + th + 6), arrow_color, 1)
-        cv2.putText(frame, badge_text, (bx, by + th), cv2.FONT_HERSHEY_SIMPLEX, 0.44, arrow_color, 1, cv2.LINE_AA)
+                cv2.arrowedLine(frame, start_pt, end_pt, bg_outline, 5, cv2.LINE_AA, tipLength=0.40)
+                cv2.arrowedLine(frame, start_pt, end_pt, arrow_color, 2, cv2.LINE_AA, tipLength=0.40)
 
     @staticmethod
     def _cross_product(A, B, C):
@@ -2588,38 +3020,191 @@ class ZoneManager:
 
         return new_attendance_crossings, new_section_entries, new_exit_crossings
 
+    @staticmethod
+    def _hit_btn(box: Tuple[int, int, int, int], x: int, y: int) -> bool:
+        return box[0] <= x <= box[2] and box[1] <= y <= box[3]
+
+    @staticmethod
+    def _box_handles(box: List[int]) -> List[Tuple[str, int, int]]:
+        x1, y1, x2, y2 = box
+        mx, my = (x1 + x2) // 2, (y1 + y2) // 2
+        return [
+            ("nw", x1, y1), ("n", mx, y1), ("ne", x2, y1),
+            ("w", x1, my),                 ("e", x2, my),
+            ("sw", x1, y2), ("s", mx, y2), ("se", x2, y2),
+        ]
+
+    def toggle_edit_mode(self):
+        self._edit_op = None
+        if self.active_tool == "edit_boxes":
+            self.active_tool = "entry_line"
+            self.status_msg = "Exited Move/Resize mode -> [1. DRAW ENTRY LINE]"
+            self.status_timer = 150
+            print("[*] Move/Resize mode: OFF")
+        else:
+            self.active_tool = "edit_boxes"
+            self.show_boxes = True
+            self.status_msg = "[M] MOVE/RESIZE MODE: Drag inside a box to move, or drag corner/edge handles to resize"
+            self.status_timer = 220
+            print("[*] Move/Resize mode: ON (drag inside box to move, handles to resize)")
+
+    def _pick_edit_target(self, x: int, y: int) -> Optional[tuple]:
+        """Finds a corner handle (within 12px) or zone interior to move/reshape."""
+        sec_targets: List[Tuple[str, List[List[int]]]] = []
+        for s in reversed(self.sections):
+            bx1, by1, bx2, by2 = s["box"]
+            if (bx2 - bx1) > 15 and (by2 - by1) > 15:
+                poly = s.get("poly") or self._poly_from_box(s["box"])
+                sec_targets.append((s["id"], [list(pt) for pt in poly]))
+
+        # 1. Check 4 corner handles on department polygons first (allows perspective tilt)
+        for tid, poly in sec_targets:
+            for idx, (hx, hy) in enumerate(poly):
+                if abs(x - hx) <= 12 and abs(y - hy) <= 12:
+                    return ("corner", "section", tid, idx, poly, (x, y))
+
+        # 2. Check exit zone 8 handles
+        ex1, ey1, ex2, ey2 = self.exit_zone
+        if (ex2 - ex1) > 15 and (ey2 - ey1) > 15:
+            for hname, hx, hy in self._box_handles(self.exit_zone):
+                if abs(x - hx) <= 10 and abs(y - hy) <= 10:
+                    return ("resize", "exit_zone", "employee_exit", hname, list(self.exit_zone), (x, y))
+
+        # 3. Check interior of department polygon for move
+        for tid, poly in sec_targets:
+            pts = np.array(poly, dtype=np.int32)
+            if cv2.pointPolygonTest(pts, (float(x), float(y)), False) >= 0:
+                return ("move", "section", tid, "move", poly, (x, y))
+
+        # 4. Check interior of exit zone for move
+        if (ex2 - ex1) > 15 and (ey2 - ey1) > 15:
+            if ex1 <= x <= ex2 and ey1 <= y <= ey2:
+                return ("move", "exit_zone", "employee_exit", "move", list(self.exit_zone), (x, y))
+
+        return None
+
+    def _apply_edit_drag(self, x: int, y: int) -> Optional[List[int]]:
+        if not self._edit_op:
+            return None
+        mode, kind, tid, handle, orig, (sx, sy) = self._edit_op
+        dx = x - sx
+        dy = y - sy
+        fw = max(100, int(self.frame_w or 1280))
+        fh = max(100, int(self.frame_h or 720))
+
+        if kind == "section":
+            found_sec = next((s for s in self.sections if s["id"] == tid), None)
+            if not found_sec:
+                return None
+            if mode == "move":
+                xs = [p[0] for p in orig]
+                ys = [p[1] for p in orig]
+                dx_c = max(-min(xs), min(fw - max(xs), dx))
+                dy_c = max(-min(ys), min(fh - max(ys), dy))
+                new_poly = [[int(p[0] + dx_c), int(p[1] + dy_c)] for p in orig]
+            else:
+                new_poly = [list(p) for p in orig]
+                c_idx = int(handle)
+                nx = max(0, min(fw, int(orig[c_idx][0] + dx)))
+                ny = max(0, min(fh, int(orig[c_idx][1] + dy)))
+                new_poly[c_idx] = [nx, ny]
+            new_box = self._box_from_poly(new_poly)
+            found_sec["poly"] = new_poly
+            found_sec["box"] = new_box
+            return new_box
+
+        ox1, oy1, ox2, oy2 = orig
+        min_sz = 24
+        if mode == "move":
+            bw = ox2 - ox1
+            bh = oy2 - oy1
+            nx1 = max(0, min(fw - bw, ox1 + dx))
+            ny1 = max(0, min(fh - bh, oy1 + dy))
+            new_box = [int(nx1), int(ny1), int(nx1 + bw), int(ny1 + bh)]
+        else:
+            nx1, ny1, nx2, ny2 = ox1, oy1, ox2, oy2
+            if "w" in str(handle):
+                nx1 = max(0, min(nx2 - min_sz, ox1 + dx))
+            if "e" in str(handle):
+                nx2 = min(fw, max(nx1 + min_sz, ox2 + dx))
+            if "n" in str(handle):
+                ny1 = max(0, min(ny2 - min_sz, oy1 + dy))
+            if "s" in str(handle):
+                ny2 = min(fh, max(ny1 + min_sz, oy2 + dy))
+            new_box = [int(nx1), int(ny1), int(nx2), int(ny2)]
+
+        self.exit_zone = new_box
+        return new_box
+
     def handle_mouse(self, event, x, y, flags, param):
+        # OpenCV keeps reporting coordinates while a drag leaves the window; keep shapes inside the frame.
+        if self.frame_w and self.frame_h:
+            x = max(0, min(int(self.frame_w) - 1, int(x)))
+            y = max(0, min(int(self.frame_h) - 1, int(y)))
+        tb_h = getattr(self, "toolbar_h", 52)
         if event == cv2.EVENT_LBUTTONDOWN:
-            # Check Toolbar Button Clicks (Top Bar)
-            if 8 <= y <= 46:
-                if self.btn_line[0] <= x <= self.btn_line[2]:
+            # Check Toolbar Button Clicks (Top Bar, supports wrapped rows)
+            if y <= tb_h:
+                if self._hit_btn(self.btn_line, x, y):
+                    self._edit_op = None
                     self.active_tool = "entry_line"
                     self.status_msg = "Selected: [1. DRAW ENTRY LINE] - Click & Drag across entrance"
                     self.status_timer = 150
                     print("[*] Tool selected: [Entry Line]")
                     return
                 for i, (bx1, by1, bx2, by2, sec) in enumerate(self.btn_sections):
-                    if bx1 <= x <= bx2:
+                    if bx1 <= x <= bx2 and by1 <= y <= by2:
+                        self._edit_op = None
                         self.active_tool = sec["id"]
                         self.status_msg = f"Selected: [{i+2}. DRAW {sec['name'].upper()}] - Click & Drag box over area"
                         self.status_timer = 150
                         print(f"[*] Tool selected: [{sec['name']}]")
                         return
-                if self.btn_exit[0] <= x <= self.btn_exit[2]:
+                if self._hit_btn(self.btn_exit, x, y):
+                    self._edit_op = None
                     self.active_tool = "employee_exit"
                     self.status_msg = "Selected: [E. DRAW EMPLOYEE EXIT ZONE] - Click & Drag box (employees inside auto-checkout)"
                     self.status_timer = 150
                     print("[*] Tool selected: [Employee Exit Zone]")
                     return
-                if self.btn_flip[0] <= x <= self.btn_flip[2]:
+                if self._hit_btn(self.btn_edit, x, y):
+                    self.toggle_edit_mode()
+                    return
+                if self._hit_btn(self.btn_clear_one, x, y):
+                    self.toggle_clear_one_mode()
+                    return
+                if self._hit_btn(self.btn_flip, x, y):
                     self.flip_direction()
                     return
-                elif self.btn_reset[0] <= x <= self.btn_reset[2]:
+                elif self._hit_btn(self.btn_reset, x, y):
                     self.reset_counts()
                     return
-                elif self.btn_clear[0] <= x <= self.btn_clear[2]:
-                    self.clear_all()
+                return  # Click inside toolbar background doesn't start drawing
+
+            # Check on-screen [x] close buttons on any drawn element (works in any mode)
+            for kind, tid, cbox in getattr(self, "_close_targets", []):
+                if self._hit_btn(cbox, x, y):
+                    self.clear_single(kind, tid)
                     return
+
+            if self.active_tool == "clear_one":
+                if self._clear_at_point(x, y):
+                    return
+                self.status_msg = "Click inside a drawn box or on the entry line to clear it"
+                self.status_timer = 120
+                return
+
+            if self.active_tool == "edit_boxes":
+                picked = self._pick_edit_target(x, y)
+                if picked:
+                    self._edit_op = picked
+                    self.is_mouse_down = True
+                    self.mouse_start = (x, y)
+                    self.mouse_current = (x, y)
+                else:
+                    self.status_msg = "Click inside a drawn box to move, or drag its corner/edge handles to resize"
+                    self.status_timer = 120
+                return
 
             # Clicked on video area: start drawing with left mouse button
             self.is_mouse_down = True
@@ -2628,20 +3213,21 @@ class ZoneManager:
 
         elif event == cv2.EVENT_RBUTTONDOWN:
             # Right-click a department button on top bar to clear only that department's box
-            if 8 <= y <= 46:
+            if y <= tb_h:
                 for i, (bx1, by1, bx2, by2, sec) in enumerate(self.btn_sections):
-                    if bx1 <= x <= bx2:
+                    if bx1 <= x <= bx2 and by1 <= y <= by2:
                         sec_id = sec["id"]
                         found_sec = next((s for s in self.sections if s["id"] == sec_id), None)
                         if found_sec:
                             found_sec["box"] = [0, 0, 0, 0]
+                            found_sec["poly"] = [[0, 0], [0, 0], [0, 0], [0, 0]]
                         self.status_msg = f"[*] Cleared box for {sec['name']}"
                         self.status_timer = 150
                         print(f"[*] Cleared box for {sec['name']}")
                         self.save_to_config()
                         self._sync_box_to_backend(sec_id, [0, 0, 0, 0])
                         return
-                if self.btn_exit[0] <= x <= self.btn_exit[2]:
+                if self._hit_btn(self.btn_exit, x, y):
                     self.exit_zone = [0, 0, 0, 0]
                     self.status_msg = "[*] Cleared Employee Exit Zone"
                     self.status_timer = 150
@@ -2651,10 +3237,29 @@ class ZoneManager:
 
         elif event == cv2.EVENT_MOUSEMOVE and self.is_mouse_down:
             self.mouse_current = (x, y)
+            if self.active_tool == "edit_boxes" and self._edit_op:
+                self._apply_edit_drag(x, y)
 
         elif event == cv2.EVENT_LBUTTONUP and self.is_mouse_down:
             self.is_mouse_down = False
             self.mouse_current = (x, y)
+            if self.active_tool == "edit_boxes" and self._edit_op:
+                mode, kind, tid, _, _, _ = self._edit_op
+                new_box = self._apply_edit_drag(x, y)
+                self._edit_op = None
+                if new_box:
+                    self.save_to_config()
+                    if kind == "exit_zone":
+                        label = "Employee Exit Zone"
+                    else:
+                        found_sec = next((s for s in self.sections if s["id"] == tid), None)
+                        label = found_sec["name"] if found_sec else tid
+                        self._sync_box_to_backend(tid, new_box)
+                    action = "moved" if mode == "move" else "resized"
+                    self.status_msg = f"[+] {label} {action}: {new_box}"
+                    self.status_timer = 150
+                    print(f"[+] {label} {action} and saved: {new_box}")
+                return
             sx, sy = self.mouse_start
             ex, ey = x, y
 
@@ -2689,14 +3294,18 @@ class ZoneManager:
                     sec_name = found_sec["name"] if found_sec else sec_id.replace("_", " ").title()
                     color = found_sec["color"] if found_sec else (0, 215, 255)
 
+                    new_box = [int(x1), int(y1), int(x2), int(y2)]
+                    new_poly = self._poly_from_box(new_box)
                     if found_sec:
-                        found_sec["box"] = [int(x1), int(y1), int(x2), int(y2)]
+                        found_sec["box"] = new_box
+                        found_sec["poly"] = new_poly
                     else:
                         self.sections.append({
                             "id": sec_id,
                             "name": sec_name,
                             "color": color,
-                            "box": [int(x1), int(y1), int(x2), int(y2)],
+                            "box": new_box,
+                            "poly": new_poly,
                         })
                         self._compute_toolbar_layout()
 
@@ -2711,11 +3320,87 @@ class ZoneManager:
                     self.save_to_config()
                     self._sync_box_to_backend(sec_id, [int(x1), int(y1), int(x2), int(y2)])
 
+    def toggle_clear_one_mode(self):
+        self._edit_op = None
+        if self.active_tool == "clear_one":
+            self.active_tool = "entry_line"
+            self.status_msg = "Exited Clear mode -> [1. DRAW ENTRY LINE]"
+            self.status_timer = 150
+            print("[*] Clear mode: OFF")
+        else:
+            self.active_tool = "clear_one"
+            self.show_boxes = True
+            self.status_msg = "[X] CLEAR MODE: Click any drawn box or entry line to remove only that item"
+            self.status_timer = 220
+            print("[*] Clear mode: ON (click any drawn box or line to clear it)")
+
+    def clear_single(self, kind: str, tid: str) -> None:
+        if kind == "entry_line":
+            self.entry_line = None
+            self.status_msg = "[*] Cleared Entry Line"
+            self.status_timer = 150
+            print("[*] Cleared Entry Line")
+            self.save_to_config()
+        elif kind == "exit_zone":
+            self.exit_zone = [0, 0, 0, 0]
+            self.status_msg = "[*] Cleared Employee Exit Zone"
+            self.status_timer = 150
+            print("[*] Cleared Employee Exit Zone")
+            self.save_to_config()
+        elif kind == "section":
+            found_sec = next((s for s in self.sections if s["id"] == tid), None)
+            if found_sec:
+                found_sec["box"] = [0, 0, 0, 0]
+                found_sec["poly"] = [[0, 0], [0, 0], [0, 0], [0, 0]]
+                name = found_sec["name"]
+            else:
+                name = tid
+            self.status_msg = f"[*] Cleared box for {name}"
+            self.status_timer = 150
+            print(f"[*] Cleared box for {name}")
+            self.save_to_config()
+            self._sync_box_to_backend(tid, [0, 0, 0, 0])
+
+    @staticmethod
+    def _point_to_seg_dist(px: float, py: float, p1: Tuple[int, int], p2: Tuple[int, int]) -> float:
+        x1, y1 = p1
+        x2, y2 = p2
+        dx, dy = x2 - x1, y2 - y1
+        if dx == 0 and dy == 0:
+            return math.hypot(px - x1, py - y1)
+        t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / (dx * dx + dy * dy)))
+        return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+    def _clear_at_point(self, x: int, y: int) -> bool:
+        for s in reversed(self.sections):
+            bx1, by1, bx2, by2 = s["box"]
+            if (bx2 - bx1) > 15 and (by2 - by1) > 15:
+                poly = s.get("poly") or self._poly_from_box(s["box"])
+                pts = np.array(poly, dtype=np.int32)
+                if cv2.pointPolygonTest(pts, (float(x), float(y)), False) >= 0:
+                    self.clear_single("section", s["id"])
+                    return True
+
+        ex1, ey1, ex2, ey2 = self.exit_zone
+        if (ex2 - ex1) > 15 and (ey2 - ey1) > 15 and ex1 <= x <= ex2 and ey1 <= y <= ey2:
+            self.clear_single("exit_zone", "employee_exit")
+            return True
+
+        if self.entry_line and self.entry_line.get("enabled", True):
+            p1 = tuple(self.entry_line["p1"])
+            p2 = tuple(self.entry_line["p2"])
+            if self._point_to_seg_dist(x, y, p1, p2) <= 18.0:
+                self.clear_single("entry_line", "entry_line")
+                return True
+
+        return False
+
     def clear_all(self):
         self.entry_line = None
         self.exit_zone = [0, 0, 0, 0]
         for s in self.sections:
             s["box"] = [0, 0, 0, 0]
+            s["poly"] = [[0, 0], [0, 0], [0, 0], [0, 0]]
             self._sync_box_to_backend(s["id"], [0, 0, 0, 0])
         self.attendance_total = 0
         self.counted_attendance_ids.clear()
@@ -2735,11 +3420,13 @@ class ZoneManager:
         self.save_to_config()
 
     def _sync_box_to_backend(self, sec_id: str, box: list):
-        """Sends updated department bounding box to backend API so Dashboard stays in sync."""
+        """Sends updated department bounding box (as 0..1 fractions) to the backend so Dashboard stays in sync."""
+        norm_box = box_to_normalized(box, self.frame_w, self.frame_h)
+
         def _bg_patch():
             try:
                 import urllib.request
-                req_data = json.dumps({"box": box}).encode("utf-8")
+                req_data = json.dumps({"box": norm_box}).encode("utf-8")
                 req = urllib.request.Request(
                     f"{self.api_url}/api/v1/departments/{sec_id}",
                     data=req_data,
@@ -2753,51 +3440,190 @@ class ZoneManager:
         threading.Thread(target=_bg_patch, daemon=True).start()
 
     def save_to_config(self) -> bool:
+        """Writes this camera's shapes (as 0..1 fractions) under a cross-process lock, atomically."""
         try:
             resolved = get_resource_path(self.config_path)
-            data = {}
-            if os.path.exists(resolved):
-                with open(resolved, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            cams = data.setdefault("cameras", {})
-            cam_data = cams.setdefault(self.camera_channel, {})
-            cam_data["entry_line"] = self.entry_line
-            cam_data["exit_zone"] = list(self.exit_zone)
+            extra_sections: List[dict] = []
+            with locked_json(resolved) as data:
+                cams = data.setdefault("cameras", {})
+                cam_data = cams.setdefault(self.camera_channel, {})
+                cam_data["entry_line"] = self._entry_line_for_config()
+                cam_data["exit_zone"] = box_to_normalized(self.exit_zone, self.frame_w, self.frame_h)
 
-            # Safely merge: keep all existing configured departments, update boxes for self.sections
-            existing_sections = cam_data.get("sections", [])
-            merged = []
-            seen_ids = set()
-            for s in self.sections:
-                merged.append({
-                    "id": s["id"],
-                    "name": s["name"],
-                    "color": list(s["color"]),
-                    "box": list(s["box"]),
-                })
-                seen_ids.add(s["id"])
+                # Safely merge: keep departments added elsewhere (e.g. the dashboard) since we loaded
+                merged = [self._section_for_config(s) for s in self.sections]
+                seen_ids = {s["id"] for s in self.sections}
+                existing_sections = cam_data.get("sections", [])
+                if isinstance(existing_sections, list):
+                    for es in existing_sections:
+                        if isinstance(es, dict) and es.get("id") not in seen_ids:
+                            merged.append(es)
+                            extra_sections.append(es)
+                            seen_ids.add(es.get("id"))
+                cam_data["sections"] = merged
 
-            if isinstance(existing_sections, list):
-                for es in existing_sections:
-                    if isinstance(es, dict) and es.get("id") not in seen_ids:
-                        merged.append(es)
-                        seen_ids.add(es.get("id"))
-
-            cam_data["sections"] = merged
-            self.sections = merged
+            if extra_sections:
+                self.sections.extend(self._parse_sections(extra_sections))
             self._compute_toolbar_layout()
-
-            with open(resolved, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
-
             self._last_config_mtime = os.path.getmtime(resolved)
             return True
         except Exception as e:
             print(f"[!] Warning: Failed to save config: {e}")
             return False
 
+    @staticmethod
+    def _truncate_text_to_width(text: str, max_w: int, scale: float) -> str:
+        """Truncates text with '..' so it fits within max_w pixels."""
+        if max_w <= 12:
+            return ""
+        (tw, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)
+        if tw <= max_w:
+            return text
+        lo, hi = 0, len(text)
+        best = ""
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand = text[:mid].rstrip() + ".."
+            (cw, _), _ = cv2.getTextSize(cand, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)
+            if cw <= max_w:
+                best = cand
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return best
+
+    _badge_pos_cache: Dict[Tuple, Tuple[int, int]] = {}
+
+    @classmethod
+    def _badge_origin_in_poly(cls, poly, badge_w: int, badge_h: int, frame_w: int, frame_h: int) -> Tuple[int, int]:
+        """Top-left origin for a badge_w x badge_h badge lying fully inside the polygon.
+
+        Scans from the top of the polygon down so the badge sits near the zone's upper edge.
+        Falls back to centring on the polygon's centroid when nothing fits.
+        """
+        key = (tuple(tuple(int(v) for v in pt) for pt in poly), badge_w, badge_h, frame_w, frame_h)
+        cached = cls._badge_pos_cache.get(key)
+        if cached is not None:
+            return cached
+        pts = np.array(poly, dtype=np.int32)
+        xs, ys = pts[:, 0], pts[:, 1]
+        px1, px2 = max(0, int(xs.min())), min(frame_w, int(xs.max()))
+        py1, py2 = max(0, int(ys.min())), min(frame_h, int(ys.max()))
+        contour = pts.reshape(-1, 1, 2).astype(np.float32)
+        inset = 3
+        step_y = max(3, (py2 - py1) // 80)
+        step_x = max(3, (px2 - px1) // 80)
+        found = None
+        for y in range(py1 + inset, py2 - badge_h - inset + 1, step_y):
+            for x in range(px1 + inset, px2 - badge_w - inset + 1, step_x):
+                if all(
+                    cv2.pointPolygonTest(contour, (float(cx), float(cy)), True) >= inset
+                    for cx, cy in ((x, y), (x + badge_w, y), (x, y + badge_h), (x + badge_w, y + badge_h))
+                ):
+                    found = (x, y)
+                    break
+            if found:
+                break
+        if found is None:
+            m = cv2.moments(contour)
+            if m["m00"]:
+                ccx, ccy = int(m["m10"] / m["m00"]), int(m["m01"] / m["m00"])
+            else:
+                ccx, ccy = (px1 + px2) // 2, (py1 + py2) // 2
+            found = (
+                max(0, min(frame_w - badge_w, ccx - badge_w // 2)),
+                max(0, min(frame_h - badge_h, ccy - badge_h // 2)),
+            )
+        if len(cls._badge_pos_cache) > 256:
+            cls._badge_pos_cache.clear()
+        cls._badge_pos_cache[key] = found
+        return found
+
+    @classmethod
+    def _draw_zone_badge(
+        cls,
+        frame: np.ndarray,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        title: str,
+        stats: Optional[str],
+        border_color: Tuple[int, int, int],
+        poly=None,
+    ) -> Optional[Tuple[int, int, int, int]]:
+        """Draws a zone badge that fits cleanly inside the zone and returns its rect.
+
+        With ``poly`` the badge is placed inside the polygon (not at the bounding box's
+        top-left corner, which lies outside slanted/perspective zones).
+        """
+        h, w = frame.shape[:2]
+        bx1 = max(0, x1)
+        by1 = max(0, y1)
+        bx2 = min(w, x2)
+        box_w = max(24, bx2 - bx1)
+        pad_x = 8
+        scale = 0.44
+
+        single = f"{title} | {stats}" if stats else title
+        (tw, _), _ = cv2.getTextSize(single, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)
+
+        if tw + pad_x * 2 <= box_w:
+            lines = [single]
+            text_scale = scale
+            badge_w = tw + pad_x * 2
+            badge_h = 24
+            baselines = [17]
+        else:
+            # Narrow box: wrap into 2 compact lines (or shrink/truncate) so it stays inside the section
+            avail_w = max(20, box_w - pad_x * 2)
+            text_scale = 0.38
+            if stats and (y2 - by1) >= 40:
+                line1 = cls._truncate_text_to_width(title, avail_w, text_scale)
+                line2 = cls._truncate_text_to_width(stats, avail_w, text_scale)
+                lines = [ln for ln in (line1, line2) if ln]
+            else:
+                line1 = cls._truncate_text_to_width(single, avail_w, text_scale)
+                lines = [line1] if line1 else []
+            if not lines:
+                return None
+            max_lw = max(cv2.getTextSize(ln, cv2.FONT_HERSHEY_SIMPLEX, text_scale, 1)[0][0] for ln in lines)
+            badge_w = min(box_w, max_lw + pad_x * 2)
+            badge_h = 20 if len(lines) == 1 else 36
+            baselines = [14, 30]
+
+        if poly is not None and len(poly) >= 3:
+            bx1, by1 = cls._badge_origin_in_poly(poly, badge_w, badge_h, w, h)
+
+        cv2.rectangle(frame, (bx1, by1), (bx1 + badge_w, by1 + badge_h), (15, 23, 42), -1)
+        cv2.rectangle(frame, (bx1, by1), (bx1 + badge_w, by1 + badge_h), border_color, 1)
+        for idx, ln in enumerate(lines):
+            cv2.putText(frame, ln, (bx1 + pad_x, by1 + baselines[idx]), cv2.FONT_HERSHEY_SIMPLEX, text_scale, (255, 255, 255), 1, cv2.LINE_AA)
+        return (bx1, by1, bx1 + badge_w, by1 + badge_h)
+
+    def _draw_close_chip(self, frame: np.ndarray, anchor_rect: Optional[Tuple[int, int, int, int]], kind: str, tid: str) -> None:
+        """Draws a clickable [x] button beside an overlay badge to clear that individual element."""
+        if not anchor_rect:
+            return
+        h, w = frame.shape[:2]
+        ax1, ay1, ax2, ay2 = anchor_rect
+        sz = 18
+        cx1 = ax2 + 4 if ax2 + 4 + sz <= w else max(0, ax1 - sz - 4)
+        cy1 = max(0, min(h - sz, ay1))
+        cx2, cy2 = cx1 + sz, cy1 + sz
+        cv2.rectangle(frame, (cx1, cy1), (cx2, cy2), (45, 20, 30), -1)
+        cv2.rectangle(frame, (cx1, cy1), (cx2, cy2), (113, 113, 248), 1)
+        cv2.line(frame, (cx1 + 5, cy1 + 5), (cx2 - 5, cy2 - 5), (200, 200, 255), 1, cv2.LINE_AA)
+        cv2.line(frame, (cx2 - 5, cy1 + 5), (cx1 + 5, cy2 - 5), (200, 200, 255), 1, cv2.LINE_AA)
+        self._close_targets.append((kind, tid, (cx1, cy1, cx2, cy2)))
+
     def render_overlay(self, frame: np.ndarray) -> np.ndarray:
         h, w = frame.shape[:2]
+        self._close_targets = []
+        if w != self.frame_w:
+            self.frame_w = w
+            self.frame_h = h
+            self._compute_toolbar_layout()
 
         # 1. Zero-Lag In-Place ROI Blending for User-Drawn Departments
         if self.sections and getattr(self, "show_boxes", True):
@@ -2809,8 +3635,12 @@ class ZoneManager:
                 x2_c, y2_c = min(w, x2), min(h, y2)
                 if x2_c > x1_c and y2_c > y1_c:
                     roi = frame[y1_c:y2_c, x1_c:x2_c]
-                    color_block = np.full_like(roi, s["color"], dtype=np.uint8)
-                    cv2.addWeighted(color_block, 0.16, roi, 0.84, 0, roi)
+                    poly = s.get("poly") or self._poly_from_box(s["box"])
+                    local_pts = np.array([[px - x1_c, py - y1_c] for px, py in poly], dtype=np.int32)
+                    mask = np.zeros((y2_c - y1_c, x2_c - x1_c), dtype=np.uint8)
+                    cv2.fillPoly(mask, [local_pts], 255)
+                    blended = cv2.addWeighted(np.full_like(roi, s["color"], dtype=np.uint8), 0.18, roi, 0.82, 0)
+                    roi[mask > 0] = blended[mask > 0]
 
             for s in self.sections:
                 x1, y1, x2, y2 = s["box"]
@@ -2820,16 +3650,30 @@ class ZoneManager:
                 is_flashing = self.section_flash_timers.get(s["id"], 0) > 0
                 border_color = (0, 255, 128) if is_flashing else color
                 thickness = 3 if is_flashing else 2
-                cv2.rectangle(frame, (x1, y1), (x2, y2), border_color, thickness)
+                poly = s.get("poly") or self._poly_from_box(s["box"])
+                pts = np.array(poly, dtype=np.int32)
+                cv2.polylines(frame, [pts], True, border_color, thickness, cv2.LINE_AA)
 
-                # Department Badge with live occupancy & total count
+                # Department Badge fitted cleanly inside the drawn section box
                 occ = self.live_occupancy.get(s["id"], 0)
                 tot = self.section_totals.get(s["id"], 0)
-                badge_text = f"{s['name'].upper()} | Active: {occ} | Visitors: {tot}"
-                (tw, th), _ = cv2.getTextSize(badge_text, cv2.FONT_HERSHEY_SIMPLEX, 0.44, 1)
-                cv2.rectangle(frame, (x1, y1), (x1 + tw + 16, y1 + 24), (15, 23, 42), -1)
-                cv2.rectangle(frame, (x1, y1), (x1 + tw + 16, y1 + 24), border_color, 1)
-                cv2.putText(frame, badge_text, (x1 + 8, y1 + 17), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1, cv2.LINE_AA)
+                badge_rect = self._draw_zone_badge(
+                    frame,
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    s["name"].upper(),
+                    f"Act: {occ} | Vis: {tot}",
+                    border_color,
+                    poly=poly,
+                )
+                self._draw_close_chip(frame, badge_rect, "section", s["id"])
+
+                if self.active_tool == "edit_boxes":
+                    for hx, hy in poly:
+                        cv2.rectangle(frame, (hx - 6, hy - 6), (hx + 6, hy + 6), (15, 23, 42), -1)
+                        cv2.rectangle(frame, (hx - 6, hy - 6), (hx + 6, hy + 6), (255, 255, 255), 1)
 
         # 1b. Render User-Drawn Employee Exit Zone (Auto Checkout)
         if getattr(self, "show_boxes", True):
@@ -2844,13 +3688,23 @@ class ZoneManager:
                 is_ez_flash = getattr(self, "exit_zone_flash_timer", 0) > 0
                 ez_border = (0, 255, 128) if is_ez_flash else (0, 140, 255)
                 cv2.rectangle(frame, (ex1, ey1), (ex2, ey2), ez_border, 3 if is_ez_flash else 2)
-                ez_badge = "*** EMPLOYEE CHECKOUT ***" if is_ez_flash else "EXIT ZONE (STAFF AUTO-CHECKOUT)"
-                (etw, _), _ = cv2.getTextSize(ez_badge, cv2.FONT_HERSHEY_SIMPLEX, 0.44, 1)
-                cv2.rectangle(frame, (ex1, ey1), (ex1 + etw + 16, ey1 + 24), (15, 23, 42), -1)
-                cv2.rectangle(frame, (ex1, ey1), (ex1 + etw + 16, ey1 + 24), ez_border, 1)
-                cv2.putText(frame, ez_badge, (ex1 + 8, ey1 + 17), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1, cv2.LINE_AA)
+                ez_rect = self._draw_zone_badge(
+                    frame,
+                    ex1,
+                    ey1,
+                    ex2,
+                    ey2,
+                    "EMPLOYEE CHECKOUT" if is_ez_flash else "EXIT ZONE",
+                    None if is_ez_flash else "STAFF AUTO-CHECKOUT",
+                    ez_border,
+                )
+                self._draw_close_chip(frame, ez_rect, "exit_zone", "employee_exit")
+                if self.active_tool == "edit_boxes":
+                    for _, hx, hy in self._box_handles([ex1, ey1, ex2, ey2]):
+                        cv2.rectangle(frame, (hx - 5, hy - 5), (hx + 5, hy + 5), (15, 23, 42), -1)
+                        cv2.rectangle(frame, (hx - 5, hy - 5), (hx + 5, hy + 5), (255, 255, 255), 1)
 
-        # 2. Render User-Drawn Entry Line with Prominent High-Contrast Directional Indicator
+        # 2. Render User-Drawn Entry Line with Anti-Aliased Line, Handles & Single Unified Pill
         if self.entry_line and self.entry_line.get("enabled", True):
             p1 = tuple(self.entry_line["p1"])
             p2 = tuple(self.entry_line["p2"])
@@ -2864,32 +3718,41 @@ class ZoneManager:
                 line_color = (0, 255, 128)  # Bright Green for Entry
                 line_thickness = 4
             else:
-                line_color = (0, 215, 255)  # Cyan default
+                line_color = (0, 215, 255)  # Gold/Amber default
                 line_thickness = 2
 
-            # Background drop-shadow line for contrast on any floor
-            cv2.line(frame, p1, p2, (15, 23, 42), line_thickness + 2)
-            cv2.line(frame, p1, p2, line_color, line_thickness)
+            # Anti-aliased drop-shadow + main line + clean endpoint handles
+            cv2.line(frame, p1, p2, (15, 23, 42), line_thickness + 3, cv2.LINE_AA)
+            cv2.line(frame, p1, p2, line_color, line_thickness, cv2.LINE_AA)
+            for pt in (p1, p2):
+                cv2.circle(frame, pt, 6, (15, 23, 42), -1, cv2.LINE_AA)
+                cv2.circle(frame, pt, 4, line_color, -1, cv2.LINE_AA)
 
-            # Draw True Perpendicular Direction Arrow & High-Visibility Badge
+            # Draw True Perpendicular Direction Arrows
             ZoneManager._draw_entry_arrow(frame, p1, p2, direction, is_flashing or is_exit_flashing, self.attendance_total)
 
+            # Single centered pill badge (ASCII-safe, never overlaps arrows)
             dir_display = "BOTH" if direction == "both" else direction.upper()
             if is_exit_flashing:
-                line_label = "*** VISITOR EXITED STORE ***"
+                line_label = "VISITOR EXITED"
             elif is_flashing:
-                line_label = f"*** ENTRY: {self.attendance_total} (+1) ***"
+                line_label = f"+1 ENTRY | Total: {self.attendance_total}"
             else:
-                line_label = f"ENTRY LINE [{dir_display}] | Entry: {self.attendance_total}  (Press [D] to flip)"
-            (lw, lh), _ = cv2.getTextSize(line_label, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
-            lx = max(10, min(p1[0], p2[0]) + 10)
-            ly = max(75, min(p1[1], p2[1]) - 10)
-            cv2.rectangle(frame, (lx - 6, ly - lh - 4), (lx + lw + 6, ly + 6), (15, 23, 42), -1)
-            cv2.rectangle(frame, (lx - 6, ly - lh - 4), (lx + lw + 6, ly + 6), line_color, 1)
-            cv2.putText(frame, line_label, (lx, ly), cv2.FONT_HERSHEY_SIMPLEX, 0.48, line_color, 1, cv2.LINE_AA)
+                line_label = f"ENTRY [{dir_display}] | {self.attendance_total}"
+            (lw, lh), _ = cv2.getTextSize(line_label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+            mid_x = (p1[0] + p2[0]) // 2
+            mid_y = (p1[1] + p2[1]) // 2
+            tb_h = getattr(self, "toolbar_h", 52)
+            lx = max(10, min(w - lw - 18, mid_x - lw // 2))
+            ly = max(tb_h + lh + 10, min(h - 46, mid_y + lh // 2))
+            pill_rect = (lx - 8, ly - lh - 5, lx + lw + 8, ly + 6)
+            cv2.rectangle(frame, (pill_rect[0], pill_rect[1]), (pill_rect[2], pill_rect[3]), (15, 23, 42), -1)
+            cv2.rectangle(frame, (pill_rect[0], pill_rect[1]), (pill_rect[2], pill_rect[3]), line_color, 1)
+            cv2.putText(frame, line_label, (lx, ly), cv2.FONT_HERSHEY_SIMPLEX, 0.45, line_color, 1, cv2.LINE_AA)
+            self._draw_close_chip(frame, pill_rect, "entry_line", "entry_line")
 
         # 3. Live Rubber-Band Feedback While Mouse Dragging
-        if self.is_mouse_down:
+        if self.is_mouse_down and self.active_tool not in ("edit_boxes", "clear_one"):
             sx, sy = self.mouse_start
             cx, cy = self.mouse_current
             if self.active_tool == "entry_line":
@@ -2919,61 +3782,99 @@ class ZoneManager:
                 cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
                 cv2.putText(frame, f"Release to set {sec_name} ({w_box}x{h_box}px)", (x1 + 8, y1 + 22), cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1, cv2.LINE_AA)
 
-        # 4. Zero-Lag Fast ROI Header Toolbar
-        tb_roi = frame[0:52, 0:w]
-        tb_bg = np.full_like(tb_roi, (12, 18, 30), dtype=np.uint8)
-        cv2.addWeighted(tb_bg, 0.88, tb_roi, 0.12, 0, tb_roi)
+        # 4. Zero-Lag Fast ROI Header Toolbar (supports wrapped rows)
+        tb_h = min(h, getattr(self, "toolbar_h", 50))
+        if tb_h > 0:
+            tb_roi = frame[0:tb_h, 0:w]
+            tb_bg = np.full_like(tb_roi, (12, 18, 30), dtype=np.uint8)
+            cv2.addWeighted(tb_bg, 0.88, tb_roi, 0.12, 0, tb_roi)
+
+        def draw_btn(box: Tuple[int, int, int, int], border_col: Tuple[int, int, int], text: str, text_col: Tuple[int, int, int], active: bool = False, scale: float = 0.42, pad_l: int = 8) -> None:
+            bx1, by1, bx2, by2 = box
+            cv2.rectangle(frame, (bx1, by1), (bx2, by2), (25, 35, 55), -1)
+            cv2.rectangle(frame, (bx1, by1), (bx2, by2), border_col, 2 if active else 1)
+            cv2.putText(frame, text, (bx1 + pad_l, by1 + 22), cv2.FONT_HERSHEY_SIMPLEX, scale, text_col, 1, cv2.LINE_AA)
 
         # Button 1: Draw Entry Line
         b1_active = self.active_tool == "entry_line"
         b1_col = (0, 255, 255) if b1_active else (70, 85, 105)
-        cv2.rectangle(frame, (self.btn_line[0], self.btn_line[1]), (self.btn_line[2], self.btn_line[3]), (25, 35, 55), -1)
-        cv2.rectangle(frame, (self.btn_line[0], self.btn_line[1]), (self.btn_line[2], self.btn_line[3]), b1_col, 2 if b1_active else 1)
-        b1_txt = "-> [1] Line" if b1_active else "[1] Line"
-        cv2.putText(frame, b1_txt, (self.btn_line[0] + 10, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (0, 255, 255) if b1_active else (180, 195, 215), 1, cv2.LINE_AA)
+        draw_btn(
+            self.btn_line,
+            b1_col,
+            "-> [1] Line" if b1_active else "[1] Line",
+            (0, 255, 255) if b1_active else (180, 195, 215),
+            active=b1_active,
+            scale=0.44,
+            pad_l=10,
+        )
 
         # Dynamic Department Buttons (from Database & camera_config.json)
         for i, (bx1, by1, bx2, by2, sec) in enumerate(self.btn_sections):
             b_active = self.active_tool == sec["id"]
             sec_col = sec["color"] if b_active else (70, 85, 105)
-            cv2.rectangle(frame, (bx1, by1), (bx2, by2), (25, 35, 55), -1)
-            cv2.rectangle(frame, (bx1, by1), (bx2, by2), sec_col, 2 if b_active else 1)
             short_name = sec["name"].split()[0][:8]
             b_txt = f"-> [{i+2}] {short_name}" if b_active else f"[{i+2}] {short_name}"
-            cv2.putText(frame, b_txt, (bx1 + 8, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.42, sec["color"] if b_active else (180, 195, 215), 1, cv2.LINE_AA)
+            draw_btn(
+                (bx1, by1, bx2, by2),
+                sec_col,
+                b_txt,
+                sec["color"] if b_active else (180, 195, 215),
+                active=b_active,
+            )
 
         # Employee Exit Zone Button (available on every camera)
         be_active = self.active_tool == "employee_exit"
         ez_drawn = (self.exit_zone[2] - self.exit_zone[0]) > 15 and (self.exit_zone[3] - self.exit_zone[1]) > 15
         be_col = (0, 140, 255) if (be_active or ez_drawn) else (70, 85, 105)
-        cv2.rectangle(frame, (self.btn_exit[0], self.btn_exit[1]), (self.btn_exit[2], self.btn_exit[3]), (25, 35, 55), -1)
-        cv2.rectangle(frame, (self.btn_exit[0], self.btn_exit[1]), (self.btn_exit[2], self.btn_exit[3]), be_col, 2 if be_active else 1)
-        be_txt = "-> [E] Exit" if be_active else "[E] Exit"
-        cv2.putText(frame, be_txt, (self.btn_exit[0] + 8, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 165, 255) if be_active else ((0, 140, 255) if ez_drawn else (180, 195, 215)), 1, cv2.LINE_AA)
+        draw_btn(
+            self.btn_exit,
+            be_col,
+            "-> [E] Exit" if be_active else "[E] Exit",
+            (0, 165, 255) if be_active else ((0, 140, 255) if ez_drawn else (180, 195, 215)),
+            active=be_active,
+        )
+
+        # Move / Resize Boxes Button
+        bm_active = self.active_tool == "edit_boxes"
+        bm_col = (56, 189, 248) if bm_active else (70, 85, 105)
+        draw_btn(
+            self.btn_edit,
+            bm_col,
+            "-> [M] Move/Size" if bm_active else "[M] Move/Size",
+            (125, 211, 252) if bm_active else (180, 195, 215),
+            active=bm_active,
+            pad_l=6,
+        )
+
+        # Clear Individual Item Button
+        bx_active = self.active_tool == "clear_one"
+        bx_col = (113, 113, 248) if bx_active else (70, 85, 105)
+        draw_btn(
+            self.btn_clear_one,
+            bx_col,
+            "-> [X] Clear" if bx_active else "[X] Clear",
+            (165, 180, 252) if bx_active else (180, 195, 215),
+            active=bx_active,
+            pad_l=8,
+        )
 
         # Button 5: Flip Entry Line Direction
         curr_dir = self.entry_line.get("direction", "forward") if self.entry_line else "forward"
         dir_short = "FWD" if curr_dir == "forward" else ("BWD" if curr_dir == "backward" else "BOTH")
         b5_col = (0, 215, 255) if self.entry_line else (70, 85, 105)
-        cv2.rectangle(frame, (self.btn_flip[0], self.btn_flip[1]), (self.btn_flip[2], self.btn_flip[3]), (25, 35, 55), -1)
-        cv2.rectangle(frame, (self.btn_flip[0], self.btn_flip[1]), (self.btn_flip[2], self.btn_flip[3]), b5_col, 1)
-        cv2.putText(frame, f"[D] Dir: {dir_short}", (self.btn_flip[0] + 6, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.42, b5_col, 1, cv2.LINE_AA)
+        draw_btn(self.btn_flip, b5_col, f"[D] Dir: {dir_short}", b5_col, pad_l=6)
 
         # Button 6: Reset Entry Count
-        cv2.rectangle(frame, (self.btn_reset[0], self.btn_reset[1]), (self.btn_reset[2], self.btn_reset[3]), (25, 35, 55), -1)
-        cv2.rectangle(frame, (self.btn_reset[0], self.btn_reset[1]), (self.btn_reset[2], self.btn_reset[3]), (0, 200, 255), 1)
-        cv2.putText(frame, "[C] Reset", (self.btn_reset[0] + 8, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 200, 255), 1, cv2.LINE_AA)
+        draw_btn(self.btn_reset, (0, 200, 255), "[C] Reset", (0, 200, 255))
 
-        # Button 7: Clear All
-        cv2.rectangle(frame, (self.btn_clear[0], self.btn_clear[1]), (self.btn_clear[2], self.btn_clear[3]), (25, 35, 55), -1)
-        cv2.rectangle(frame, (self.btn_clear[0], self.btn_clear[1]), (self.btn_clear[2], self.btn_clear[3]), (70, 85, 105), 1)
-        cv2.putText(frame, "[R] Clear", (self.btn_clear[0] + 10, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (140, 160, 185), 1, cv2.LINE_AA)
-
-        # Guidance status message ribbon right below buttons
+        # Guidance status message ribbon right below toolbar
         if self.status_timer > 0 and self.status_msg:
-            (smw, _), _ = cv2.getTextSize(self.status_msg, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
-            cv2.rectangle(frame, (10, 56), (20 + smw, 78), (10, 15, 26), -1)
-            cv2.putText(frame, self.status_msg, (15, 72), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 255, 255), 1, cv2.LINE_AA)
+            sy = tb_h + 4
+            status_txt = self._truncate_text_to_width(self.status_msg, max(40, w - 30), 0.42)
+            if status_txt:
+                (smw, _), _ = cv2.getTextSize(status_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
+                cv2.rectangle(frame, (10, sy), (20 + smw, sy + 22), (10, 15, 26), -1)
+                cv2.putText(frame, status_txt, (15, sy + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 255, 255), 1, cv2.LINE_AA)
 
         return frame
 
@@ -2981,6 +3882,280 @@ class ZoneManager:
 # ---------------------------------------------------------------------------
 # Asynchronous Threaded RTSP Frame Grabber (Zero-Lag & TCP Transport)
 # ---------------------------------------------------------------------------
+class BiometricIndexReloader:
+    """
+    Re-reads employee and today's visitor face embeddings from the database every `interval_s`
+    on a daemon thread, so the main loop never blocks on the queries.
+
+    The thread only reads: it uses its own short-lived DB session (the main loop's session is not
+    thread-safe) and builds fresh galleries with PgVectorStoreManager.build_gallery(). The main loop
+    calls take_result() once per frame and, when a result is ready, swaps it in itself. Every store
+    mutation therefore stays on the main thread, and a search never sees a half-rebuilt gallery.
+    """
+
+    def __init__(self, session_factory: Callable[[], Any], interval_s: float = 15.0):
+        self.session_factory = session_factory
+        self.interval_s = float(interval_s)
+        self.stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._result: Optional[Dict[str, Any]] = None
+        self._last_error = ""
+        self.thread = threading.Thread(target=self._loop, name="biometric-reload", daemon=True)
+        self.thread.start()
+
+    def _loop(self) -> None:
+        while not self.stop_event.wait(self.interval_s):
+            started = time.perf_counter()
+            try:
+                result = self._load()
+            except Exception as e:
+                msg = f"{type(e).__name__}: {e}"
+                if msg != self._last_error:  # print each distinct failure once, not every 15 s
+                    print(f"[!] Background biometric reload failed: {msg}")
+                    self._last_error = msg
+                continue
+            if self._last_error:
+                print("[+] Background biometric reload recovered.")
+                self._last_error = ""
+            result["load_ms"] = 1000.0 * (time.perf_counter() - started)
+            with self._lock:
+                self._result = result  # an unconsumed older result is simply replaced
+
+    def _load(self) -> Dict[str, Any]:
+        from app.repositories.employee_repo import EmployeeRepository
+        from app.repositories.person_identity_repo import PersonIdentityRepository
+        from app.vision.vector_store import PgVectorStoreManager
+
+        session = self.session_factory()
+        try:
+            emp_repo = EmployeeRepository(session)
+            emp_records = emp_repo.get_all_active_embeddings()
+            names = {ae.employee_id: ae.name for ae in emp_repo.list_employees(is_active=True)}
+            vis_records = PersonIdentityRepository(session).get_active_embeddings(only_today=True)
+        finally:
+            session.close()
+        return {
+            "employee_gallery": PgVectorStoreManager.build_gallery(emp_records),
+            "employee_count": len(emp_records),
+            "employee_names": names,
+            "visitor_gallery": PgVectorStoreManager.build_gallery(vis_records),
+        }
+
+    def take_result(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            result, self._result = self._result, None
+        return result
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+
+class LoopStageProfiler:
+    """
+    Per-stage wall-clock timing for the main detection loop.
+
+    Usage per frame: begin() once a frame is in hand, mark("stage") at the end of each stage
+    (the time since the previous mark is charged to that stage), end() at the bottom of the loop.
+    A frame left open by a `continue` is closed by the next begin(), with the rest charged to
+    "untimed". The gap between end() and the next begin() is "camera_wait" (no new frame yet).
+    Every `interval_s` it prints one summary line and appends a JSON line to `log_path`.
+    perf_counter() costs well under a microsecond, so leaving this on is safe.
+    """
+
+    def __init__(self, label: str, interval_s: float = 30.0, log_path: Optional[str] = None):
+        self.label = label
+        self.interval_s = float(interval_s)
+        self.enabled = self.interval_s > 0
+        self.log_path = log_path
+        self._order: List[str] = []
+        self._reset_window(time.perf_counter())
+        self._frame_open = False
+        self._frame_start = 0.0
+        self._last_mark = 0.0
+        self._last_end: Optional[float] = None
+
+    def _reset_window(self, now: float) -> None:
+        self._window_start = now
+        self._sum: Dict[str, float] = {}
+        self._max: Dict[str, float] = {}
+        self._frame_totals: List[float] = []
+        self._wait_total = 0.0
+
+    def _charge(self, name: str, dt: float) -> None:
+        if name not in self._sum:
+            self._sum[name] = 0.0
+            self._max[name] = 0.0
+            if name not in self._order:
+                self._order.append(name)
+        self._sum[name] += dt
+        if dt > self._max[name]:
+            self._max[name] = dt
+
+    def begin(self) -> None:
+        if not self.enabled:
+            return
+        now = time.perf_counter()
+        if self._frame_open:
+            self._charge("untimed", now - self._last_mark)
+            self._frame_totals.append(now - self._frame_start)
+        elif self._last_end is not None:
+            self._wait_total += now - self._last_end
+        self._frame_open = True
+        self._frame_start = now
+        self._last_mark = now
+
+    def mark(self, name: str) -> None:
+        if not self.enabled or not self._frame_open:
+            return
+        now = time.perf_counter()
+        self._charge(name, now - self._last_mark)
+        self._last_mark = now
+
+    def end(self) -> None:
+        if not self.enabled or not self._frame_open:
+            return
+        now = time.perf_counter()
+        if now - self._last_mark > 0.0:
+            self._charge("loop_tail", now - self._last_mark)
+        self._frame_totals.append(now - self._frame_start)
+        self._frame_open = False
+        self._last_end = now
+        if now - self._window_start >= self.interval_s:
+            self._report(now)
+
+    def _report(self, now: float) -> None:
+        window = max(1e-6, now - self._window_start)
+        frames = len(self._frame_totals)
+        if frames == 0:
+            self._reset_window(now)
+            return
+        totals = sorted(self._frame_totals)
+        avg_ms = 1000.0 * sum(totals) / frames
+        p95_ms = 1000.0 * totals[min(frames - 1, int(0.95 * frames))]
+        max_ms = 1000.0 * totals[-1]
+        stages = {
+            name: {
+                "avg_ms": round(1000.0 * self._sum[name] / frames, 2),
+                "max_ms": round(1000.0 * self._max[name], 1),
+                "share": round(self._sum[name] / max(1e-9, sum(totals)), 3),
+            }
+            for name in self._order if name in self._sum
+        }
+        ranked = sorted(stages.items(), key=lambda kv: kv[1]["avg_ms"], reverse=True)
+        parts = " | ".join(f"{n} {s['avg_ms']:.1f}ms (max {s['max_ms']:.0f})" for n, s in ranked if s["avg_ms"] >= 0.05)
+        print(
+            f"[PROFILE {self.label}] {window:.0f}s: {frames} frames = {frames / window:.1f} fps | "
+            f"frame avg {avg_ms:.1f}ms p95 {p95_ms:.1f}ms max {max_ms:.0f}ms | "
+            f"camera_wait {100.0 * self._wait_total / window:.0f}% of time"
+        )
+        print(f"[PROFILE {self.label}]   {parts}")
+        if self.log_path:
+            try:
+                os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
+                with open(self.log_path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({
+                        "ts": datetime.now(timezone.utc).isoformat(),
+                        "camera": self.label,
+                        "window_s": round(window, 1),
+                        "frames": frames,
+                        "fps": round(frames / window, 2),
+                        "frame_avg_ms": round(avg_ms, 2),
+                        "frame_p95_ms": round(p95_ms, 2),
+                        "frame_max_ms": round(max_ms, 1),
+                        "camera_wait_share": round(self._wait_total / window, 3),
+                        "stages": stages,
+                    }) + "\n")
+            except Exception as log_err:
+                print(f"[!] Stage timing log write failed: {log_err}")
+        self._reset_window(now)
+
+
+class DisplayWindow:
+    """
+    Owns the OpenCV preview window on its own thread, so the detection loop never waits on
+    imshow/waitKey (2-12 ms per frame, more while the window is moved or captured).
+
+    The main loop hands over each finished frame with show() and goes straight to the next one; the
+    window thread always displays the newest frame (older ones are skipped, never queued). Keys and mouse
+    events are only collected here and applied by the main loop (take_keys / take_mouse_events), so all
+    zone and tracker state is still changed on the main thread alone. OpenCV on Windows needs a window
+    created, shown and pumped by one thread, so everything GUI happens in _run.
+    """
+
+    QUIT_KEYS = (ord('q'), ord('Q'), 27)
+
+    def __init__(self, window_name: str, size: Tuple[int, int] = (1024, 576)):
+        self.window_name = window_name
+        self.size = size
+        self._lock = threading.Lock()
+        self._frame: Optional[np.ndarray] = None
+        self._keys: "queue.SimpleQueue[int]" = queue.SimpleQueue()
+        self._mouse: "queue.SimpleQueue[Tuple[int, int, int, int]]" = queue.SimpleQueue()
+        self.quit_event = threading.Event()
+        self.stop_event = threading.Event()
+        self._ready = threading.Event()
+        self.thread = threading.Thread(target=self._run, name="display-window", daemon=True)
+        self.thread.start()
+        self._ready.wait(5.0)
+
+    def _on_mouse(self, event, x, y, flags, param) -> None:
+        self._mouse.put((int(event), int(x), int(y), int(flags)))
+
+    def _run(self) -> None:
+        try:
+            cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
+            cv2.resizeWindow(self.window_name, int(self.size[0]), int(self.size[1]))
+            cv2.setMouseCallback(self.window_name, self._on_mouse)
+        finally:
+            self._ready.set()
+        try:
+            while not self.stop_event.is_set():
+                with self._lock:
+                    frame, self._frame = self._frame, None
+                if frame is not None:
+                    cv2.imshow(self.window_name, frame)
+                    key = cv2.waitKey(1) & 0xFF
+                else:
+                    key = cv2.waitKey(10) & 0xFF  # keep pumping events: no "Not Responding"
+                if key == 255:
+                    continue
+                if key in self.QUIT_KEYS:
+                    self.quit_event.set()
+                else:
+                    self._keys.put(key)
+        finally:
+            try:
+                cv2.destroyWindow(self.window_name)
+            except Exception:
+                pass
+
+    def show(self, frame: np.ndarray) -> None:
+        """Hands over a finished frame. The caller must not draw on it afterwards."""
+        with self._lock:
+            self._frame = frame
+
+    def take_keys(self) -> List[int]:
+        keys = []
+        while True:
+            try:
+                keys.append(self._keys.get_nowait())
+            except queue.Empty:
+                return keys
+
+    def take_mouse_events(self) -> List[Tuple[int, int, int, int]]:
+        events = []
+        while True:
+            try:
+                events.append(self._mouse.get_nowait())
+            except queue.Empty:
+                return events
+
+    def stop(self, timeout: float = 2.0) -> None:
+        self.stop_event.set()
+        if self.thread.is_alive() and self.thread is not threading.current_thread():
+            self.thread.join(timeout)
+
+
 class ThreadedRTSPReader:
     """
     Background frame grabber with TCP transport.
@@ -3006,7 +4181,22 @@ class ThreadedRTSPReader:
         # Force TCP transport for RTSP (eliminates UDP packet loss & H264 decode errors)
         if isinstance(self.source, str) and self.source.startswith("rtsp://"):
             os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
-            self.cap = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG)
+            # Decode on the GPU's video decoder (D3D11/NVDEC) to take H.264/H.265 decoding off the CPU.
+            # Falls back to software decoding if this OpenCV build or GPU can't do it.
+            self.cap = None
+            try:
+                self.cap = cv2.VideoCapture(
+                    self.source, cv2.CAP_FFMPEG,
+                    [cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_ANY],
+                )
+            except Exception:
+                self.cap = None
+            if self.cap is not None and self.cap.isOpened():
+                accel = int(self.cap.get(cv2.CAP_PROP_HW_ACCELERATION))
+                print(f"[*] RTSP decode: {'GPU hardware' if accel else 'CPU software'} (accel={accel})")
+            else:
+                self.cap = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG)
+                print("[*] RTSP decode: CPU software (GPU decode unavailable)")
         else:
             self.cap = cv2.VideoCapture(self.source)
             if not self.cap.isOpened() and isinstance(self.source, int):
@@ -3019,6 +4209,22 @@ class ThreadedRTSPReader:
             self.is_opened = True
 
     def _grab_loop(self):
+        try:
+            self._grab_frames()
+        finally:
+            # Released here, on the only thread that reads it: releasing from another thread while
+            # cap.read() is in progress can crash OpenCV/FFmpeg.
+            self._release_cap()
+
+    def _release_cap(self) -> None:
+        cap, self.cap = self.cap, None
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+
+    def _grab_frames(self):
         failed_count = 0
         while not self.stop_event.is_set():
             if not self.cap or not self.cap.isOpened():
@@ -3063,10 +4269,14 @@ class ThreadedRTSPReader:
                 return True, f
             return False, None
 
-    def release(self):
+    def release(self, timeout: float = 3.0):
+        """Stops the grab thread; it releases the capture itself on its way out. A read stuck on a dead
+        RTSP stream can outlast `timeout`; the (daemon) thread then releases it when the read returns."""
         self.stop_event.set()
-        if self.cap:
-            self.cap.release()
+        if self.thread.is_alive() and self.thread is not threading.current_thread():
+            self.thread.join(timeout)
+        if self.thread.is_alive():
+            print("[!] Camera reader still finishing a read; it will close the stream when that returns.")
 
 
 # ---------------------------------------------------------------------------
@@ -4233,6 +5443,9 @@ def run_local_detector(
     camera_name: str = "Showroom Camera",
     waiting_cutoff_seconds: float = 900.0,
     static_decor_seconds: float = 35.0,
+    profile_interval: float = 30.0,
+    max_fps: float = 0.0,
+    idle_fps: float = 0.0,
 ):
     print("=" * 70)
     print("  CAPERMINT SHOWROOM INTELLIGENCE - LOCAL AI EDGE DETECTOR")
@@ -4422,6 +5635,31 @@ def run_local_detector(
     height = reader.height
     line_y = int(height * line_ratio)
 
+    # GPU budget. All camera processes share one GPU whose throughput is fixed (~25 frames/s in total
+    # for yolo26s@1024 + SCRFD on a GTX 1650, see scripts/bench_gpu_pipeline.py), so every frame one
+    # camera processes is taken from the others. max_fps caps this camera's processing rate (e.g. an
+    # interior camera that only measures dwell time); idle_fps applies only while the camera has no
+    # person and no lost track, and the full rate resumes on the next frame with a detection.
+    # 0 = unlimited (original behaviour). The camera stream itself is still drained at full rate.
+    max_fps = max(0.0, float(max_fps or 0.0))
+    idle_fps = max(0.0, float(idle_fps or 0.0))
+    if max_fps > 0 and idle_fps > 0:
+        idle_fps = min(idle_fps, max_fps)
+    # Track memory (frame counts) is kept constant in seconds by TrackMemoryScaler using the measured
+    # processing rate, which already reflects a max_fps cap. idle_fps needs no handling: it only engages
+    # once every track has expired, and idle gaps are not fed to the scaler.
+    track_memory = TrackMemoryScaler(
+        face_persistence=face_persistence,
+        body_persistence=body_persistence,
+        max_visual_coast=max_visual_coast,
+    )
+    print(f"[*] Track Memory   : time-based at {TRACK_MEMORY_REFERENCE_FPS:g} fps reference ({track_memory.describe()})")
+    if max_fps > 0 or idle_fps > 0:
+        print(
+            f"[*] GPU Budget     : max {max_fps:g} fps" if max_fps > 0 else "[*] GPU Budget     : max unlimited",
+            f"| idle {idle_fps:g} fps" if idle_fps > 0 else "| idle off",
+        )
+
     tracker = LocalTracker(max_disappeared=body_persistence, max_distance=120.0)
     smoother = TrackSmoother(
         alpha=smoothing_alpha,
@@ -4549,10 +5787,10 @@ def run_local_detector(
         clean_frame: Optional[np.ndarray],
         box: Optional[Tuple[float, float, float, float]],
         face_box: Optional[Tuple[float, float, float, float]] = None,
-    ) -> Tuple[Optional[str], Optional[bytes]]:
-        """Extracts a JPEG snapshot (base64 + raw bytes) of the employee's body box for a punch."""
+    ) -> Optional[PendingJpeg]:
+        """Crops the employee's body box for a punch; the sync worker JPEG-encodes it."""
         if clean_frame is None or clean_frame.size == 0:
-            return None, None
+            return None
         try:
             if face_box is not None:
                 try:
@@ -4567,14 +5805,12 @@ def run_local_detector(
                 fh, fw = clean_frame.shape[:2]
                 scale = min(1.0, 960.0 / max(fw, 1))
                 crop = cv2.resize(clean_frame, (int(fw * scale), int(fh * scale))) if scale < 1.0 else clean_frame
-            ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 90])
-            if not ok:
-                return None, None
-            jpg_bytes = buf.tobytes()
-            return base64.b64encode(jpg_bytes).decode("ascii"), jpg_bytes
+            if crop is None or crop.size == 0:
+                return None
+            return PendingJpeg(crop, quality=90)
         except Exception as e:
             print(f"[!] Employee snapshot capture error: {e}")
-            return None, None
+            return None
 
     def record_staff_face_punch(
         emp_id: str,
@@ -4617,8 +5853,9 @@ def run_local_detector(
         cooldown_map[emp_id] = now_ts
         # PRESENCE carries a photo too: the backend keeps it only for the first sighting of a day
         # with no entry-line crossing (shown to the owner as "Entry not captured").
-        b64_snap, jpg_bytes = _capture_employee_snapshot(get_clean_frame(), box, face_box)
-        print(f"[*] Staff Punch {emp_id} ({event_type}): box={box is not None}, face={face_box is not None}, snap_bytes={len(jpg_bytes) if jpg_bytes else 0}")
+        b64_snap = _capture_employee_snapshot(get_clean_frame(), box, face_box)
+        snap_desc = "x".join(str(d) for d in b64_snap.image.shape[:2]) if (b64_snap is not None and b64_snap.image is not None) else "none"
+        print(f"[*] Staff Punch {emp_id} ({event_type}): box={box is not None}, face={face_box is not None}, snap={snap_desc}")
         # HTTP only (retried + spilled to disk while the backend is down). Writing the same punch
         # directly to the DB as well raced the HTTP copy: both passed the backend's state guard and
         # one exit became two CHECK_OUTs (the second shown as a "MISSING -> exit" segment).
@@ -4671,16 +5908,23 @@ def run_local_detector(
             print(f"[!] Warning: Could not load biometric embeddings from database: {e}")
 
     window_name = f"Capermint Edge AI Detector - Cam {camera_channel}"
-    if not headless:
-        cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
-        cv2.resizeWindow(window_name, 1024, 576)
-        cv2.setMouseCallback(window_name, zone_manager.handle_mouse)
+    # The window lives on its own thread; mouse events and keys come back here to be applied.
+    display: Optional[DisplayWindow] = None if headless else DisplayWindow(window_name, (1024, 576))
+
+    def _apply_gui_mouse() -> None:
+        if display is not None:
+            for m_event, m_x, m_y, m_flags in display.take_mouse_events():
+                zone_manager.handle_mouse(m_event, m_x, m_y, m_flags, None)
 
     frame_counter = 0
     fps = 0.0
     fps_timer = time.time()
     last_heartbeat_time = time.time()
-    last_employee_reload_time = time.time()
+    # Employee / visitor face galleries are re-read from the DB every 15 s off the main thread
+    biometric_reloader: Optional[BiometricIndexReloader] = None
+    if db_session:
+        from app.db.session import SessionLocal as _ReloadSessionFactory
+        biometric_reloader = BiometricIndexReloader(session_factory=_ReloadSessionFactory, interval_s=15.0)
     show_hud = True
     track_start_times: Dict[int, float] = {}
     track_last_seen: Dict[int, float] = {}
@@ -4713,19 +5957,57 @@ def run_local_detector(
 
     print("\n[+] Edge Video Processor running. Press 'q' or 'ESC' in the window to quit.\n")
 
+    profiler = LoopStageProfiler(
+        label=f"cam {camera_channel}",
+        interval_s=profile_interval,
+        log_path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", f"stage_timing_{camera_channel}.jsonl"),
+    )
+    if profiler.enabled:
+        print(f"[*] Stage timing  : every {profile_interval:.0f}s -> logs/stage_timing_{camera_channel}.jsonl")
+
+    last_process_ts = 0.0
+    last_config_check_ts = time.time()
+    # Time the scene became empty (no person, no lost track, no pending entry), None while anyone is tracked
+    idle_since: Optional[float] = None
+    IDLE_GRACE_S = 1.0
+    prev_frame_ts: Optional[float] = None
+
+    def _primary_tracker_has_tracks() -> bool:
+        trk_list = getattr(getattr(model, "predictor", None), "trackers", None) if model is not None else None
+        return bool(trk_list) and any(t.tracked_stracks or t.lost_stracks for t in trk_list)
+
     try:
         while True:
+            # GPU budget throttle (no-op unless max_fps / idle_fps is set). Waiting here, before taking
+            # the frame, means the frame processed is the newest one rather than one held while sleeping.
+            target_fps = max_fps
+            if idle_fps > 0 and idle_since is not None and (time.time() - idle_since) >= IDLE_GRACE_S:
+                target_fps = idle_fps
+            if target_fps > 0:
+                wait_s = last_process_ts + (1.0 / target_fps) - time.perf_counter()
+                if wait_s > 0:
+                    # The window thread keeps the GUI responsive; apply any drawing done meanwhile.
+                    _apply_gui_mouse()
+                    if display is not None and display.quit_event.is_set():
+                        break
+                    time.sleep(min(wait_s, 0.05))
+                    continue
+
             ret, frame = reader.read_latest()
             if not ret or frame is None:
-                if not headless:
-                    # Pump Windows GUI event loop so OpenCV window never gets marked as 'Not Responding'
-                    k = cv2.waitKey(10) & 0xFF
-                    if k in (ord('q'), ord('Q'), 27):
-                        break
-                else:
-                    time.sleep(0.01)
+                _apply_gui_mouse()
+                if display is not None and display.quit_event.is_set():
+                    break
+                time.sleep(0.01)
                 continue
 
+            profiler.begin()
+            last_process_ts = time.perf_counter()
+            # Tracking rate for time-based track memory: only intervals while someone is tracked (the
+            # previous frame was not idle), so idle throttling never shrinks the memory.
+            if prev_frame_ts is not None and idle_since is None:
+                track_memory.observe_frame_interval(last_process_ts - prev_frame_ts)
+            prev_frame_ts = last_process_ts
             frame_counter += 1
 
             # Immediate clean frame copy BEFORE any annotations, bounding boxes, or HUD text
@@ -4745,9 +6027,17 @@ def run_local_detector(
                 except Exception:
                     pass
 
-            # Check for dynamic dashboard updates to camera_config.json every 90 frames (~3s)
-            if frame_counter % 90 == 0:
+            # Check for dynamic dashboard updates to camera_config.json every 3 s (time-based, so a
+            # throttled camera picks up dashboard edits as quickly as a full-rate one)
+            if time.time() - last_config_check_ts >= 3.0:
+                last_config_check_ts = time.time()
                 zone_manager.check_and_reload_config()
+
+            # Apply visitor IDs the backend returned since the last frame. The sync worker only queues
+            # them; the tracking state they update is touched on this thread alone.
+            sync_client.drain_registrations()
+            # Mouse drawing from the window thread (entry line, zone boxes, toolbar clicks).
+            _apply_gui_mouse()
 
             # Calculate FPS every 15 frames
             if frame_counter % 15 == 0:
@@ -4757,6 +6047,7 @@ def run_local_detector(
                 fps_timer = time.time()
 
             h, w = frame.shape[:2]
+            profiler.mark("prep")
 
             # YOLO tracking (class 0 = person) with ByteTrack primary & LocalTracker controlled fallback
             tracked_objects: Dict[int, Tuple[float, float, float, float]] = {}
@@ -4835,6 +6126,20 @@ def run_local_detector(
                                 unmatched_boxes.append((x1, y1, x2, y2))
                     except Exception:
                         pass
+
+            profiler.mark("detect_track")
+
+            # Keep track memory constant in seconds at this camera's measured rate.
+            trk_list = getattr(getattr(model, "predictor", None), "trackers", None) if model is not None else None
+            rescaled = track_memory.maybe_rescale(time.time())
+            if rescaled:
+                track_memory.apply_local(tracker, smoother)
+            if trk_list:
+                track_memory.apply_primary(trk_list)
+            if rescaled:
+                primary_base = getattr(getattr(trk_list[0], "args", None), "track_buffer", None) if trk_list else None
+                print(f"[*] Track memory rescaled for {track_memory.measured_fps():.1f} fps "
+                      f"(x{track_memory.scale:.2f}): {track_memory.describe(primary_base)}")
 
             # Controlled fallback & unmatched detection handling
             if bytetrack_failed:
@@ -4959,7 +6264,8 @@ def run_local_detector(
                     track_start_times.pop(tid, None)
                     track_last_seen.pop(tid, None)
                     track_display_aliases.pop(tid, None)
-                    identity_manager.on_track_lost(str(tid))
+                    identity_manager.forget_track(str(tid))
+                    visitor_zone_tracker.forget_track(tid)
                     track_best_snapshots.pop(tid, None)
                     notified_track_ids.discard(tid)
                 if decor_ids:
@@ -5026,7 +6332,9 @@ def run_local_detector(
                     track_start_times.pop(old_id, None)
                     track_last_seen.pop(old_id, None)
                     track_display_aliases.pop(old_id, None)
-                    identity_manager.on_track_lost(str(old_id))
+                    # Forget (not just on_track_lost): the tracker can hand this number to someone else later.
+                    identity_manager.forget_track(str(old_id))
+                    visitor_zone_tracker.forget_track(old_id)
                     notified_track_ids.discard(old_id)
                     track_best_snapshots.pop(old_id, None)
                     track_sla_snapshots_sent.discard(old_id)
@@ -5036,6 +6344,21 @@ def run_local_detector(
                     confirmed_visitor_tracks.discard(old_id)
                     confirmed_staff_crossings.discard(old_id)
                     pending_line_crossings.pop(old_id, None)
+
+            if idle_fps > 0:
+                scene_empty = (
+                    not tracked_objects
+                    and not pending_line_crossings
+                    and len(tracker.objects) == 0
+                    and len(smoother.body_boxes) == 0
+                    and not _primary_tracker_has_tracks()
+                )
+                if not scene_empty:
+                    idle_since = None
+                elif idle_since is None:
+                    idle_since = time.time()
+
+            profiler.mark("track_post")
 
             # Evaluate Dynamic Entry Line Crossing & Multi-Zone Section Visits
             new_attendance, new_sections, new_exits = zone_manager.process(tracked_objects)
@@ -5104,7 +6427,9 @@ def run_local_detector(
                         "active_sessions": len(zone_manager.visitor_tracker.sessions),
                         "exit_crop": None if exit_img is None else list(exit_img.shape[:2]),
                     })
-                    zone_manager.visitor_tracker.record_visitor_exit(exit_id, now_ts, exit_image=exit_img)
+                    zone_manager.visitor_tracker.record_visitor_exit(
+                        exit_id, now_ts, exit_image=exit_img, same_track_as_entry=was_confirmed_track
+                    )
                 else:
                     log_exit_debug({"stage": "edge_reverse_crossing", "track": exit_id, "branch": "ignored_not_entrance_camera"})
 
@@ -5131,7 +6456,7 @@ def run_local_detector(
                             last_co = checked_out_employee_ids.get(emp_id, 0.0)
                             if (now_ts - last_co) > 300.0:
                                 checked_out_employee_ids[emp_id] = now_ts
-                                b64_snap, _ = _capture_employee_snapshot(get_clean_frame(), ez_box)
+                                b64_snap = _capture_employee_snapshot(get_clean_frame(), ez_box)
                                 # HTTP only: a second direct-DB write duplicated this CHECK_OUT.
                                 sync_client.send_employee_punch_event(
                                     emp_id, event_type="CHECK_OUT", confidence=0.95, snapshot_base64=b64_snap
@@ -5139,6 +6464,8 @@ def run_local_detector(
                                 zone_manager.exit_zone_flash_timer = 25
                                 emp_label = employee_names.get(emp_id, emp_id)
                                 print(f"[<-- STAFF EXIT ZONE] Staff member {emp_label} (#{obj_id}, EMP: {emp_id}) clocked CHECK_OUT in Exit Zone.")
+
+            profiler.mark("zones_lines")
 
             # Send Telemetry Heartbeat every 2.5 seconds
             now = time.time()
@@ -5154,25 +6481,18 @@ def run_local_detector(
                 )
                 last_heartbeat_time = now
 
-            # Periodically synchronize employee face embeddings from database (every 15s)
-            if db_session and (now - last_employee_reload_time > 15.0):
-                last_employee_reload_time = now
-                try:
-                    from app.repositories.employee_repo import EmployeeRepository
-                    emp_repo = EmployeeRepository(db_session)
-                    active_embs = emp_repo.get_all_active_embeddings()
-                    loaded = employee_recognizer.load_active_employees(active_embs)
-                    active_emps = emp_repo.list_employees(is_active=True)
-                    employee_names.clear()
-                    for ae in active_emps:
-                        employee_names[ae.employee_id] = ae.name
+            profiler.mark("heartbeat")
 
-                    from app.repositories.person_identity_repo import PersonIdentityRepository
-                    vis_repo = PersonIdentityRepository(db_session)
-                    active_vis = vis_repo.get_active_embeddings(only_today=True)
-                    visitor_vector_store.rebuild_from_records(active_vis)
-                except Exception:
-                    pass
+            # Apply the latest employee/visitor face galleries loaded by the background reloader
+            # (every 15 s). Only cheap reference swaps happen here; the DB queries run on its thread.
+            reload_result = biometric_reloader.take_result() if biometric_reloader else None
+            if reload_result is not None:
+                employee_vector_store.swap_gallery(reload_result["employee_gallery"])
+                visitor_vector_store.swap_gallery(reload_result["visitor_gallery"])
+                employee_names.clear()
+                employee_names.update(reload_result["employee_names"])
+
+            profiler.mark("db_reload_apply")
 
             # Run Deep Learning Neural Face Detection (InsightFace SCRFD or OpenCV YuNet)
             # High-Performance Optimization: Execute face inference only when persons are actively tracked
@@ -5185,8 +6505,12 @@ def run_local_detector(
             )
             if should_detect_faces:
                 if face_detector_type == "scrfd":
-                    det_w = min(w, 640)
-                    det_h = min(h, 640)
+                    # Same resize scale as the old square 640x640 input (longest side -> 640), but padded
+                    # only up to the next multiple of 32 instead of to a square: a 16:9 frame runs at
+                    # 640x384 instead of 640x640 (~27% less GPU time, identical detections).
+                    det_scale = min(1.0, 640.0 / max(w, h))
+                    det_w = int(np.ceil(w * det_scale / 32.0)) * 32
+                    det_h = int(np.ceil(h * det_scale / 32.0)) * 32
                     all_detected_faces = face_detector.detect(frame, input_size=(det_w, det_h))
                 elif face_detector_type == "yunet":
                     face_detector.setInputSize((w, h))
@@ -5204,10 +6528,12 @@ def run_local_detector(
                                 "matched": False,
                             })
 
-            # If Headless, skip GUI rendering
-            if headless:
-                time.sleep(0.001)
-                continue
+            profiler.mark("face_detect")
+
+            # Headless mode must run everything below (face matching, staff recognition, entry
+            # confirmation, seated staff); only the final overlay/HUD/imshow step is GUI-only.
+            # The small cv2 box drawings inside the per-track loop are kept in both modes so the
+            # crops taken from `frame` there behave the same with or without a window.
 
             # ---------------------------------------------------------------
             # Visual GUI Overlay Rendering (OpenCV)
@@ -5525,9 +6851,8 @@ def run_local_detector(
                                                     snap_info["sent_count"] += 1
 
                                         if should_send:
-                                            ret_enc, buf_enc = cv2.imencode('.jpg', snap_info["portrait"], [cv2.IMWRITE_JPEG_QUALITY, 95])
-                                            if ret_enc:
-                                                b64_crop = base64.b64encode(buf_enc).decode('utf-8')
+                                            b64_crop = PendingJpeg(snap_info["portrait"], quality=95)  # sync worker encodes
+                                            if b64_crop is not None:
                                                 voter = snap_info.get("tag_voter")
                                                 clothing_color = voter.best() if voter is not None else None
                                                 if not clothing_color:
@@ -5870,9 +7195,8 @@ def run_local_detector(
                             clean_f = get_clean_frame()
                             sla_portrait = extract_visitor_body_crop(clean_f, (x1, y1, x2, y2))
                             if sla_portrait is not None and sla_portrait.size > 0:
-                                ret_s, buf_s = cv2.imencode('.jpg', sla_portrait, [cv2.IMWRITE_JPEG_QUALITY, 95])
-                                if ret_s:
-                                    b64_s = base64.b64encode(buf_s).decode('utf-8')
+                                b64_s = PendingJpeg(sla_portrait, quality=95)  # sync worker encodes
+                                if b64_s is not None:
                                     clothing = estimate_torso_appearance(sla_portrait, (0, 0, sla_portrait.shape[1], sla_portrait.shape[0])) if (sla_portrait is not None and sla_portrait.size > 0) else estimate_torso_appearance(clean_f, (x1, y1, x2, y2))
                                     z_name = cand_dept[1] if cand_dept else "Main Showroom"
                                     track_emb = identity_manager.track_embeddings.get(str(obj_id))
@@ -5903,9 +7227,8 @@ def run_local_detector(
                         try:
                             body_portrait = extract_visitor_body_crop(get_clean_frame(), (x1, y1, x2, y2))
                             if body_portrait is not None and body_portrait.size > 0:
-                                ret_b, buf_b = cv2.imencode('.jpg', body_portrait, [cv2.IMWRITE_JPEG_QUALITY, 95])
-                                if ret_b:
-                                    b64_b = base64.b64encode(buf_b).decode('utf-8')
+                                b64_b = PendingJpeg(body_portrait, quality=95)  # sync worker encodes
+                                if b64_b is not None:
                                     clothing = estimate_torso_appearance(body_portrait, (0, 0, body_portrait.shape[1], body_portrait.shape[0])) if (body_portrait is not None and body_portrait.size > 0) else estimate_torso_appearance(get_clean_frame(), (x1, y1, x2, y2))
                                     z_name = cand_dept[1] if cand_dept else "Main Showroom"
                                     track_emb = identity_manager.track_embeddings.get(str(obj_id))
@@ -5998,6 +7321,8 @@ def run_local_detector(
                     cx = int((ix1 + ix2) / 2)
                     cv2.circle(frame, (cx, iy2), 4, (0, 0, 255), -1)
 
+            profiler.mark("per_track")
+
             # ---------------------------------------------------------------
             # Resolve Pending Entry Line Crossings (Staff vs Visitor Classification)
             # Evaluates whether the person crossing the entry line is an Employee or Visitor
@@ -6054,14 +7379,12 @@ def run_local_detector(
                         else:
                             port_img = cdata.get("crossing_crop")
 
-                    b64_v = None
+                    b64_v: Optional[PendingJpeg] = None  # JPEG-encoded later by the sync worker
                     if port_img is not None and port_img.size > 0:
                         try:
-                            ret_v, buf_v = cv2.imencode('.jpg', port_img, [cv2.IMWRITE_JPEG_QUALITY, 95])
-                            if ret_v:
-                                b64_v = base64.b64encode(buf_v).decode('utf-8')
+                            b64_v = PendingJpeg(port_img, quality=95)
                         except Exception as e:
-                            print(f"[!] Warning: Failed to encode portrait crop: {e}")
+                            print(f"[!] Warning: Failed to capture portrait crop: {e}")
 
                     c_box_now = tracked_objects.get(cid, cdata.get("box"))
                     if port_img is not None and port_img.size > 0:
@@ -6097,6 +7420,8 @@ def run_local_detector(
                             "person_id": pid,
                             "portrait": port_img,
                         }
+
+            profiler.mark("entry_confirm")
 
             # ---------------------------------------------------------------
             # Standalone Seated Staff Tracking & Verification
@@ -6267,96 +7592,128 @@ def run_local_detector(
 
             # Check for inactive staff who left camera view
             employee_dept_tracker.tick_inactive_employees(visible_staff_this_frame, now_ts)
+            profiler.mark("seated_staff")
+
+            if headless:
+                # render_overlay() keeps the zone geometry's frame size current in GUI mode
+                if w != zone_manager.frame_w:
+                    zone_manager.frame_w = w
+                    zone_manager.frame_h = h
+                profiler.end()
+                continue
 
             # 3. Render User-Drawn Sections, Entry Line, and Interactive Clickable Top Toolbar
             frame = zone_manager.render_overlay(frame)
 
-            # 4. Zero-Lag Bottom Status & Telemetry Ribbon
+            # 4. Zero-Lag Bottom Status & Telemetry Ribbon (auto-wraps to 2 lines when needed)
             if show_hud:
-                bot_h = 32
+                hw_tag = f"[{device.upper()}]"
+                sec_badges = "  |  ".join([f"{s['name'].split()[0]}: {zone_manager.section_totals.get(s['id'], 0)}" for s in zone_manager.sections])
+                sec_str = f"  |  {sec_badges}" if sec_badges else ""
+                staff_hud = employee_dept_tracker.get_all_active_summary(now_ts)
+                staff_hud_str = f"  |  Staff: {staff_hud}" if staff_hud else ""
+                telemetry_line = f"{hw_tag} FPS: {fps:.1f}  |  Visitors: {zone_manager.attendance_total}{sec_str}{staff_hud_str}"
+                keys_line = "Keys: [1] Line  [2-9] Zones  [E] Exit  [M] Move/Size  [X] Clear  [D] Flip Dir  [B] Boxes  [C] Reset  [Q] Quit"
+                combined_line = f"{telemetry_line}  |  {keys_line}"
+                (cw, _), _ = cv2.getTextSize(combined_line, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)
+                if cw <= w - 30:
+                    hud_lines = [combined_line]
+                else:
+                    hud_lines = [
+                        ZoneManager._truncate_text_to_width(telemetry_line, max(60, w - 30), 0.40),
+                        ZoneManager._truncate_text_to_width(keys_line, max(60, w - 30), 0.40),
+                    ]
+
+                bot_h = 28 if len(hud_lines) == 1 else 46
                 if h > bot_h:
                     bot_roi = frame[h - bot_h:h, 0:w]
                     bot_bg = np.full_like(bot_roi, (10, 15, 26), dtype=np.uint8)
                     cv2.addWeighted(bot_bg, 0.85, bot_roi, 0.15, 0, bot_roi)
 
-                hw_tag = f"[{device.upper()}]"
-                sec_badges = "  |  ".join([f"{s['name'].split()[0]} visitors: {zone_manager.section_totals.get(s['id'], 0)}" for s in zone_manager.sections])
-                sec_str = f"  |  {sec_badges}" if sec_badges else ""
-                sec_shortcuts = "  ".join([f"[{i+2}] {s['name'].split()[0]}" for i, s in enumerate(zone_manager.sections)])
-                sec_shortcut_str = f"  {sec_shortcuts} " if sec_shortcuts else ""
-                staff_hud = employee_dept_tracker.get_all_active_summary(now_ts)
-                staff_hud_str = f"  |  Staff: {staff_hud}" if staff_hud else ""
-                stats_text = (
-                    f"{hw_tag} FPS: {fps:.1f}  |  "
-                    f"Visitors: {zone_manager.attendance_total}{sec_str}{staff_hud_str}  |  "
-                    f"Keys: [1] Line{sec_shortcut_str} [D] Flip Dir  [B] Box  [C] Reset  [R] Clear"
-                )
-                cv2.putText(frame, stats_text, (15, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (200, 225, 255), 1, cv2.LINE_AA)
+                if len(hud_lines) == 1:
+                    cv2.putText(frame, hud_lines[0], (15, h - 9), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (200, 225, 255), 1, cv2.LINE_AA)
+                else:
+                    cv2.putText(frame, hud_lines[0], (15, h - 27), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (200, 225, 255), 1, cv2.LINE_AA)
+                    cv2.putText(frame, hud_lines[1], (15, h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (148, 163, 184), 1, cv2.LINE_AA)
 
-            cv2.imshow(window_name, frame)
-            key = cv2.waitKey(1) & 0xFF
-            if key in (ord('q'), ord('Q'), 27):  # 'q' or ESC
+            # Hand the finished frame to the window thread and move straight on to the next one.
+            display.show(frame)
+            profiler.mark("render")
+            profiler.end()
+            if display.quit_event.is_set():  # 'q' or ESC
                 break
-            elif key == ord('1'):
-                zone_manager.active_tool = "entry_line"
-                zone_manager.status_msg = "Selected: [1. DRAW ENTRY LINE] - Click & Drag across entrance"
-                zone_manager.status_timer = 150
-                print("[*] Tool switched to: [Entry Line]")
-            elif ord('2') <= key <= ord('9'):
-                sec_idx = key - ord('2')
-                if sec_idx < len(zone_manager.sections):
-                    s = zone_manager.sections[sec_idx]
-                    zone_manager.active_tool = s["id"]
-                    zone_manager.status_msg = f"Selected: [{sec_idx+2}. DRAW {s['name'].upper()}] - Click & Drag box over area"
+            for key in display.take_keys():
+                if key == ord('1'):
+                    zone_manager.active_tool = "entry_line"
+                    zone_manager.status_msg = "Selected: [1. DRAW ENTRY LINE] - Click & Drag across entrance"
                     zone_manager.status_timer = 150
-                    print(f"[*] Tool switched to: [{s['name']}]")
-            elif key in (ord('e'), ord('E')):
-                zone_manager.active_tool = "employee_exit"
-                zone_manager.status_msg = "Selected: [E. DRAW EMPLOYEE EXIT ZONE] - Click & Drag box (employees inside auto-checkout)"
-                zone_manager.status_timer = 150
-                print("[*] Tool switched to: [Employee Exit Zone]")
-            elif key in (ord('d'), ord('D')):
-                zone_manager.flip_direction()
-            elif key in (ord('b'), ord('B')):
-                zone_manager.show_boxes = not getattr(zone_manager, "show_boxes", True)
-                state_str = "SHOWN" if zone_manager.show_boxes else "HIDDEN"
-                zone_manager.status_msg = f"[*] Department overlay boxes: {state_str} (Press [B] to toggle)"
-                zone_manager.status_timer = 140
-                print(f"[*] Department overlay boxes: {state_str}")
-            elif key in (ord('c'), ord('C')):
-                zone_manager.reset_counts()
-            elif key in (ord('r'), ord('R'), ord('x'), ord('X')):
-                zone_manager.clear_all()
-            elif key in (ord('s'), ord('S')):
-                zone_manager.save_to_config()
-                zone_manager.status_msg = "[+] Configuration saved to camera_config.json!"
-                zone_manager.status_timer = 120
-                print("[*] Configuration saved to camera_config.json")
-            elif key in (ord('+'), ord('='), ord(']')):  # Increase face box size
-                face_scale = round(min(2.5, face_scale + 0.10), 2)
-                print(f"[*] Face box scale adjusted: {face_scale:.2f}x")
-            elif key in (ord('-'), ord('_'), ord('[')):  # Decrease face box size
-                face_scale = round(max(0.6, face_scale - 0.10), 2)
-                print(f"[*] Face box scale adjusted: {face_scale:.2f}x")
-            elif key in (ord('m'), ord('M')):  # Toggle anti-jitter smoothing
-                smoother.enabled = not smoother.enabled
-                print(f"[*] Anti-jitter Box Smoothing: {'ON' if smoother.enabled else 'OFF'}")
-            elif key in (ord('f'), ord('F')):  # Toggle head fallback
-                show_head_fallback = not show_head_fallback
-                print(f"[*] Head fallback when face is turned away: {'ON' if show_head_fallback else 'OFF (AI Faces Only)'}")
-            elif key in (ord('h'), ord('H')):  # Toggle HUD
-                show_hud = not show_hud
-                print(f"[*] Virtual entry line & sections: {'ON' if show_entry_line else 'OFF'}")
-            elif key in (ord('h'), ord('H')):  # Toggle HUD
-                show_hud = not show_hud
+                    print("[*] Tool switched to: [Entry Line]")
+                elif ord('2') <= key <= ord('9'):
+                    sec_idx = key - ord('2')
+                    if sec_idx < len(zone_manager.sections):
+                        s = zone_manager.sections[sec_idx]
+                        zone_manager.active_tool = s["id"]
+                        zone_manager.status_msg = f"Selected: [{sec_idx+2}. DRAW {s['name'].upper()}] - Click & Drag box over area"
+                        zone_manager.status_timer = 150
+                        print(f"[*] Tool switched to: [{s['name']}]")
+                elif key in (ord('e'), ord('E')):
+                    zone_manager._edit_op = None
+                    zone_manager.active_tool = "employee_exit"
+                    zone_manager.status_msg = "Selected: [E. DRAW EMPLOYEE EXIT ZONE] - Click & Drag box (employees inside auto-checkout)"
+                    zone_manager.status_timer = 150
+                    print("[*] Tool switched to: [Employee Exit Zone]")
+                elif key in (ord('m'), ord('M')):
+                    zone_manager.toggle_edit_mode()
+                elif key in (ord('x'), ord('X')):
+                    zone_manager.toggle_clear_one_mode()
+                elif key in (ord('d'), ord('D')):
+                    zone_manager.flip_direction()
+                elif key in (ord('b'), ord('B')):
+                    zone_manager.show_boxes = not getattr(zone_manager, "show_boxes", True)
+                    state_str = "SHOWN" if zone_manager.show_boxes else "HIDDEN"
+                    zone_manager.status_msg = f"[*] Department overlay boxes: {state_str} (Press [B] to toggle)"
+                    zone_manager.status_timer = 140
+                    print(f"[*] Department overlay boxes: {state_str}")
+                elif key in (ord('c'), ord('C')):
+                    zone_manager.reset_counts()
+                elif key in (ord('r'), ord('R')):
+                    zone_manager.clear_all()
+                elif key in (ord('s'), ord('S')):
+                    zone_manager.save_to_config()
+                    zone_manager.status_msg = "[+] Configuration saved to camera_config.json!"
+                    zone_manager.status_timer = 120
+                    print("[*] Configuration saved to camera_config.json")
+                elif key in (ord('+'), ord('='), ord(']')):  # Increase face box size
+                    face_scale = round(min(2.5, face_scale + 0.10), 2)
+                    print(f"[*] Face box scale adjusted: {face_scale:.2f}x")
+                elif key in (ord('-'), ord('_'), ord('[')):  # Decrease face box size
+                    face_scale = round(max(0.6, face_scale - 0.10), 2)
+                    print(f"[*] Face box scale adjusted: {face_scale:.2f}x")
+                elif key in (ord('m'), ord('M')):  # Toggle anti-jitter smoothing
+                    smoother.enabled = not smoother.enabled
+                    print(f"[*] Anti-jitter Box Smoothing: {'ON' if smoother.enabled else 'OFF'}")
+                elif key in (ord('f'), ord('F')):  # Toggle head fallback
+                    show_head_fallback = not show_head_fallback
+                    print(f"[*] Head fallback when face is turned away: {'ON' if show_head_fallback else 'OFF (AI Faces Only)'}")
+                elif key in (ord('h'), ord('H')):  # Toggle HUD
+                    show_hud = not show_hud
+                    print(f"[*] Virtual entry line & sections: {'ON' if show_entry_line else 'OFF'}")
+                elif key in (ord('h'), ord('H')):  # Toggle HUD
+                    show_hud = not show_hud
 
     except KeyboardInterrupt:
         print("\n[*] Exiting on user interrupt...")
     finally:
         reader.release()
-        if not headless:
-            cv2.destroyAllWindows()
+        if biometric_reloader is not None:
+            biometric_reloader.stop()
+        if display is not None:
+            display.stop()
         sync_client.stop()
+        try:
+            cross_cam_tracker.flush()
+        except Exception as flush_err:
+            print(f"[!] Cross-camera state flush failed: {flush_err}")
         employee_dept_tracker.finalize_all(time.time())
         print(f"\n[+] Local detection finished. Total Attendance: {zone_manager.attendance_total}, Section visits: {zone_manager.section_totals}")
 
@@ -6458,6 +7815,13 @@ def main():
         type=int,
         default=int(config.get("imgsz", 1024)),
         help="Inference input resolution in pixels (default: 1024)",
+    )
+    parser.add_argument(
+        "--cpu-threads",
+        type=int,
+        default=DEFAULT_CPU_THREADS,
+        help=f"CPU threads per library pool for this camera process (default: {DEFAULT_CPU_THREADS}; "
+             "0 = library defaults, use it if a face/body model falls back to CPU)",
     )
     parser.add_argument(
         "--model-type",
@@ -6574,6 +7938,28 @@ def main():
         help="Run without displaying local OpenCV window (service/background mode)",
     )
     parser.add_argument(
+        "--profile-interval",
+        type=float,
+        default=30.0,
+        help="Seconds between per-stage loop timing summaries (console + logs/stage_timing_<channel>.jsonl); 0 disables (default: 30)",
+    )
+    parser.add_argument(
+        "--max-fps",
+        type=float,
+        default=None,
+        help="Cap this camera's processing rate so the shared GPU goes to busier cameras; frame-counted "
+             "track buffers are rescaled to keep their duration in seconds. 0 = unlimited "
+             "(default: camera's 'max_fps' in camera_config.json, else global 'max_fps', else 0)",
+    )
+    parser.add_argument(
+        "--idle-fps",
+        type=float,
+        default=None,
+        help="Processing rate while the camera sees nobody (no person, no lost track, no pending entry); "
+             "full rate resumes on the next detection. 0 = off "
+             "(default: camera's 'idle_fps' in camera_config.json, else global 'idle_fps', else 0)",
+    )
+    parser.add_argument(
         "--tracker",
         type=str,
         default=config.get("tracker", settings.TRACKER_TYPE),
@@ -6581,6 +7967,7 @@ def main():
     )
 
     args = parser.parse_args()
+    apply_cpu_thread_cap(max(0, int(args.cpu_threads)))
 
     # Process positional arguments for channel and version keyword (e.g. '201', 'v2')
     raw_pos = [str(a).strip() for a in args.channel_args]
@@ -6658,6 +8045,16 @@ def main():
         else float(config.get("static_decor_seconds", 35.0))
     )
 
+    def _resolve_rate(cli_value: Optional[float], key: str) -> float:
+        if cli_value is not None:
+            return float(cli_value)
+        if selected_cam and key in selected_cam:
+            return float(selected_cam.get(key) or 0.0)
+        return float(config.get(key, 0.0) or 0.0)
+
+    resolved_max_fps = _resolve_rate(args.max_fps, "max_fps")
+    resolved_idle_fps = _resolve_rate(args.idle_fps, "idle_fps")
+
     run_local_detector(
         source=resolved_source,
         camera_id=resolved_camera_id,
@@ -6695,6 +8092,9 @@ def main():
         camera_name=resolved_camera_name,
         waiting_cutoff_seconds=resolved_cutoff,
         static_decor_seconds=resolved_static_decor,
+        profile_interval=args.profile_interval,
+        max_fps=resolved_max_fps,
+        idle_fps=resolved_idle_fps,
     )
 
 

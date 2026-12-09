@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Clock, Layers, Tag, Timer, Video, LucideIcon } from 'lucide-react';
+import { Clock, Layers, Settings as SettingsIcon, Tag, Timer, Video, LucideIcon } from 'lucide-react';
+import { PageTitle } from '../layout/PageTitle';
 import { useShowroom } from '../../context/ShowroomContext';
 import { useAuth } from '../../context/AuthContext';
 import { cameraService } from '../../services/cameraService';
@@ -66,21 +67,21 @@ export const SettingsView: React.FC = () => {
         {formatTime12(storeHours.openingTime)} – {formatTime12(storeHours.closingTime)}
       </span>
     ),
-    waiting: `Red alert at ${waitingConfig.slaCutoffMinutes} min`,
+    waiting: `Alert after ${waitingConfig.slaCutoffMinutes} min`,
     tagging: storeName || `${taggingConfig.purposes.filter((p) => p.isActive).length} purposes`,
   };
 
   return (
-    <div className="mx-auto max-w-6xl pb-16">
-      <header className="page-header">
-        <h1 className="font-['Outfit'] text-[26px] font-semibold leading-tight text-slate-900">Settings</h1>
-        <p className="mt-1 text-sm text-slate-500">
-          Set up cameras, floor zones, opening hours and visitor tagging
-          {user?.showroomName ? ` for ${user.showroomName}` : ''}.
-        </p>
+    <div className="w-full space-y-4 pb-12">
+      <header className="page-header flex">
+        <PageTitle
+          icon={SettingsIcon}
+          title="Settings"
+          subtitle={user?.showroomName ? `Set up ${user.showroomName}` : 'Cameras, zones, hours and tagging'}
+        />
       </header>
 
-      <div className="mt-6 grid grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-[15rem_minmax(0,1fr)] lg:items-start">
+      <div className="grid grid-cols-[minmax(0,1fr)] gap-5 lg:grid-cols-[15rem_minmax(0,1fr)] lg:items-start">
         <nav aria-label="Settings sections" className="min-w-0 lg:sticky lg:top-24">
           <ul className="-mx-1 flex gap-1.5 overflow-x-auto px-1 pb-1 lg:mx-0 lg:flex-col lg:overflow-visible lg:px-0 lg:pb-0">
             {SECTIONS.map(({ id, label, icon: Icon }) => {
@@ -91,13 +92,13 @@ export const SettingsView: React.FC = () => {
                     type="button"
                     onClick={() => go(id)}
                     aria-current={on ? 'page' : undefined}
-                    className={`group flex w-full items-start gap-3 rounded-xl px-3 py-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
-                      on ? 'bg-white shadow-sm ring-1 ring-slate-200' : 'hover:bg-slate-100'
+                    className={`group flex w-full items-start gap-3 rounded-xl px-3 py-2.5 text-left transition-colors duration-200 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                      on ? 'bg-blue-50 shadow-sm ring-1 ring-blue-300' : 'hover:bg-blue-50 hover:ring-1 hover:ring-blue-200'
                     }`}
                   >
-                    <Icon className={`mt-0.5 h-4 w-4 shrink-0 ${on ? 'text-blue-600' : 'text-slate-400 group-hover:text-slate-600'}`} />
+                    <Icon className={`mt-0.5 h-4 w-4 shrink-0 ${on ? 'text-blue-600' : 'text-slate-400 group-hover:text-blue-600'}`} />
                     <span className="min-w-0">
-                      <span className={`block whitespace-nowrap text-sm font-semibold ${on ? 'text-slate-900' : 'text-slate-700'}`}>
+                      <span className={`block whitespace-nowrap text-sm font-semibold ${on ? 'text-blue-900' : 'text-slate-700 group-hover:text-blue-800'}`}>
                         {label}
                       </span>
                       <span className="mt-0.5 block truncate whitespace-nowrap text-xs text-slate-500">{summary[id]}</span>

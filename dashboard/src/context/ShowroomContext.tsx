@@ -54,10 +54,21 @@ interface ShowroomContextType {
   /** Widen the fetched visitor history so it starts no later than this IST date (YYYY-MM-DD). */
   ensureVisitorHistoryFrom: (dateStr?: string | null) => void;
   clearAllVisitors: () => Promise<void>;
+  clearVisitorsForDay: (date: string) => Promise<number | null>;
+  deleteVisitor: (visitorId: string) => Promise<boolean>;
+  markVisitorAsEmployee: (visitorId: string, employeeId: string) => Promise<{ ok: boolean; error?: string }>;
 
   // Employees & Attendance
   employees: Employee[];
   attendance: AttendanceRecord[];
+  /** Attendance records filtered by the global Report Scope (dateFilter / customDateRange). */
+  scopedAttendance: AttendanceRecord[];
+  /** Fetch attendance records for a specific date (YYYY-MM-DD) or inclusive date range. */
+  fetchAttendanceForRange: (params: {
+    date?: string;
+    startDate?: string;
+    endDate?: string;
+  }) => Promise<AttendanceRecord[]>;
   addEmployee: (employee: Employee, attendance?: AttendanceRecord) => void;
   updateEmployee: (
     employeeId: string,
@@ -233,6 +244,105 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   });
 
+  const istDateStr = useCallback((offsetDays = 0) => {
+    const d = new Date();
+    if (offsetDays !== 0) d.setDate(d.getDate() + offsetDays);
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(d);
+  }, []);
+
+  const [scopedAttendance, setScopedAttendance] = useState<AttendanceRecord[] | null>(null);
+  const attendanceLookupRef = React.useRef<Map<string, AttendanceRecord>>(new Map());
+
+  const mapBackendAttendanceRecord = useCallback((r: any, idx: number): AttendanceRecord => {
+    const fallbackDate = istDateStr(0);
+    // Employee has checked out if last_check_out exists (and is not identical to first_check_in)
+    const hasSegmentCheckout = Array.isArray(r.segments) && r.segments.some((s: any) => Boolean(s.check_out));
+    const isSameAsCheckIn = r.first_check_in && r.last_check_out && !hasSegmentCheckout &&
+      Math.abs(new Date(r.last_check_out).getTime() - new Date(r.first_check_in).getTime()) < 1000;
+    const hasCheckedOut = Boolean(r.last_check_out && !isSameAsCheckIn);
+
+    const resolveImg = (u?: string | null) =>
+      u ? (u.startsWith('http') || u.startsWith('data:') ? u : `${FASTAPI_BASE_URL}${u}`) : null;
+
+    return {
+      id: `att-${r.employee_id}-${r.date || fallbackDate}-${idx}`,
+      employeeId: r.employee_id,
+      employeeName: r.name,
+      role: r.designation,
+      department: r.department,
+      avatarUrl: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=120&auto=format&fit=crop&q=80',
+      date: r.date || fallbackDate,
+      checkInTime: r.first_check_in
+        ? new Date(r.first_check_in).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
+        : null,
+      checkOutTime: hasCheckedOut
+        ? new Date(r.last_check_out).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
+        : null,
+      checkInImageUrl: resolveImg(r.check_in_image_url),
+      checkOutImageUrl: hasCheckedOut ? resolveImg(r.check_out_image_url) : null,
+      firstSeenTime: r.first_seen_at
+        ? new Date(r.first_seen_at).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
+        : null,
+      firstSeenImageUrl: resolveImg(r.first_seen_image_url),
+      firstSeenAt: r.first_seen_at || null,
+      seenBeforeCheckIn: Boolean(
+        r.first_seen_at && r.first_check_in &&
+        new Date(r.first_check_in).getTime() - new Date(r.first_seen_at).getTime() > 60_000
+      ),
+      segments: Array.isArray(r.segments)
+        ? r.segments.map((s: any) => ({
+            checkIn: s.check_in
+              ? new Date(s.check_in).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
+              : null,
+            checkOut: s.check_out
+              ? new Date(s.check_out).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
+              : null,
+            checkInImageUrl: resolveImg(s.check_in_image_url),
+            checkOutImageUrl: resolveImg(s.check_out_image_url),
+          }))
+        : [],
+      status:
+        r.status === 'PRESENT'
+          ? 'Present'
+          : r.status === 'LATE'
+          ? 'Late'
+          : r.status === 'HALF_DAY'
+          ? 'Present'
+          : r.status === 'ON_LEAVE'
+          ? 'On Leave'
+          : r.status === 'ENTRY_NOT_CAPTURED'
+          ? 'Entry Not Captured'
+          : 'Absent',
+      lateMinutes: r.late_minutes ?? 0,
+      workHours: r.total_work_hours || 0,
+      method: r.entry_review === 'CONFIRMED' ? 'Owner-confirmed sighting' : r.status === 'ENTRY_NOT_CAPTURED' ? 'CCTV sighting (no entry)' : 'CCTV AI Check-in',
+    };
+  }, [istDateStr]);
+
+  const fetchAttendanceForRange = useCallback(async (params: {
+    date?: string;
+    startDate?: string;
+    endDate?: string;
+  }): Promise<AttendanceRecord[]> => {
+    try {
+      const qs = new URLSearchParams();
+      if (params.date) qs.set('attendance_date', params.date);
+      if (params.startDate) qs.set('start_date', params.startDate);
+      if (params.endDate) qs.set('end_date', params.endDate);
+      const query = qs.toString();
+      const res = await fetch(`${FASTAPI_BASE_URL}/api/v1/attendance/daily${query ? `?${query}` : ''}`);
+      if (!res.ok) return [];
+      const data = await res.json();
+      if (!data.records || !Array.isArray(data.records)) return [];
+      const mapped: AttendanceRecord[] = data.records.map(mapBackendAttendanceRecord);
+      mapped.forEach((rec) => attendanceLookupRef.current.set(rec.id, rec));
+      return mapped;
+    } catch (err) {
+      console.warn('Backend attendance fetch failed:', err);
+      return [];
+    }
+  }, [mapBackendAttendanceRecord]);
+
   // Synchronize registered employees & attendance from FastAPI backend
   useEffect(() => {
     let isMounted = true;
@@ -271,71 +381,7 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         if (res.ok) {
           const data = await res.json();
           if (isMounted && data.records && Array.isArray(data.records)) {
-            const todayStr = new Date().toISOString().split('T')[0];
-            const mapped: AttendanceRecord[] = data.records.map((r: any, idx: number) => {
-              // Employee has checked out if last_check_out exists (and is not identical to first_check_in)
-              const hasSegmentCheckout = Array.isArray(r.segments) && r.segments.some((s: any) => Boolean(s.check_out));
-              const isSameAsCheckIn = r.first_check_in && r.last_check_out && !hasSegmentCheckout &&
-                Math.abs(new Date(r.last_check_out).getTime() - new Date(r.first_check_in).getTime()) < 1000;
-              const hasCheckedOut = Boolean(r.last_check_out && !isSameAsCheckIn);
-
-              const resolveImg = (u?: string | null) =>
-                u ? (u.startsWith('http') || u.startsWith('data:') ? u : `${FASTAPI_BASE_URL}${u}`) : null;
-
-              return {
-                id: `att-${r.employee_id}-${r.date || todayStr}-${idx}`,
-                employeeId: r.employee_id,
-                employeeName: r.name,
-                role: r.designation,
-                department: r.department,
-                avatarUrl: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=120&auto=format&fit=crop&q=80',
-                date: r.date || todayStr,
-                checkInTime: r.first_check_in
-                  ? new Date(r.first_check_in).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
-                  : null,
-                checkOutTime: hasCheckedOut
-                  ? new Date(r.last_check_out).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
-                  : null,
-                checkInImageUrl: resolveImg(r.check_in_image_url),
-                checkOutImageUrl: hasCheckedOut ? resolveImg(r.check_out_image_url) : null,
-                firstSeenTime: r.first_seen_at
-                  ? new Date(r.first_seen_at).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
-                  : null,
-                firstSeenImageUrl: resolveImg(r.first_seen_image_url),
-                firstSeenAt: r.first_seen_at || null,
-                seenBeforeCheckIn: Boolean(
-                  r.first_seen_at && r.first_check_in &&
-                  new Date(r.first_check_in).getTime() - new Date(r.first_seen_at).getTime() > 60_000
-                ),
-                segments: Array.isArray(r.segments)
-                  ? r.segments.map((s: any) => ({
-                      checkIn: s.check_in
-                        ? new Date(s.check_in).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
-                        : null,
-                      checkOut: s.check_out
-                        ? new Date(s.check_out).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
-                        : null,
-                      checkInImageUrl: resolveImg(s.check_in_image_url),
-                      checkOutImageUrl: resolveImg(s.check_out_image_url),
-                    }))
-                  : [],
-                status:
-                  r.status === 'PRESENT'
-                    ? 'Present'
-                    : r.status === 'LATE'
-                    ? 'Late'
-                    : r.status === 'HALF_DAY'
-                    ? 'Present'
-                    : r.status === 'ON_LEAVE'
-                    ? 'On Leave'
-                    : r.status === 'ENTRY_NOT_CAPTURED'
-                    ? 'Entry Not Captured'
-                    : 'Absent',
-                lateMinutes: r.late_minutes ?? 0,
-                workHours: r.total_work_hours || 0,
-                method: r.entry_review === 'CONFIRMED' ? 'Owner-confirmed sighting' : r.status === 'ENTRY_NOT_CAPTURED' ? 'CCTV sighting (no entry)' : 'CCTV AI Check-in',
-              };
-            });
+            const mapped: AttendanceRecord[] = data.records.map(mapBackendAttendanceRecord);
             setAttendance(mapped);
           }
         }
@@ -627,11 +673,6 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   // today (polled every 2.5 s) and history [visitorHistoryFrom, yesterday] (polled every 60 s).
   // Both requests are date-bounded, so the backend returns every visitor in range rather than
   // only the newest 200, which made Yesterday / 7-day / custom-range views silently incomplete.
-  const istDateStr = (offsetDays = 0) => {
-    const d = new Date();
-    if (offsetDays !== 0) d.setDate(d.getDate() + offsetDays);
-    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(d);
-  };
   const isTodayPartition = (v: VisitorRecord, todayStr: string) => !v.date || v.date >= todayStr;
 
   // Default history covers Last 30 Days (today-29) and the 7-day hourly average (today-7).
@@ -640,6 +681,11 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (!dateStr) return;
     setVisitorHistoryFrom((prev) => (dateStr < prev ? dateStr : prev));
   }, []);
+
+  // Read through a ref: mapBackendVisitor runs inside polling closures that would
+  // otherwise keep the cutoff from the first render.
+  const slaCutoffSecRef = React.useRef(900);
+  slaCutoffSecRef.current = (showroomSettings.waitingConfig?.slaCutoffMinutes ?? 15) * 60;
 
   const mapBackendVisitor = (v: any): VisitorRecord => ({
           id: v.id,
@@ -669,7 +715,7 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           zoneDwell: v.zoneDwell || { [v.zoneEntered || 'Main Showroom']: `${v.durationMinutes || 1} mins` },
           waitingSeconds: v.waitingSeconds || 0,
           isWaiting: Boolean(v.isWaiting && !v.exitTime && !v.assignedSalesperson),
-          waitingBreach: Boolean((v.waitingBreach || (v.waitingSeconds && v.waitingSeconds >= 900)) && !v.exitTime && !v.assignedSalesperson),
+          waitingBreach: Boolean((v.waitingBreach || (v.waitingSeconds && v.waitingSeconds >= slaCutoffSecRef.current)) && !v.exitTime && !v.assignedSalesperson),
           waitingFormatted: v.waitingFormatted || (v.waitingSeconds ? `${Math.floor(v.waitingSeconds / 60)}m ${v.waitingSeconds % 60}s` : '0s'),
           visitLog: Array.isArray(v.visitLog)
             ? v.visitLog.map((seg: any) => {
@@ -677,6 +723,7 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 return { ...seg, entryImage: abs(seg.entryImage), exitImage: abs(seg.exitImage) };
               })
             : [],
+          latestEntryAt: v.latestEntryAt || null,
   });
 
   const refreshVisitors = async () => {
@@ -724,6 +771,37 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     localStorage.removeItem('jms_visitors');
   };
 
+  // Delete one IST day's visitors; returns the number deleted, or null on failure.
+  const clearVisitorsForDay = async (date: string): Promise<number | null> => {
+    const res = await cameraService.clearVisitorsForDay(date);
+    if (!res) return null;
+    setVisitors((prev) => prev.filter((v) => v.date !== date));
+    if (date === istDateStr(0)) {
+      setStoreHours((prev) => ({ ...prev, actualFirstEntryToday: null, actualLastExitToday: null }));
+      setSectionCounts({ sales: 0, accounts: 0 });
+      setSectionOccupancy({ sales: 0, accounts: 0 });
+      setLastSyncedFootfall(0);
+      await refreshVisitors();
+    }
+    return res.deleted_count ?? 0;
+  };
+
+  const deleteVisitor = async (visitorId: string): Promise<boolean> => {
+    const target = visitors.find((v) => v.id === visitorId || v.visitorId === visitorId);
+    if (!target) return false;
+    const ok = await cameraService.deleteVisitor(target.visitorId || target.id);
+    if (ok) setVisitors((prev) => prev.filter((v) => v !== target && v.id !== target.id));
+    return ok;
+  };
+
+  const markVisitorAsEmployee = async (visitorId: string, employeeId: string) => {
+    const target = visitors.find((v) => v.id === visitorId || v.visitorId === visitorId);
+    if (!target) return { ok: false, error: 'Visitor not found' };
+    const res = await cameraService.markVisitorAsEmployee(target.visitorId || target.id, employeeId);
+    if (res.ok) setVisitors((prev) => prev.filter((v) => v !== target && v.id !== target.id));
+    return res;
+  };
+
   useEffect(() => {
     refreshVisitors();
     const visInterval = setInterval(refreshVisitors, 2500);
@@ -742,6 +820,38 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   useEffect(() => {
     if (dateFilter === 'custom') ensureVisitorHistoryFrom(customDateRange.start || customDateRange.end);
   }, [dateFilter, customDateRange.start, customDateRange.end, ensureVisitorHistoryFrom]);
+
+  // Keep scopedAttendance in sync with the global Report Scope (dateFilter / customDateRange).
+  useEffect(() => {
+    let cancelled = false;
+    if (dateFilter === 'today') {
+      setScopedAttendance(null);
+      return;
+    }
+    const loadScoped = async () => {
+      const todayStr = istDateStr(0);
+      let rows: AttendanceRecord[] = [];
+      if (dateFilter === 'yesterday') {
+        rows = await fetchAttendanceForRange({ date: istDateStr(-1) });
+      } else if (dateFilter === 'last7' || dateFilter === 'last30') {
+        const startStr = istDateStr(dateFilter === 'last7' ? -6 : -29);
+        rows = await fetchAttendanceForRange({ startDate: startStr, endDate: todayStr });
+      } else if (dateFilter === 'custom') {
+        const { start, end } = customDateRange;
+        if (start || end) {
+          rows = await fetchAttendanceForRange({
+            startDate: start || undefined,
+            endDate: end || undefined,
+          });
+        }
+      }
+      if (!cancelled) setScopedAttendance(rows);
+    };
+    loadScoped();
+    return () => {
+      cancelled = true;
+    };
+  }, [dateFilter, customDateRange.start, customDateRange.end, istDateStr, fetchAttendanceForRange]);
 
   // Add new visitor
   const addNewVisitor = (record: Partial<VisitorRecord>) => {
@@ -1003,13 +1113,25 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   };
 
+  const findAttendanceRecord = (recordId: string): AttendanceRecord | undefined =>
+    attendance.find((item) => item.id === recordId) ||
+    scopedAttendance?.find((item) => item.id === recordId) ||
+    attendanceLookupRef.current.get(recordId);
+
+  const patchAttendanceRecord = (recordId: string, updater: (item: AttendanceRecord) => AttendanceRecord) => {
+    setAttendance((prev) => prev.map((item) => (item.id === recordId ? updater(item) : item)));
+    setScopedAttendance((prev) => (prev ? prev.map((item) => (item.id === recordId ? updater(item) : item)) : prev));
+    const existing = attendanceLookupRef.current.get(recordId);
+    if (existing) attendanceLookupRef.current.set(recordId, updater(existing));
+  };
+
   const markAttendance = async (
     recordId: string,
     status: AttendanceRecord['status'],
     checkInTime?: string,
     checkOutTime?: string
   ): Promise<{ ok: boolean; error?: string }> => {
-    const target = attendance.find((item) => item.id === recordId);
+    const target = findAttendanceRecord(recordId);
     if (!target) return { ok: false, error: 'Attendance record not found.' };
 
     const isCleared = status === 'Absent' || status === 'On Leave';
@@ -1085,35 +1207,29 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             checkOutImageUrl: img(s.check_out_image_url),
           }))
         : [];
-      setAttendance((prev) =>
-        prev.map((item) =>
-          item.id === recordId
-            ? {
-                ...item,
-                status:
-                  r.status === 'PRESENT'
-                    ? 'Present'
-                    : r.status === 'LATE'
-                    ? 'Late'
-                    : r.status === 'HALF_DAY'
-                    ? 'Present'
-                    : r.status === 'ON_LEAVE'
-                    ? 'On Leave'
-                    : r.status === 'ENTRY_NOT_CAPTURED'
-                    ? 'Entry Not Captured'
-                    : 'Absent',
-                checkInTime: fmt(r.first_check_in),
-                checkOutTime: fmt(r.last_check_out),
-                checkInImageUrl: img(r.check_in_image_url),
-                checkOutImageUrl: r.last_check_out ? img(r.check_out_image_url) : null,
-                segments: isCleared ? [] : freshSegments,
-                lateMinutes: r.late_minutes ?? 0,
-                workHours: r.total_work_hours || 0,
-                method: r.entry_review === 'CONFIRMED' ? 'Owner-confirmed sighting' : 'Manual Override',
-              }
-            : item
-        )
-      );
+      patchAttendanceRecord(recordId, (item) => ({
+        ...item,
+        status:
+          r.status === 'PRESENT'
+            ? 'Present'
+            : r.status === 'LATE'
+            ? 'Late'
+            : r.status === 'HALF_DAY'
+            ? 'Present'
+            : r.status === 'ON_LEAVE'
+            ? 'On Leave'
+            : r.status === 'ENTRY_NOT_CAPTURED'
+            ? 'Entry Not Captured'
+            : 'Absent',
+        checkInTime: fmt(r.first_check_in),
+        checkOutTime: fmt(r.last_check_out),
+        checkInImageUrl: img(r.check_in_image_url),
+        checkOutImageUrl: r.last_check_out ? img(r.check_out_image_url) : null,
+        segments: isCleared ? [] : freshSegments,
+        lateMinutes: r.late_minutes ?? 0,
+        workHours: r.total_work_hours || 0,
+        method: r.entry_review === 'CONFIRMED' ? 'Owner-confirmed sighting' : 'Manual Override',
+      }));
       return { ok: true };
     } catch (err) {
       console.warn('Backend attendance override failed:', err);
@@ -1127,7 +1243,7 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     action: 'CONFIRM' | 'REJECT',
     checkInIso?: string | null
   ): Promise<{ ok: boolean; error?: string }> => {
-    const target = attendance.find((item) => item.id === recordId);
+    const target = findAttendanceRecord(recordId);
     if (!target) return { ok: false, error: 'Attendance record not found.' };
     try {
       const res = await fetch(`${FASTAPI_BASE_URL}/api/v1/attendance/review-entry`, {
@@ -1154,20 +1270,14 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const r = await res.json();
       const fmt = (iso?: string | null) =>
         iso ? new Date(iso).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true }) : null;
-      setAttendance((prev) =>
-        prev.map((item) =>
-          item.id === recordId
-            ? {
-                ...item,
-                status: r.status === 'LATE' ? 'Late' : r.status === 'ABSENT' ? 'Absent' : 'Present',
-                checkInTime: fmt(r.first_check_in),
-                checkInImageUrl: action === 'CONFIRM' ? item.firstSeenImageUrl : null,
-                lateMinutes: r.late_minutes ?? 0,
-                method: action === 'CONFIRM' ? 'Owner-confirmed sighting' : item.method,
-              }
-            : item
-        )
-      );
+      patchAttendanceRecord(recordId, (item) => ({
+        ...item,
+        status: r.status === 'LATE' ? 'Late' : r.status === 'ABSENT' ? 'Absent' : 'Present',
+        checkInTime: fmt(r.first_check_in),
+        checkInImageUrl: action === 'CONFIRM' ? item.firstSeenImageUrl : null,
+        lateMinutes: r.late_minutes ?? 0,
+        method: action === 'CONFIRM' ? 'Owner-confirmed sighting' : item.method,
+      }));
       return { ok: true };
     } catch (err) {
       console.warn('Backend entry review failed:', err);
@@ -1835,6 +1945,24 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
   }, [visitors, attendance, sectionCounts, sectionOccupancy, dateFilter, customDateRange, waitingConfig, lastSyncedFootfall, taggingConfig.purposes, purposeColorMap]);
 
+  const filterVisitorsByScope = () => {
+    const todayStr = istDateStr(0);
+    if (dateFilter === 'today') return visitors.filter((v) => !v.date || v.date === todayStr);
+    if (dateFilter === 'yesterday') {
+      const yStr = istDateStr(-1);
+      return visitors.filter((v) => v.date === yStr);
+    }
+    if (dateFilter === 'last7' || dateFilter === 'last30') {
+      const startStr = istDateStr(dateFilter === 'last7' ? -6 : -29);
+      return visitors.filter((v) => !!v.date && v.date >= startStr && v.date <= todayStr);
+    }
+    if (dateFilter === 'custom') {
+      const { start, end } = customDateRange;
+      return visitors.filter((v) => !!v.date && (!start || v.date >= start) && (!end || v.date <= end));
+    }
+    return visitors;
+  };
+
   // Export functions
   const exportVisitorsCSV = () => {
     const headers = [
@@ -1855,7 +1983,7 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       'System Notes',
     ];
 
-    const rows = visitors.map((v) => [
+    const rows = filterVisitorsByScope().map((v) => [
       v.visitorId,
       v.date,
       v.firstSeenTime,
@@ -1873,7 +2001,7 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       v.notes || '',
     ]);
 
-    downloadCsv(`Showroom_Visitors_Report_${new Date().toISOString().split('T')[0]}.csv`, headers, rows);
+    downloadCsv(`Showroom_Visitors_Report_${istDateStr(0)}.csv`, headers, rows);
   };
 
   const exportAttendanceCSV = () => {
@@ -1890,7 +2018,7 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       'Method',
     ];
 
-    const rows = attendance.map((a) => [
+    const rows = (scopedAttendance ?? attendance).map((a) => [
       a.employeeId,
       a.employeeName,
       a.role,
@@ -1903,7 +2031,7 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       a.method,
     ]);
 
-    downloadCsv(`Showroom_Attendance_Report_${new Date().toISOString().split('T')[0]}.csv`, headers, rows);
+    downloadCsv(`Showroom_Attendance_Report_${istDateStr(0)}.csv`, headers, rows);
   };
 
   return (
@@ -1919,8 +2047,13 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         refreshVisitors,
         ensureVisitorHistoryFrom,
         clearAllVisitors,
+        clearVisitorsForDay,
+        deleteVisitor,
+        markVisitorAsEmployee,
         employees,
         attendance,
+        scopedAttendance: scopedAttendance ?? attendance,
+        fetchAttendanceForRange,
         addEmployee,
         updateEmployee,
         addEmployeePhotos,

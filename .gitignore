@@ -104,3 +104,11 @@ static/
 # Edge detector learned static-decor regions (per camera, runtime state)
 .static_decor_*.json
 .static_decor_*.json.tmp
+
+# Learned person heights per camera (local_detector.PersonHeightPrior)
+.person_heights_*.json
+
+# Live cross-camera identity state shared by detector processes (runtime data, not source)
+.cross_camera_state.json
+.cross_camera_state.json.lock
+.cross_cam_tmp_*.json

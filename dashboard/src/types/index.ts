@@ -84,6 +84,7 @@ export interface VisitorRecord {
   waitingBreach?: boolean;
   waitingFormatted?: string;
   visitLog?: VisitLogEntry[]; // entry/exit pairs; more than one when the visitor left and re-entered
+  latestEntryAt?: string | null; // ISO time of the most recent entry (re-entry or first entry)
 }
 
 export type AttendanceStatus = 'Present' | 'Absent' | 'Late' | 'On Leave' | 'Entry Not Captured';

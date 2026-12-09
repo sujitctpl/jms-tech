@@ -3,7 +3,8 @@ import { Check, Eye, EyeOff, Pencil, Plus, TrendingUp, X } from 'lucide-react';
 import { useShowroom } from '../../context/ShowroomContext';
 import { StoreProfile, VisitPurposeOption } from '../../types';
 import { isSalesPurpose, makeTaggingId, nextTaggingColor } from '../../data/taggingPresets';
-import { Field, NoticeState, Notice, SectionCard, SettingRow, SettingsSectionProps } from './ui';
+import { Field, Notice, SectionCard, SettingRow, SettingsSectionProps } from './ui';
+import { useNotice } from './useNotice';
 import { useReportDirty } from './useReportDirty';
 import { btnPrimary, btnSecondary, inputClass } from './styles';
 
@@ -54,11 +55,11 @@ const InlineInput: React.FC<{
         type="button"
         onClick={submit}
         disabled={!value.trim()}
-        className="rounded-full bg-blue-600 px-3 py-1 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-40"
+        className="rounded-full bg-blue-600 px-3 py-1 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-40 transition-colors duration-200 ease-out"
       >
         {submitLabel}
       </button>
-      <button type="button" onClick={onCancel} aria-label="Cancel" className="rounded-full p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700">
+      <button type="button" onClick={onCancel} aria-label="Cancel" className="rounded-full p-1 text-slate-400 hover:bg-blue-50 hover:text-blue-700 transition-colors duration-200 ease-out">
         <X className="h-3.5 w-3.5" />
       </button>
     </div>
@@ -81,7 +82,8 @@ export const TaggingSettingsSection: React.FC<SettingsSectionProps> = ({ onDirty
   const [draft, setDraft] = useState<Draft | null>(null);
   const [addingPurpose, setAddingPurpose] = useState(false);
   const [editingPurposeId, setEditingPurposeId] = useState<string | null>(null);
-  const [notice, setNotice] = useState<NoticeState>(null);
+  const [notice, flash] = useNotice(4000);
+  const setNotice = flash;
   const [isSaving, setIsSaving] = useState(false);
 
   const isEditing = draft !== null;
@@ -96,10 +98,7 @@ export const TaggingSettingsSection: React.FC<SettingsSectionProps> = ({ onDirty
     setNotice({ tone: 'error', text });
     return false as const;
   };
-  const showSuccess = (text: string) => {
-    setNotice({ tone: 'success', text });
-    setTimeout(() => setNotice(null), 4000);
-  };
+  const showSuccess = (text: string) => setNotice({ tone: 'success', text });
 
   const persist = async (
     next: { presetId: string; storeProfiles: StoreProfile[]; purposes: VisitPurposeOption[] },
@@ -207,7 +206,7 @@ export const TaggingSettingsSection: React.FC<SettingsSectionProps> = ({ onDirty
 
   const pill = (on: boolean) =>
     `inline-flex items-center gap-1 rounded-full border py-1 text-sm font-medium ${
-      on ? 'border-blue-600 bg-blue-600 pl-3 pr-3 text-white' : 'border-slate-200 bg-white pl-3 pr-1 text-slate-700 hover:border-slate-300'
+      on ? 'border-blue-600 bg-blue-600 pl-3 pr-3 text-white' : 'border-slate-200 bg-white pl-3 pr-1 text-slate-700 hover:border-blue-400 hover:bg-blue-50 hover:text-blue-700'
     }`;
 
   return (
@@ -238,7 +237,7 @@ export const TaggingSettingsSection: React.FC<SettingsSectionProps> = ({ onDirty
                     type="button"
                     onClick={() => deleteStore(p.id)}
                     aria-label={`Delete ${p.name}`}
-                    className="rounded-full p-1 text-slate-300 hover:bg-red-50 hover:text-red-600"
+                    className="rounded-full p-1 text-slate-300 hover:bg-red-50 hover:text-red-600 transition-colors duration-200 ease-out"
                   >
                     <X className="h-3 w-3" />
                   </button>
@@ -249,7 +248,7 @@ export const TaggingSettingsSection: React.FC<SettingsSectionProps> = ({ onDirty
           <button
             type="button"
             onClick={startNewStore}
-            className="inline-flex items-center gap-1 rounded-full border border-dashed border-slate-300 px-3 py-1 text-sm font-medium text-slate-500 hover:border-blue-600 hover:text-blue-700"
+            className="inline-flex items-center gap-1 rounded-full border border-dashed border-slate-300 px-3 py-1 text-sm font-medium text-slate-500 hover:border-blue-600 hover:bg-blue-50 hover:text-blue-700 transition-colors duration-200 ease-out"
           >
             <Plus className="h-3.5 w-3.5" />
             New store type
@@ -360,7 +359,7 @@ export const TaggingSettingsSection: React.FC<SettingsSectionProps> = ({ onDirty
                       aria-pressed={isSalesPurpose(p)}
                       title={isSalesPurpose(p) ? 'Sales visit: counted in booking conversion' : 'Not a sales visit: excluded from booking conversion'}
                       aria-label={isSalesPurpose(p) ? `${p.label} is a sales visit` : `${p.label} is not a sales visit`}
-                      className={`rounded-full p-1 ${isSalesPurpose(p) ? 'text-emerald-600 hover:bg-emerald-50' : 'text-slate-300 hover:bg-slate-100 hover:text-slate-500'}`}
+                      className={`rounded-full p-1 ${isSalesPurpose(p) ? 'text-emerald-600 hover:bg-emerald-50' : 'text-slate-300 hover:bg-blue-50 hover:text-blue-600'}`}
                     >
                       <TrendingUp className="h-3.5 w-3.5" />
                     </button>
@@ -376,7 +375,7 @@ export const TaggingSettingsSection: React.FC<SettingsSectionProps> = ({ onDirty
                         onClick={() => updatePurpose(p.id, { isActive: !p.isActive })}
                         title={p.isActive ? 'Hide from tagging' : 'Show in tagging'}
                         aria-label={p.isActive ? `Hide ${p.label}` : `Show ${p.label}`}
-                        className="rounded-full p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                        className="rounded-full p-1 text-slate-400 hover:bg-blue-50 hover:text-blue-700 transition-colors duration-200 ease-out"
                       >
                         {p.isActive ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
                       </button>
@@ -384,7 +383,7 @@ export const TaggingSettingsSection: React.FC<SettingsSectionProps> = ({ onDirty
                         type="button"
                         onClick={() => setDraftPurposes((prev) => prev.filter((x) => x.id !== p.id))}
                         aria-label={`Remove ${p.label}`}
-                        className="rounded-full p-1 text-slate-300 hover:bg-red-50 hover:text-red-600"
+                        className="rounded-full p-1 text-slate-300 hover:bg-red-50 hover:text-red-600 transition-colors duration-200 ease-out"
                       >
                         <X className="h-3.5 w-3.5" />
                       </button>
@@ -407,7 +406,7 @@ export const TaggingSettingsSection: React.FC<SettingsSectionProps> = ({ onDirty
                 <button
                   type="button"
                   onClick={() => setAddingPurpose(true)}
-                  className="inline-flex items-center gap-1 rounded-full border border-dashed border-slate-300 bg-white px-3 py-1 text-sm font-medium text-slate-500 hover:border-blue-600 hover:text-blue-700"
+                  className="inline-flex items-center gap-1 rounded-full border border-dashed border-slate-300 bg-white px-3 py-1 text-sm font-medium text-slate-500 hover:border-blue-600 hover:bg-blue-50 hover:text-blue-700 transition-colors duration-200 ease-out"
                 >
                   <Plus className="h-3.5 w-3.5" />
                   Add purpose
