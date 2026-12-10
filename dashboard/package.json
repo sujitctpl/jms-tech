@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "server": "tsx server/index.ts",
-    "tunnel": "ngrok http --url=xylographical-hiedi-uneconomizing.ngrok-free.dev 5173",
+    "tunnel": "ngrok http --url=diploma-eclair-emerald.ngrok-free.dev 8000",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview"
