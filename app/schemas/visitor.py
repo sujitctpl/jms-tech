@@ -1,9 +1,52 @@
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 # Sales result of a visit. "" in a request clears a recorded outcome.
 VisitOutcome = Literal["Booked", "Follow-up", "Not interested"]
+
+_PHONE_CHARS = re.compile(r"^\+?[0-9 ()\-.]+$")
+
+
+def _clean_customer_name(v: Optional[str]) -> Optional[str]:
+    """None keeps the stored name; '' (or blank) clears it."""
+    if v is None:
+        return None
+    return " ".join(v.split())
+
+
+def _clean_customer_phone(v: Optional[str]) -> Optional[str]:
+    """None keeps the stored phone; '' (or blank) clears it. Stored as typed, trimmed."""
+    if v is None:
+        return None
+    v = v.strip()
+    if not v:
+        return ""
+    digits = sum(ch.isdigit() for ch in v)
+    if not _PHONE_CHARS.match(v) or not 7 <= digits <= 15:
+        raise ValueError("Enter a valid phone number (7 to 15 digits, optional leading +).")
+    return v
+
+
+class CustomerContactFields(BaseModel):
+    """Optional customer contact typed by staff, so a tagged visit can be followed up as a lead."""
+    customer_name: Optional[str] = Field(
+        None, max_length=100, description="Customer name; omit to keep the stored value, '' to clear it"
+    )
+    customer_phone: Optional[str] = Field(
+        None, max_length=20, description="Customer phone; omit to keep the stored value, '' to clear it"
+    )
+
+    @field_validator("customer_name")
+    @classmethod
+    def _name(cls, v: Optional[str]) -> Optional[str]:
+        return _clean_customer_name(v)
+
+    @field_validator("customer_phone")
+    @classmethod
+    def _phone(cls, v: Optional[str]) -> Optional[str]:
+        return _clean_customer_phone(v)
 
 
 class VisitLogEntry(BaseModel):
@@ -28,6 +71,8 @@ class VisitorResponse(BaseModel):
     durationMinutes: int = 1
     notes: str = ""  # system notes (appearance, tracker tokens, exit-match evidence)
     staffNotes: Optional[str] = None
+    customerName: Optional[str] = None
+    customerPhone: Optional[str] = None
     taggingStatus: str = "Untagged"
     date: str
     genderEstimated: Optional[str] = "Unspecified"
@@ -53,7 +98,7 @@ class VisitorListResponse(BaseModel):
     untagged_count: int
 
 
-class VisitorTagRequest(BaseModel):
+class VisitorTagRequest(CustomerContactFields):
     # max_length mirrors the String(50) visit_purpose column (purposes are free-text, set in Settings)
     visit_purpose: str = Field(
         ..., min_length=1, max_length=50, description="E.g. Test Ride, Vehicle Enquiry, Booking, Service, etc."
@@ -128,7 +173,7 @@ class VisitorDetectResponse(BaseModel):
     message: str
 
 
-class WalkInCreateRequest(BaseModel):
+class WalkInCreateRequest(CustomerContactFields):
     visit_purpose: Optional[str] = Field(None, max_length=50)
     visit_outcome: Optional[VisitOutcome] = None
     assigned_salesperson: Optional[str] = None

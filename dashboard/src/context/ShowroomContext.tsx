@@ -37,13 +37,14 @@ import { downloadCsv } from '../utils/csv';
 interface ShowroomContextType {
   // Visitors
   visitors: VisitorRecord[];
-  /** staffNotes / outcome: undefined keeps the stored value; '' / null clears it. */
+  /** staffNotes / outcome / customer fields: undefined keeps the stored value; '' / null clears it. */
   tagVisitor: (
     visitorId: string,
     purpose: VisitPurpose,
     salesperson: string,
     staffNotes?: string,
     outcome?: VisitOutcome | null,
+    customer?: { name?: string; phone?: string },
   ) => Promise<{ ok: boolean; error?: string }>;
   addNewVisitor: (record: Partial<VisitorRecord>) => void;
   checkoutVisitor: (visitorId: string) => void;
@@ -624,6 +625,7 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     salesperson: string,
     staffNotes?: string,
     outcome?: VisitOutcome | null,
+    customer?: { name?: string; phone?: string },
   ): Promise<{ ok: boolean; error?: string }> => {
     const target = visitors.find((v) => v.id === visitorId || v.visitorId === visitorId);
     const pidToTag = target?.visitorId || target?.id || visitorId;
@@ -639,13 +641,15 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               ...(outcome !== undefined ? { visitOutcome: outcome } : {}),
               assignedSalesperson: salesperson || v.assignedSalesperson,
               staffNotes: staffNotes !== undefined ? staffNotes.trim() || null : v.staffNotes,
+              customerName: customer?.name !== undefined ? customer.name.trim() || null : v.customerName,
+              customerPhone: customer?.phone !== undefined ? customer.phone.trim() || null : v.customerPhone,
               taggingStatus: 'Tagged' as TaggingStatus,
             }
           : v
       )
     );
     // Sync with backend API using canonical visitor ID
-    const result = await cameraService.tagVisitor(pidToTag, purpose, salesperson, staffNotes, outcome);
+    const result = await cameraService.tagVisitor(pidToTag, purpose, salesperson, staffNotes, outcome, customer);
     if (!result.ok) {
       console.warn('Failed to persist visitor tag to server:', result.error);
       if (target) {
@@ -658,6 +662,8 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   visitOutcome: target.visitOutcome,
                   assignedSalesperson: target.assignedSalesperson,
                   staffNotes: target.staffNotes,
+                  customerName: target.customerName,
+                  customerPhone: target.customerPhone,
                   taggingStatus: target.taggingStatus,
                 }
               : v
@@ -705,6 +711,8 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           durationMinutes: v.durationMinutes || 1,
           notes: v.notes || '',
           staffNotes: v.staffNotes || null,
+          customerName: v.customerName || null,
+          customerPhone: v.customerPhone || null,
           taggingStatus: (v.taggingStatus as 'Tagged' | 'Untagged') || (v.visitPurpose ? 'Tagged' : 'Untagged'),
           date: v.date,
           genderEstimated: v.genderEstimated || 'Male',
@@ -871,6 +879,8 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       durationMinutes: 1,
       notes: 'Manual walk-in registered at reception',
       staffNotes: record.staffNotes || null,
+      customerName: record.customerName || null,
+      customerPhone: record.customerPhone || null,
       taggingStatus: record.visitPurpose ? 'Tagged' : 'Untagged',
       date: new Date().toISOString().split('T')[0],
       genderEstimated: record.genderEstimated || 'Male',
@@ -888,6 +898,8 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       visit_outcome: record.visitOutcome || undefined,
       assigned_salesperson: record.assignedSalesperson || undefined,
       notes: record.staffNotes || undefined,
+      customer_name: record.customerName || undefined,
+      customer_phone: record.customerPhone || undefined,
     }).then(() => {
       refreshVisitors();
     }).catch(() => {});
@@ -1974,6 +1986,8 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       'Visit Purpose',
       'Outcome',
       'Assigned Salesperson',
+      'Customer Name',
+      'Customer Phone',
       'Duration (Mins)',
       'Wait Time',
       'Waiting SLA Status',
@@ -1992,6 +2006,8 @@ export const ShowroomProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       v.visitPurpose || 'Untagged',
       v.visitOutcome || (isBookingPurpose(v.visitPurpose) ? 'Booked' : ''),
       v.assignedSalesperson || 'Unassigned',
+      v.customerName || '',
+      v.customerPhone || '',
       v.durationMinutes,
       v.waitingFormatted || `${v.waitingSeconds || 0}s`,
       v.waitingBreach ? 'SLA Breach (>15m)' : v.isWaiting ? 'Currently Waiting' : 'Attended',

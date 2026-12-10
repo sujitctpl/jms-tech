@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { useShowroom } from '../../context/ShowroomContext';
 import { VisitPurpose } from '../../types';
+import { customerPhoneError } from '../../utils/formatters';
 import { X, UserPlus, Sparkles, CheckCircle2 } from 'lucide-react';
 
 interface QuickAddVisitorModalProps {
@@ -14,6 +15,9 @@ export const QuickAddVisitorModal: React.FC<QuickAddVisitorModalProps> = ({ isOp
   const [purpose, setPurpose] = useState<VisitPurpose | ''>('');
   const [salesperson, setSalesperson] = useState<string>('');
   const [notes, setNotes] = useState<string>('');
+  const [customerName, setCustomerName] = useState<string>('');
+  const [customerPhone, setCustomerPhone] = useState<string>('');
+  const [phoneError, setPhoneError] = useState<string | null>(null);
   const [zone, setZone] = useState<'Main Showroom' | 'Display Area' | 'Test Track' | 'Customer Lounge' | 'Service Bay'>(
     'Main Showroom'
   );
@@ -23,16 +27,26 @@ export const QuickAddVisitorModal: React.FC<QuickAddVisitorModalProps> = ({ isOp
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    const err = customerPhoneError(customerPhone);
+    if (err) {
+      setPhoneError(err);
+      return;
+    }
     addNewVisitor({
       visitPurpose: purpose ? (purpose as VisitPurpose) : null,
       assignedSalesperson: purpose ? salesperson : null,
       staffNotes: notes.trim() || null,
+      customerName: customerName.trim() || null,
+      customerPhone: customerPhone.trim() || null,
       zoneEntered: zone,
     });
 
     setSuccess(true);
     setTimeout(() => {
       setSuccess(false);
+      setCustomerName('');
+      setCustomerPhone('');
+      setPhoneError(null);
       onClose();
     }, 600);
   };
@@ -104,6 +118,40 @@ export const QuickAddVisitorModal: React.FC<QuickAddVisitorModalProps> = ({ isOp
                 </select>
               </div>
             )}
+
+            {/* Customer contact, for lead follow-up */}
+            <div>
+              <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">
+                Customer Contact (Optional)
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  value={customerName}
+                  onChange={(e) => setCustomerName(e.target.value)}
+                  maxLength={100}
+                  autoComplete="off"
+                  aria-label="Customer name"
+                  placeholder="Customer name"
+                  className="w-full px-3.5 py-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-blue-600 focus:ring-2 focus:ring-blue-100 outline-none transition font-medium text-slate-800"
+                />
+                <input
+                  type="tel"
+                  inputMode="tel"
+                  value={customerPhone}
+                  onChange={(e) => { setCustomerPhone(e.target.value); setPhoneError(null); }}
+                  maxLength={20}
+                  autoComplete="off"
+                  aria-label="Customer phone"
+                  aria-invalid={!!phoneError}
+                  placeholder="Phone number"
+                  className={`w-full px-3.5 py-2.5 text-xs bg-slate-50 border rounded-xl focus:bg-white focus:ring-2 outline-none transition font-medium text-slate-800 ${
+                    phoneError ? 'border-rose-400 focus:border-rose-500 focus:ring-rose-100' : 'border-slate-200 focus:border-blue-600 focus:ring-blue-100'
+                  }`}
+                />
+              </div>
+              {phoneError && <p className="text-[11px] text-rose-600 font-semibold mt-1.5">{phoneError}</p>}
+            </div>
 
             {/* Zone */}
             <div>

@@ -58,6 +58,10 @@ class PersonIdentity(Base):
     notes: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     # Free text typed by staff in the tag / walk-in form (model enquired, follow-up details).
     staff_notes: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    # Customer contact typed by staff (tag / walk-in form) so a tagged visit can be followed up as a lead.
+    # Not biometric: retention expiry keeps these with the rest of the visit record.
+    customer_name: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    customer_phone: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
     visitor_type: Mapped[str] = mapped_column(String(20), default="New", nullable=False)
     tagging_status: Mapped[str] = mapped_column(String(20), default="Untagged", nullable=False)
     gender_estimated: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)

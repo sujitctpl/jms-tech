@@ -927,6 +927,8 @@ class VisitorService:
             durationMinutes=duration,
             notes=record.notes or "",
             staffNotes=getattr(record, "staff_notes", None),
+            customerName=getattr(record, "customer_name", None),
+            customerPhone=getattr(record, "customer_phone", None),
             taggingStatus=record.tagging_status or ("Tagged" if record.visit_purpose else "Untagged"),
             date=date_str,
             genderEstimated=record.gender_estimated or "Unspecified",
@@ -989,6 +991,8 @@ class VisitorService:
             assigned_salesperson=payload.assigned_salesperson,
             notes=payload.notes,
             visit_outcome=payload.visit_outcome,
+            customer_name=payload.customer_name,
+            customer_phone=payload.customer_phone,
         )
         if not record:
             raise HTTPException(
@@ -1178,7 +1182,7 @@ class VisitorService:
         keep.waiting_breach = bool(keep.waiting_breach or absorb.waiting_breach)
         keep.is_waiting = bool(absorb.is_waiting) if absorb.exit_time is None else False
         for attr in ("face_embedding", "body_embedding", "visit_purpose", "visit_outcome", "assigned_salesperson",
-                     "gender_estimated", "age_group_estimated"):
+                     "customer_name", "customer_phone", "gender_estimated", "age_group_estimated"):
             if getattr(keep, attr) is None and getattr(absorb, attr) is not None:
                 setattr(keep, attr, getattr(absorb, attr))
         if keep.visit_purpose:
@@ -2202,9 +2206,13 @@ class VisitorService:
             assigned_salesperson=payload.assigned_salesperson,
         )
         staff_notes = (payload.notes or "").strip() or None
-        if payload.visit_outcome or staff_notes:
+        customer_name = payload.customer_name or None
+        customer_phone = payload.customer_phone or None
+        if payload.visit_outcome or staff_notes or customer_name or customer_phone:
             record.visit_outcome = payload.visit_outcome
             record.staff_notes = staff_notes
+            record.customer_name = customer_name
+            record.customer_phone = customer_phone
             self.db.add(record)
             self.db.commit()
             self.db.refresh(record)

@@ -901,6 +901,15 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ onNavigateTab, onTag
                 </div>
               </dl>
 
+              {(inspectedVisitor.customerName || inspectedVisitor.customerPhone) && (
+                <div className="text-sm">
+                  <span className="block text-xs text-slate-500">Customer</span>
+                  <p className="text-slate-800">
+                    {[inspectedVisitor.customerName, inspectedVisitor.customerPhone].filter(Boolean).join(' · ')}
+                  </p>
+                </div>
+              )}
+
               {inspectedVisitor.staffNotes && (
                 <div className="text-sm">
                   <span className="block text-xs text-slate-500">Staff notes</span>

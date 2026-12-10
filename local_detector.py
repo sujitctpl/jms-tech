@@ -5605,8 +5605,10 @@ def run_local_detector(
         print(f"[*] Loading YOLO model: {resolved_model} on {device.upper()}...")
         from ultralytics import YOLO
 
-        model = YOLO(resolved_model)
-        model.to(device)
+        model = YOLO(resolved_model, task="detect")
+        if str(resolved_model).lower().endswith(".pt"):
+            model.to(device)
+        # Exported formats (.engine TensorRT, .onnx) are bound to their device at load; .to() raises on them.
         print(f"[+] YOLO model loaded successfully on {device_name}!")
 
     # Load Face Detector (SCRFD or YuNet)

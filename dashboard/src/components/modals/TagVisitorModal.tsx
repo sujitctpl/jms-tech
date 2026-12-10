@@ -2,7 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { VisitorRecord, VisitPurpose, VisitOutcome, VISIT_OUTCOMES } from '../../types';
 import { isSalesPurpose, isBookingPurpose } from '../../data/taggingPresets';
 import { useShowroom } from '../../context/ShowroomContext';
-import { X, UserCheck, CheckCircle2, ZoomIn, User } from 'lucide-react';
+import { customerPhoneError } from '../../utils/formatters';
+import { X, UserCheck, CheckCircle2, ZoomIn, User, Phone } from 'lucide-react';
 
 interface TagVisitorModalProps {
   visitor: VisitorRecord | null;
@@ -16,6 +17,8 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
   const [selectedSalesperson, setSelectedSalesperson] = useState<string>('');
   const [selectedOutcome, setSelectedOutcome] = useState<VisitOutcome | null>(null);
   const [notes, setNotes] = useState<string>('');
+  const [customerName, setCustomerName] = useState<string>('');
+  const [customerPhone, setCustomerPhone] = useState<string>('');
   const [isSaved, setIsSaved] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -58,6 +61,8 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
       // Staff notes only. The system notes (tracker tokens, exit-match scores) are read-only here:
       // editing them broke exit attribution for tagged visitors.
       setNotes(visitor.staffNotes || '');
+      setCustomerName(visitor.customerName || '');
+      setCustomerPhone(visitor.customerPhone || '');
       setIsSaved(false);
       setIsSaving(false);
       setSaveError(null);
@@ -91,10 +96,16 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedPurpose || isSaving) return;
+    const phoneErr = customerPhoneError(customerPhone);
+    if (phoneErr) {
+      setSaveError(phoneErr);
+      return;
+    }
     setSaveError(null);
     setIsSaving(true);
     const result = await tagVisitor(
       visitor.id, selectedPurpose, selectedSalesperson, notes, showOutcome ? selectedOutcome : null,
+      { name: customerName, phone: customerPhone },
     );
     setIsSaving(false);
     if (!result.ok) {
@@ -316,6 +327,46 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
                 </p>
               </div>
             )}
+
+            {/* Customer contact, for lead follow-up */}
+            <div>
+              <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">
+                Customer Contact (Optional)
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="relative">
+                  <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+                    <User className="w-4 h-4" />
+                  </div>
+                  <input
+                    type="text"
+                    value={customerName}
+                    onChange={(e) => setCustomerName(e.target.value)}
+                    maxLength={100}
+                    autoComplete="off"
+                    aria-label="Customer name"
+                    placeholder="Customer name"
+                    className="w-full pl-10 pr-3.5 py-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-blue-600 focus:ring-2 focus:ring-blue-100 outline-none transition font-semibold text-slate-800"
+                  />
+                </div>
+                <div className="relative">
+                  <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+                    <Phone className="w-4 h-4" />
+                  </div>
+                  <input
+                    type="tel"
+                    inputMode="tel"
+                    value={customerPhone}
+                    onChange={(e) => setCustomerPhone(e.target.value)}
+                    maxLength={20}
+                    autoComplete="off"
+                    aria-label="Customer phone"
+                    placeholder="Phone number"
+                    className="w-full pl-10 pr-3.5 py-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-blue-600 focus:ring-2 focus:ring-blue-100 outline-none transition font-semibold text-slate-800"
+                  />
+                </div>
+              </div>
+            </div>
 
             {/* Assigned Salesperson */}
             <div>

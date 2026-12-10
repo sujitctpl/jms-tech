@@ -153,6 +153,8 @@ export const VisitPurposeView: React.FC<VisitPurposeViewProps> = ({ onTagVisitor
           return (
             v.visitorId.toLowerCase().includes(q) ||
             (v.staffNotes?.toLowerCase().includes(q) ?? false) ||
+            (v.customerName?.toLowerCase().includes(q) ?? false) ||
+            (v.customerPhone?.toLowerCase().includes(q) ?? false) ||
             (v.assignedSalesperson?.toLowerCase().includes(q) ?? false) ||
             (v.visitPurpose?.toLowerCase().includes(q) ?? false)
           );

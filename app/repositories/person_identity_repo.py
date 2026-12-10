@@ -246,8 +246,10 @@ class PersonIdentityRepository:
         assigned_salesperson: Optional[str] = None,
         notes: Optional[str] = None,
         visit_outcome: Optional[str] = None,
+        customer_name: Optional[str] = None,
+        customer_phone: Optional[str] = None,
     ) -> Optional[PersonIdentity]:
-        """visit_outcome: None keeps the stored outcome, "" clears it."""
+        """visit_outcome, customer_name, customer_phone: None keeps the stored value, "" clears it."""
         record = self.get_by_person_id(person_id)
         if not record:
             return None
@@ -260,6 +262,10 @@ class PersonIdentityRepository:
             record.staff_notes = notes.strip() or None
         if visit_outcome is not None:
             record.visit_outcome = visit_outcome or None
+        if customer_name is not None:
+            record.customer_name = customer_name or None
+        if customer_phone is not None:
+            record.customer_phone = customer_phone or None
         record.tagging_status = "Tagged"
         self.db.add(record)
         self.db.commit()

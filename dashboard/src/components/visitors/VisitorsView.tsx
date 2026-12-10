@@ -326,6 +326,8 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
             v.visitorId.toLowerCase().includes(q) ||
             (v.notes && v.notes.toLowerCase().includes(q)) ||
             (v.staffNotes && v.staffNotes.toLowerCase().includes(q)) ||
+            (v.customerName && v.customerName.toLowerCase().includes(q)) ||
+            (v.customerPhone && v.customerPhone.toLowerCase().includes(q)) ||
             (v.assignedSalesperson && v.assignedSalesperson.toLowerCase().includes(q)) ||
             (v.visitPurpose && v.visitPurpose.toLowerCase().includes(q));
           if (!matchesSearch) return false;
@@ -1538,6 +1540,13 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                         </div>
                       ))}
                     </div>
+                  </div>
+                )}
+
+                {(inspectedVisitor.customerName || inspectedVisitor.customerPhone) && (
+                  <div className="p-3 bg-slate-800/40 rounded-xl border border-slate-700/50 text-xs text-slate-200">
+                    <span className="text-[11px] text-slate-400 font-medium block mb-1">Customer</span>
+                    {[inspectedVisitor.customerName, inspectedVisitor.customerPhone].filter(Boolean).join(' · ')}
                   </div>
                 )}
 

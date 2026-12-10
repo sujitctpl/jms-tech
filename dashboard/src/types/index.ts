@@ -70,6 +70,9 @@ export interface VisitorRecord {
   notes: string;
   /** Notes typed by staff in the tag / walk-in form. */
   staffNotes?: string | null;
+  /** Customer contact typed by staff, for lead follow-up. */
+  customerName?: string | null;
+  customerPhone?: string | null;
   taggingStatus: TaggingStatus;
   date: string; // YYYY-MM-DD
   genderEstimated?: 'Male' | 'Female' | 'Unspecified';

@@ -65,8 +65,9 @@ def load_models(model_path: str, face_model: str, imgsz: int, half: bool):
     from local_detector import SCRFDDetector
 
     torch.backends.cudnn.benchmark = True
-    model = YOLO(model_path)
-    model.to("cuda:0")
+    model = YOLO(model_path, task="detect")
+    if model_path.lower().endswith(".pt"):
+        model.to("cuda:0")  # exported formats (.engine, .onnx) raise on .to()
     face = SCRFDDetector(model_path=face_model, conf_thresh=0.36)
     return model, face
 

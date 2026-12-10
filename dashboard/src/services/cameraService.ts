@@ -665,6 +665,7 @@ class CameraService {
     salesperson?: string,
     notes?: string,
     outcome?: string | null,
+    customer?: { name?: string; phone?: string },
   ): Promise<{ ok: true; data: any } | { ok: false; error: string }> {
     try {
       const res = await fetch(`${this.getBaseUrl()}/api/v1/visitors/${encodeURIComponent(personId)}/tag`, {
@@ -677,6 +678,9 @@ class CameraService {
           notes: notes ?? null,
           // undefined keeps the stored outcome; null clears it ('' on the wire)
           ...(outcome !== undefined ? { visit_outcome: outcome ?? '' } : {}),
+          // undefined keeps the stored contact; '' clears it
+          ...(customer?.name !== undefined ? { customer_name: customer.name.trim() } : {}),
+          ...(customer?.phone !== undefined ? { customer_phone: customer.phone.trim() } : {}),
         }),
       });
       if (!res.ok) {
@@ -729,7 +733,14 @@ class CameraService {
   /**
    * Log manual walk-in visitor from reception
    */
-  async createWalkIn(payload: { visit_purpose?: string; visit_outcome?: string; assigned_salesperson?: string; notes?: string }): Promise<any | null> {
+  async createWalkIn(payload: {
+    visit_purpose?: string;
+    visit_outcome?: string;
+    assigned_salesperson?: string;
+    notes?: string;
+    customer_name?: string;
+    customer_phone?: string;
+  }): Promise<any | null> {
     try {
       const res = await fetch(`${this.getBaseUrl()}/api/v1/visitors/walk-in`, {
         method: 'POST',
