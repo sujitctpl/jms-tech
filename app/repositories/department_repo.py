@@ -34,6 +34,10 @@ def bgr_to_hex(bgr: List[int]) -> str:
     return "#00D7FF"
 
 
+def _is_drawn(box) -> bool:
+    return isinstance(box, (list, tuple)) and len(box) == 4 and any(box)
+
+
 def slugify(text: str) -> str:
     """Generate a clean slug identifier from name."""
     s = text.lower().strip()
@@ -128,41 +132,67 @@ class DepartmentRepository:
             with open(config_path, "r", encoding="utf-8") as f:
                 config_data = json.load(f)
 
-            active_depts = self.list_departments(only_active=True)
+            all_depts = self.list_departments()
+            active_depts = [d for d in all_depts if d.is_active]
+            known_ids = {d.id for d in all_depts}
 
+            # Each camera's drawn area lives in that camera's `sections` in this file: the detector
+            # writes it there before it PATCHes the box here. The DB holds a single box per
+            # department, so for a department shared by all cameras it is just whichever camera drew
+            # last. Copying it over every camera erased or moved drawings on the other cameras, and a
+            # PATCH that never arrived left a zero box that wiped the drawing on the next sync.
             cams = config_data.setdefault("cameras", {})
-            for cam_key, cam_data in cams.items():
-                if isinstance(cam_data, dict):
-                    cam_id = cam_data.get("camera_id")
-                    existing_sections = cam_data.get("sections", [])
-                    # Map existing section id -> box / poly to preserve user-drawn coordinates
-                    existing_boxes = {}
-                    existing_polys = {}
-                    if isinstance(existing_sections, list):
-                        for es in existing_sections:
-                            if isinstance(es, dict) and "id" in es and "box" in es:
-                                if es["box"] and es["box"] != [0, 0, 0, 0]:
-                                    existing_boxes[es["id"]] = es["box"]
-                                    if isinstance(es.get("poly"), list) and len(es["poly"]) == 4:
-                                        existing_polys[es["id"]] = es["poly"]
+            for cam_data in cams.values():
+                if not isinstance(cam_data, dict):
+                    continue
+                cam_id = cam_data.get("camera_id")
+                drawn: dict = {}
+                hidden = cam_data.get("hidden_sections")
+                if isinstance(hidden, dict):
+                    drawn.update({k: v for k, v in hidden.items() if isinstance(v, dict)})
+                existing_sections = cam_data.get("sections")
+                if isinstance(existing_sections, list):
+                    for es in existing_sections:
+                        if isinstance(es, dict) and es.get("id") is not None and "box" in es:
+                            drawn[str(es["id"])] = es
 
-                    cam_sections = []
-                    for d in active_depts:
-                        if d.camera_id is None or (cam_id and str(d.camera_id) == str(cam_id)):
-                            box_val = d.box or [0, 0, 0, 0]
-                            sec_entry = {
-                                "id": d.id,
-                                "name": d.name,
-                                "color": hex_to_bgr(d.color),
-                                "box": box_val,
-                            }
-                            if box_val != [0, 0, 0, 0] and d.id in existing_polys:
-                                sec_entry["poly"] = existing_polys[d.id]
-                            cam_sections.append(sec_entry)
-                    cam_data["sections"] = cam_sections
+                cam_sections = []
+                for d in active_depts:
+                    if not (d.camera_id is None or (cam_id and str(d.camera_id) == str(cam_id))):
+                        continue
+                    prev = drawn.get(d.id)
+                    if prev is not None:
+                        # This camera's own drawing, including a deliberate clear (zero box).
+                        box_val = prev.get("box") or [0, 0, 0, 0]
+                        poly = prev.get("poly")
+                    elif d.camera_id is not None:
+                        # Department dedicated to this camera: its DB box is this camera's box.
+                        box_val, poly = d.box or [0, 0, 0, 0], None
+                    else:
+                        box_val, poly = [0, 0, 0, 0], None
+                    sec_entry = {
+                        "id": d.id,
+                        "name": d.name,
+                        "color": hex_to_bgr(d.color),
+                        "box": box_val,
+                    }
+                    if _is_drawn(box_val) and isinstance(poly, list) and len(poly) == 4:
+                        sec_entry["poly"] = poly
+                    cam_sections.append(sec_entry)
+                cam_data["sections"] = cam_sections
 
-            # Commit any box updates preserved back to DB
-            self.db.commit()
+                # Keep the drawing of a department that is turned off (or no longer on this camera)
+                # so turning it back on restores it. Deleted departments are dropped.
+                shown = {s["id"] for s in cam_sections}
+                kept = {
+                    sid: {k: v for k, v in sec.items() if k in ("box", "poly")}
+                    for sid, sec in drawn.items()
+                    if sid not in shown and sid in known_ids and _is_drawn(sec.get("box"))
+                }
+                if kept:
+                    cam_data["hidden_sections"] = kept
+                else:
+                    cam_data.pop("hidden_sections", None)
 
             write_json_atomic(config_path, config_data)
 

@@ -158,6 +158,7 @@ In overhead showroom CCTV feeds, visitors frequently turn 180° away from the en
    - **Match** only if $\text{reid} \ge 0.70$ (or `VIT_REID_MATCH_THRESHOLD` = $0.86$ for `vit_b16`) $\land$ $\text{torso\_sim} \ge 0.40$ (score $0.6\,\text{reid} + 0.4\,\text{clothing}$). There is deliberately no low-reid branch: dark tops with jeans are too common, and a reid 0.62-0.70 "clothing agrees" branch departed the wrong visitor (a long-sleeve shirt matched to a short-sleeve tee). A missed exit is preferred to a wrong one.
    - **Weak Re-ID band (`osnet` only, $0.60 \le \text{reid} < 0.70$)**: front-in vs side/back-out views of the same person often score $0.60 \le \text{reid} < 0.70$. When no candidate passes the main rule, the top band candidate is accepted only if (a) $\text{torso\_sim} \ge 0.80$, colours are compatible, sleeves (short = warm skin-coloured forearms, long = fabric) do not contradict, and reliable trousers do not contradict (`clothing_color.weak_reid_support`); and (b) its reid beats every other in-store visitor by $\ge 0.08$ (with a single visitor, against a stranger baseline of 0.50). Logged in `exit_debug_backend.jsonl` under `weak_band`. Non-matches are capped at 0.45, below the backend's 0.48 exit-eligibility bar.
    - **ViT Exit Review Band (`vit_b16` only, `VIT_REVIEW_REID_MIN` = $0.78$ to `0.86`)**: below $0.86$, same-person and stranger CLIP-ReID scores overlap. A band candidate is matched only when `clothing >= VIT_REVIEW_CLOTH_MIN` ($0.80$) and it leads every plausible rival (no veto, `clothing >= VIT_REVIEW_RIVAL_CLOTH_MIN` = $0.60$) by `VIT_REVIEW_MARGIN` ($0.06$), and is **always** flagged `Needs Review` for staff to confirm or undo.
+   - **Clothing floor and near-tie rivals (all body exits)**: a body match needs `clothing >= EXIT_BODY_CLOTH_MIN` ($0.60$) even above the Re-ID bar (CLIP-ReID scores strangers up to ~$0.87$ on this camera). When the closest plausible rival (no veto, `clothing >= 0.60`, not itself a match) is within `EXIT_RIVAL_REVIEW_MARGIN` ($0.03$) Re-ID of the winner, the exit is kept but flagged `Needs Review`, naming the rival (or `"possible duplicate"` when the two records' entry photos match at `EXIT_DUPLICATE_REID_MIN`).
    - Known limit: two different people in the same plain colours (white shirt + dark trousers) are only separated by reid.
 
 ### 2.6 Edge Sync Queue with Reconnect Retry (`DashboardSyncClient`)
@@ -321,9 +322,10 @@ sequenceDiagram
 
     UI->>UI: Receptionist clicks photo thumbnail -> Opens High-Res Lightbox
     UI->>UI: Clicks "Tag This Visitor" -> TagVisitorModal displays portrait & appearance
-    UI->>Backend: PATCH /api/v1/visitors/VIS-2026-1042/tag (purpose: "Vehicle Enquiry", staff: "Rajesh")
-    Backend->>DB: UPDATE PersonIdentity (tagging_status: "Tagged", visit_purpose: "Vehicle Enquiry")
+    UI->>Backend: PATCH /api/v1/visitors/VIS-2026-1042/tag (purpose: "Vehicle Enquiry", staff: "Rajesh", customer_name, customer_phone)
+    Backend->>DB: UPDATE PersonIdentity (tagging_status: "Tagged", visit_purpose: "Vehicle Enquiry", customer_name, customer_phone)
 ```
+> **Note**: Staff can also capture `customer_name` and `customer_phone` from `QuickAddVisitorModal` (stored on `person_identities` via migration `0015_customer_contact`) for CRM lead export.
 
 ### 5.1 Multi-Frame Best-Shot Quality Scoring
 Rather than committing to the very first frame where a face is detected (which is typically far away, motion-blurred, or looking sideways at the entrance door), the edge engine continuously scores every frame using a composite metric:
@@ -654,11 +656,12 @@ sequenceDiagram
 ### 8.1 Stream Pre-Flight Connectivity Verification
 Before saving a camera stream to production, the manager can verify reachability via `/api/v1/cameras/test-stream`. The backend attempts an OpenCV connection, confirms H.264/H.265 decoding, and returns the native resolution ($W \times H$) and FPS.
 
-### 8.2 Zero-Downtime Hot-Reloading
+### 8.2 Zero-Downtime Hot-Reloading & Edge-Drawn Shape Preservation
 The edge engine's `check_and_reload_config()` checks the file modification timestamp (`os.path.getmtime`) of `camera_config.json`. When configuration changes occur:
 * Updated department boundaries and entry line coordinates are re-parsed into memory.
 * Toolbar button layouts and zone geometry are recalculated.
 * Active video stream loops continue uninterrupted without needing process termination or restarts.
+* **Edge-Drawn Key Preservation**: `POST /api/v1/cameras/config` preserves `EDGE_DRAWN_KEYS` (`sections`, `hidden_sections`, `exit_zone`, `entry_line`) from `camera_config.json` so dashboard saves do not overwrite shapes drawn on the detector window, and `DepartmentRepository.sync_to_camera_config` preserves each camera's drawn section boxes/polygons independently across cameras.
 
 ### 8.3 Profile Archiving on Deletion
 When a camera channel is deleted via `DELETE /api/v1/cameras/channel/{channel_or_id}`:
@@ -845,6 +848,8 @@ erDiagram
         varchar avatar_url "Retina 320x320 portrait snapshot"
         varchar exit_avatar_url "Retina 320x320 departure snapshot"
         varchar visit_purpose "Vehicle Enquiry / Booking / Test Ride / Service"
+        varchar customer_name "Optional CRM lead name (0015_customer_contact)"
+        varchar customer_phone "Optional CRM lead phone (0015_customer_contact)"
         varchar assigned_salesperson "Staff name"
         varchar notes "CRM notes, appearance badge & Exit Match %"
         varchar visitor_type "always New"

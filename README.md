@@ -134,6 +134,7 @@ Detailed architectural flows, mathematical models, and sequence diagrams are doc
   - **Entrance vs. Floor Camera Role Separation**: Flags camera channel as `is_entrance: true/false`. Entrance cameras count walk-in footfall and detect exits; in-store floor cameras track zone occupancy and dwell times without double-counting store footfall.
   - **Zero-Downtime Hot-Reloading**: `local_detector.py` watches `camera_config.json` timestamp and reloads lines, exclusion zones, and departments without dropping active RTSP connections.
   - **Profile Archiving**: Deleting a camera channel automatically archives its calibrated geometric boundaries and entry line to `archived_camera_profiles` for seamless restoration.
+  - **Edge-Drawn Shape & Section Persistence**: `POST /api/v1/cameras/config` preserves `EDGE_DRAWN_KEYS` (`sections`, `hidden_sections`, `exit_zone`, `entry_line`) already written to `camera_config.json` so dashboard saves never clobber shapes drawn on the detector window; `DepartmentRepository.sync_to_camera_config` likewise preserves each camera's drawn section boxes/polygons across cameras.
 - **Automated Employee Attendance System**:
   - Real-time check-in and check-out punches logged automatically when staff enter or exit camera field of view.
   - **Punch Snapshot Capture (`static/uploads/employee_attendance/`)**: Captures employee check-in and check-out snapshots (`snapshot_url`, `check_in_image_url`, `check_out_image_url`). On the edge, `resolve_staff_body_box` selects the tracked body box that actually contains the recognized face (or synthesizes a head-and-torso region) so neighbouring desk boxes are never cropped.
@@ -152,8 +153,8 @@ Detailed architectural flows, mathematical models, and sequence diagrams are doc
 - **Local Video Preview & Overlays**:
   - Each detector process shows AI bounding boxes, tracks and HUD labels in its own OpenCV window (`Capermint Edge AI Detector - Cam <channel>`). Browser live preview is disabled: the backend `/frame` and `/stream` endpoints return `410 Gone`, so the dashboard's Live Preview page shows no video.
 - **Modern Web Dashboard (`dashboard/`)**:
-  - Built with React 19, Vite, TypeScript, and Tailwind CSS.
-  - Dynamic camera settings, dynamic department configuration, waiting time & SLA alert configuration, employee attendance management, peak hour heatmaps, visitor tagging, and exportable reports.
+  - Built with React 19, Vite, TypeScript, and Tailwind CSS; includes [`dashboard/vercel.json`](file:///c:/Users/capermint/Desktop/Abhishek/jms/dashboard/vercel.json) for Vercel hosting with dynamic Cloudflare quick-tunnel API routing (`?api=https://....trycloudflare.com` persisted in `localStorage` via `dashboard/src/config/env.ts`).
+  - Dynamic camera settings, dynamic department configuration, waiting time & SLA alert configuration, employee attendance management, peak hour heatmaps, visitor tagging & quick-add with optional **customer contact capture** (`customer_name`, `customer_phone` via `0015_customer_contact`), and exportable reports.
 - **Single-Command & Batch Multi-Camera Orchestration**:
   - Concurrently launch all 3 services (FastAPI, Express Auth, and Vite Dashboard) via `python scripts/run_all.py` or Windows `.bat` / `.ps1` scripts.
   - 1-Click edge detector launch via [`start_detector.bat`](file:///c:/Users/capermint/Desktop/Abhishek/jms/start_detector.bat).
@@ -247,7 +248,8 @@ jms/
 │   │   ├── index.ts                     # Express authentication backend (:5000)
 │   │   └── db.ts                        # PostgreSQL client connection pool
 │   ├── package.json
-│   └── vite.config.ts
+│   ├── vite.config.ts
+│   └── vercel.json                        # Vercel SPA & API rewrite configuration
 ├── scripts/                             # Multi-Service Orchestration & Benchmarking
 │   ├── run_all.py                       # Single-command runner for FastAPI, Auth, and Dashboard
 │   ├── run_multi_camera.py              # Parallel launcher for all configured camera feeds
@@ -305,11 +307,15 @@ jms/
 │   ├── test_pgvector_migration.py       # pgvector migration
 │   ├── test_rf_detr_pipeline.py         # RF-DETR detection pipeline
 │   ├── test_tracking_benchmarks.py      # Tracker benchmarks
+│   ├── test_customer_contact.py         # Customer name & phone validation/persistence
+│   ├── test_department_drawing_persistence.py  # Per-camera section & edge-drawn key preservation
+│   ├── test_exit_2026_12_11.py          # Body clothing floor & near-tie rival review regressions
 │   └── test_vision.py                   # Model wrapper, detector & tracker integration
 ├── .cross_camera_state.json             # Cross-camera persistent state registry
 ├── CLAUDE.md                            # Claude Code project guidelines and operational notes
 ├── alembic/                             # Database migration scripts
 ├── local_detector.py                    # Standalone Local Edge AI Video Processing Engine
+├── start_server.bat                     # 1-Click Backend + Cloudflare Quick Tunnel launcher for Vercel dashboard
 ├── start_detector.bat                   # 1-Click Windows Batch Launcher for Single-Camera Detector
 ├── run_all_cameras.bat                  # 1-Click Root Batch Launcher for All Configured CCTV Channels
 ├── run_multi_camera.bat                 # Concurrent Multi-Camera Launcher for Windows CMD
@@ -389,6 +395,8 @@ VIT_REID_NORM_MODE="imagenet"
 VIT_REID_MATCH_THRESHOLD=0.86  # exits auto-match at/above this
 VIT_REVIEW_REID_MIN=0.78       # 0.78-0.86: matched only with clothing >= 0.80 and a 0.06 Re-ID lead, always "Needs Review"
 EXIT_DUPLICATE_REID_MIN=0.86   # exit tie: entry photos this similar = one person registered twice, newer visit departs
+EXIT_BODY_CLOTH_MIN=0.60       # body-matched exits need clothing >= this even at full Re-ID
+EXIT_RIVAL_REVIEW_MARGIN=0.03  # body exit leading the closest plausible rival by less than this gets "Needs Review"
 EXIT_RECHECK_BAND_LOW=0.60
 EXIT_RECHECK_BAND_HIGH=0.75
 EXIT_RECHECK_TORSO_MIN=0.60
@@ -425,6 +433,9 @@ cd dashboard
 npm run dev
 ```
 - Web Dashboard: `http://localhost:5173`
+
+#### Remote / Vercel Dashboard (`start_server.bat`)
+When using the hosted Vercel dashboard (`https://jms-tech.vercel.app`) against a local showroom backend, double-click [`start_server.bat`](file:///c:/Users/capermint/Desktop/Abhishek/jms/start_server.bat). It starts the FastAPI backend on port `8000` (if down), launches a `cloudflared` quick tunnel (`*.trycloudflare.com`), and opens the dashboard with `?api=<tunnel_url>`. `dashboard/src/config/env.ts` validates the `trycloudflare.com` host and saves it in `localStorage` so no Vercel redeploy is needed between tunnel restarts.
 
 ---
 

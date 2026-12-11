@@ -199,6 +199,10 @@ def enforce_single_entrance(new_cams: Dict[str, Any], old_cams: Dict[str, Any]) 
     return None
 
 
+# Per-camera keys only the detector edits (drawn on its window); the dashboard never changes them.
+EDGE_DRAWN_KEYS = ("sections", "hidden_sections", "exit_zone", "entry_line")
+
+
 def _save_camera_config_locked(payload: Dict[str, Any], db: Session, config_path: str) -> Dict[str, Any]:
     existing_data: Dict[str, Any] = {}
     if os.path.exists(config_path):
@@ -236,7 +240,14 @@ def _save_camera_config_locked(payload: Dict[str, Any], db: Session, config_path
         # Preserve calibrated edge parameters like exclusion_zones, sections, and min_feet_y in backend
         for ch, cam_dict in new_cams.items():
             if isinstance(cam_dict, dict):
-                source_template = old_cams.get(ch) or archived_profiles.get(ch) or CHANNEL_CALIBRATIONS.get(ch, {})
+                old_cam = old_cams.get(ch) if isinstance(old_cams, dict) else None
+                if isinstance(old_cam, dict):
+                    # Shapes drawn on the detector window belong to the file. The dashboard sends the
+                    # copy it loaded when the page opened, so taking it would undo anything drawn since.
+                    for drawn_key in EDGE_DRAWN_KEYS:
+                        if drawn_key in old_cam:
+                            cam_dict[drawn_key] = old_cam[drawn_key]
+                source_template = old_cam or archived_profiles.get(ch) or CHANNEL_CALIBRATIONS.get(ch, {})
                 if isinstance(source_template, dict):
                     if ("exclusion_zones" not in cam_dict or not cam_dict.get("exclusion_zones")) and "exclusion_zones" in source_template:
                         cam_dict["exclusion_zones"] = source_template["exclusion_zones"]

@@ -65,6 +65,13 @@ class Settings(BaseSettings):
     # one person registered twice; the newer visit departs, flagged "possible duplicate" for staff to merge.
     # 0.86 = no stranger pair reached it in the 2026-12-02 calibration (max 0.858).
     EXIT_DUPLICATE_REID_MIN: float = 0.86
+    # Body-matched exits need at least this clothing similarity, whatever the Re-ID. 2026-12-11: a wrong exit
+    # (VIS-2026-1326) passed at reid 0.869 / clothing 0.48; every true match that day had clothing >= 0.64.
+    EXIT_BODY_CLOTH_MIN: float = 0.60
+    # A body exit whose Re-ID leads the closest plausible rival (no veto, clothing >= VIT_REVIEW_RIVAL_CLOTH_MIN)
+    # by less than this is flagged "Needs Review". 2026-12-11: wrong VIS-2026-1321 exit led by 0.021; true
+    # matches also land here when the rival is the same person registered twice, so flag, never reject.
+    EXIT_RIVAL_REVIEW_MARGIN: float = 0.03
     # Pose model that locates torso/legs for clothing colour tags and exit appearance matching.
     # Auto-downloaded on first use if missing; without it a fixed torso box is used (less accurate).
     CLOTHING_POSE_MODEL_PATH: str = "models/yolo11n-pose.pt"

@@ -301,6 +301,28 @@ class VisitorService:
         segs[idx][key] = url
         self._save_visit_log(record, segs)
 
+    def _discard_replaced_snapshot(self, record: PersonIdentity, field: str) -> None:
+        """Delete the file `record.<field>` points to before that field is replaced, unless something else
+        still shows it: the visit log keeps per-visit photos (the first visit's in_img is the original
+        avatar), and the other avatar field may share the file. 2026-12-11: SLA snapshots replaced
+        VIS-2026-1302's avatar and deleted the file its first visit still showed (broken image)."""
+        url = getattr(record, field, None)
+        if not url:
+            return
+        other = "exit_avatar_url" if field == "avatar_url" else "avatar_url"
+        referenced = {getattr(record, other, None)}
+        for s in self._load_visit_log(record):
+            referenced.update((s.get("in_img"), s.get("out_img")))
+        norm = lambda u: os.path.abspath(u.lstrip("/").split("?")[0])
+        path = norm(url)
+        if any(u and norm(u) == path for u in referenced):
+            return
+        if os.path.isfile(path):
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+
     def _save_reentry_snapshot(self, record: PersonIdentity, crop: Optional[np.ndarray]) -> Optional[str]:
         """Write the crop taken at a re-entry; returns its URL. Kept per segment (purged by retention)."""
         if crop is None or getattr(crop, "size", 0) == 0:
@@ -1595,6 +1617,11 @@ class VisitorService:
                 plausible_cloth_min = (float(review_cfg.get("rival_cloth_min", 0.60)) if review_cfg
                                        else float(getattr(settings, "VIT_REVIEW_RIVAL_CLOTH_MIN", 0.60)))
                 cand_crops = {}  # person_id -> entry photo, for the duplicate-record check in the ambiguity guard
+                cand_by_pid = {}  # person_id -> record, for the near-tie rival check
+                # Clothing floor for a body match: Re-ID alone cannot separate people on this camera (strangers
+                # reach 0.85-0.87 with CLIP-ReID). 2026-12-11 16:04: VIS-2026-1326 (green shirt, backpack) took a
+                # stranger's exit at reid 0.869 with clothing 0.48. True matches that day all had clothing >= 0.64.
+                exit_cloth_min = float(getattr(settings, "EXIT_BODY_CLOTH_MIN", 0.60))
                 for active_cand in active_cands:
                     if active_cand.person_id in vetoed_pids:
                         continue
@@ -1661,12 +1688,14 @@ class VisitorService:
                             "pid": active_cand.person_id, "path": "body", "reid": round(reid_s, 3),
                             "cloth": round(clothing_s, 3), "score": round(app_score, 3), "is_match": bool(is_match),
                             "in_store_s": int(time_in_store),
-                            "eligible": bool(is_match and time_in_store >= 7.0 and app_score >= 0.48),
+                            "eligible": bool(is_match and time_in_store >= 7.0 and app_score >= 0.48
+                                             and clothing_s >= exit_cloth_min),
                         })
                         _veto = getattr(self.body_embedder, "last_veto", None)
                         if _veto:
                             dbg["candidates"][-1]["veto"] = _veto
                         all_reids[active_cand.person_id] = float(reid_s)
+                        cand_by_pid[active_cand.person_id] = active_cand
                         if not _veto and clothing_s >= plausible_cloth_min:
                             plausible_pids.add(active_cand.person_id)
                         if (getattr(self.body_embedder, "allow_weak_band", True)
@@ -1684,7 +1713,7 @@ class VisitorService:
                                 and clothing_s >= review_cfg["cloth_min"]):
                             review_band.append((float(reid_s), float(clothing_s), active_cand))
                             dbg["candidates"][-1]["review_band"] = True
-                        if is_match and time_in_store >= 7.0 and app_score >= 0.48:
+                        if is_match and time_in_store >= 7.0 and app_score >= 0.48 and clothing_s >= exit_cloth_min:
                             eligible.append((float(app_score), float(reid_s), float(clothing_s), active_cand))
 
                 reid_override = False
@@ -1799,6 +1828,26 @@ class VisitorService:
 
                 if best_body_match:
                     record = best_body_match
+                    # Near-tie rival: another plausible visitor (no veto, clothing not contradicting) scored
+                    # almost the same Re-ID but stayed under the match bar, so the ambiguity guard (eligible
+                    # rivals only) never saw it. Keep the exit but have staff confirm it. 2026-12-11 13:16:
+                    # VIS-2026-1321 got a stranger's exit at 0.868 with VIS-2026-1333 at 0.847.
+                    rivals = [(all_reids[p], p) for p in plausible_pids
+                              if p != record.person_id and p in all_reids]
+                    if rivals and not forced_review_reason:
+                        r_reid, r_pid = max(rivals)
+                        tie_margin = float(getattr(settings, "EXIT_RIVAL_REVIEW_MARGIN", 0.03))
+                        if best_reid_score - r_reid < tie_margin:
+                            dup = self._duplicate_record_pair(record, cand_by_pid[r_pid], cand_crops)
+                            if dup is not None:
+                                forced_review_reason = f"possible duplicate of {r_pid}, please merge"
+                            else:
+                                forced_review_reason = (
+                                    f"{r_pid} looked almost as similar (Re-ID {r_reid*100:.0f}% vs "
+                                    f"{best_reid_score*100:.0f}%), please confirm"
+                                )
+                            dbg["near_tie_rival"] = {"pid": r_pid, "reid": round(r_reid, 3),
+                                                     "duplicate": dup is not None}
                     # "Only Candidate": no other visitor inside was a plausible alternative, so the score was
                     # never compared against anyone. A person whose entry was missed would land here too.
                     only_candidate = not (plausible_pids - {record.person_id})
@@ -1875,16 +1924,7 @@ class VisitorService:
                 os.makedirs("static/uploads/visitors", exist_ok=True)
                 now_epoch = int(datetime.now(timezone.utc).timestamp())
                 filename = f"{record.person_id}_exit_{now_epoch}.jpg"
-                if getattr(record, "exit_avatar_url", None):
-                    old_f = os.path.join(".", record.exit_avatar_url.lstrip("/").split("?")[0])
-                    entry_f = os.path.join(".", record.avatar_url.lstrip("/").split("?")[0]) if getattr(record, "avatar_url", None) else None
-                    if os.path.isfile(old_f):
-                        # Safety: never delete if avatar_url is pointing to the same file on disk
-                        if not entry_f or os.path.abspath(old_f) != os.path.abspath(entry_f):
-                            try:
-                                os.remove(old_f)
-                            except Exception:
-                                pass
+                self._discard_replaced_snapshot(record, "exit_avatar_url")
                 filepath = os.path.join("static", "uploads", "visitors", filename)
                 cv2.imwrite(filepath, exit_crop_img, [cv2.IMWRITE_JPEG_QUALITY, 95])
                 record.exit_avatar_url = f"/static/uploads/visitors/{filename}"
@@ -1904,13 +1944,7 @@ class VisitorService:
                     os.makedirs("static/uploads/visitors", exist_ok=True)
                     now_epoch = int(datetime.now(timezone.utc).timestamp())
                     filename = f"{record.person_id}_{now_epoch}.jpg"
-                    if record.avatar_url:
-                        old_f = os.path.join(".", record.avatar_url.lstrip("/").split("?")[0])
-                        if os.path.isfile(old_f):
-                            try:
-                                os.remove(old_f)
-                            except Exception:
-                                pass
+                    self._discard_replaced_snapshot(record, "avatar_url")
                     filepath = os.path.join("static", "uploads", "visitors", filename)
                     cv2.imwrite(filepath, crop_img, [cv2.IMWRITE_JPEG_QUALITY, 95])
                     record.avatar_url = f"/static/uploads/visitors/{filename}"
@@ -2328,13 +2362,7 @@ class VisitorService:
                     os.makedirs("static/uploads/visitors", exist_ok=True)
                     now_epoch = int(datetime.now(timezone.utc).timestamp())
                     filename = f"{existing_rec.person_id}_{now_epoch}.jpg"
-                    if existing_rec.avatar_url:
-                        old_f = os.path.join(".", existing_rec.avatar_url.lstrip("/").split("?")[0])
-                        if os.path.isfile(old_f):
-                            try:
-                                os.remove(old_f)
-                            except Exception:
-                                pass
+                    self._discard_replaced_snapshot(existing_rec, "avatar_url")
                     filepath = os.path.join("static", "uploads", "visitors", filename)
                     cv2.imwrite(filepath, face_img, [cv2.IMWRITE_JPEG_QUALITY, 95])
                     existing_rec.avatar_url = f"/static/uploads/visitors/{filename}"
