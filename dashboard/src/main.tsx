@@ -17,6 +17,53 @@ window.fetch = (input, init) => {
   return nativeFetch(input, init)
 }
 
+// <img> requests can't carry that header, so ngrok images come back as the HTML warning
+// page and render broken. Load them through fetch (which adds the header) and swap in a
+// blob URL. MJPEG camera streams are endless responses and can't be buffered this way.
+const ngrokBlobCache = new Map<string, Promise<string>>()
+const loadNgrokImage = (url: string) => {
+  let p = ngrokBlobCache.get(url)
+  if (!p) {
+    p = window.fetch(url)
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`)
+        return r.blob()
+      })
+      .then((b) => URL.createObjectURL(b))
+    p.catch(() => ngrokBlobCache.delete(url))
+    ngrokBlobCache.set(url, p)
+  }
+  return p
+}
+const fixNgrokImg = (img: HTMLImageElement) => {
+  const src = img.getAttribute('src')
+  if (!src || !src.includes('.ngrok') || /\/stream(\?|$)/.test(src)) return
+  img.dataset.ngrokSrc = src
+  loadNgrokImage(src)
+    .then((blobUrl) => {
+      // Skip if React pointed this element at a different image meanwhile.
+      if (img.dataset.ngrokSrc === src) img.setAttribute('src', blobUrl)
+    })
+    .catch(() => {})
+}
+const scanForImgs = (node: Node) => {
+  if (node instanceof HTMLImageElement) fixNgrokImg(node)
+  else if (node instanceof Element) node.querySelectorAll('img').forEach(fixNgrokImg)
+}
+new MutationObserver((mutations) => {
+  for (const m of mutations) {
+    if (m.type === 'attributes') {
+      if (m.target instanceof HTMLImageElement) fixNgrokImg(m.target)
+    }
+    else m.addedNodes.forEach(scanForImgs)
+  }
+}).observe(document.documentElement, {
+  childList: true,
+  subtree: true,
+  attributes: true,
+  attributeFilter: ['src'],
+})
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <BrowserRouter>
