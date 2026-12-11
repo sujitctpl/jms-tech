@@ -4,11 +4,17 @@ title JMS - Reconnect Dashboard Data
 cd /d "%~dp0"
 
 rem Double-click this when the Vercel dashboard shows 0s.
-rem It (re)starts whatever is down: the FastAPI backend (port 8000) and the ngrok tunnel.
+rem It (re)starts whatever is down: the FastAPI backend (port 8000) and the Cloudflare
+rem quick tunnel. A quick tunnel gets a NEW random URL each time it starts, so when the
+rem tunnel is restarted this opens the dashboard with ?api=<new url>, which the dashboard
+rem remembers in that browser (no Vercel redeploy needed).
 
-set "NGROK_DOMAIN=diploma-eclair-emerald.ngrok-free.dev"
+set "DASHBOARD_URL=https://jms-tech.vercel.app"
 set "LOCAL_HEALTH=http://localhost:8000/health"
-set "PUBLIC_HEALTH=https://%NGROK_DOMAIN%/health"
+set "URL_FILE=.tunnel_url"
+set "LOG_FILE=.tunnel.log"
+set "TUNNEL_URL="
+set "NEW_TUNNEL=0"
 
 echo ========================================================
 echo   JMS Showroom - reconnecting dashboard data
@@ -20,7 +26,7 @@ echo [1/3] Checking backend on port 8000...
 call :http_code "%LOCAL_HEALTH%"
 if "%CODE%"=="200" (
     echo       Backend is running.
-    goto :check_ngrok
+    goto :check_tunnel
 )
 
 echo       Backend is down. Starting it...
@@ -45,40 +51,72 @@ goto :fail
 :backend_ok
 echo       Backend started.
 
-rem ================= 2. ngrok tunnel =================
-:check_ngrok
+rem ================= 2. Cloudflare tunnel =================
+:check_tunnel
 echo.
-echo [2/3] Checking ngrok tunnel %NGROK_DOMAIN%...
-call :http_code "%PUBLIC_HEALTH%"
-if "%CODE%"=="200" (
-    echo       Tunnel is online.
-    goto :done
+echo [2/3] Checking Cloudflare tunnel...
+where cloudflared >nul 2>&1
+if errorlevel 1 (
+    echo       [X] cloudflared not found. Install it: winget install Cloudflare.cloudflared
+    goto :fail
 )
 
-echo       Tunnel is offline. Restarting ngrok...
-taskkill /IM ngrok.exe /F >nul 2>&1
-ping -n 3 127.0.0.1 >nul
-start "JMS ngrok tunnel (keep open)" ngrok http --url=%NGROK_DOMAIN% 8000
+if exist "%URL_FILE%" set /p TUNNEL_URL=<"%URL_FILE%"
+if defined TUNNEL_URL (
+    call :http_code "!TUNNEL_URL!/health"
+    if "!CODE!"=="200" (
+        echo       Tunnel is online: !TUNNEL_URL!
+        goto :done
+    )
+)
 
+echo       Tunnel is offline. Starting a new quick tunnel...
+taskkill /IM cloudflared.exe /F >nul 2>&1
+ping -n 3 127.0.0.1 >nul
+if exist "%LOG_FILE%" del "%LOG_FILE%"
+if exist "%URL_FILE%" del "%URL_FILE%"
+set "TUNNEL_URL="
+start "JMS Cloudflare tunnel (keep open)" cloudflared tunnel --no-autoupdate --url http://localhost:8000 --logfile "%LOG_FILE%"
+
+rem Wait for cloudflared to print its https://xxxx.trycloudflare.com address
 set /a TRIES=0
-:wait_ngrok
+:wait_url
+ping -n 3 127.0.0.1 >nul
+set /a TRIES+=1
+for /f "usebackq delims=" %%U in (`powershell -NoProfile -Command "if (Test-Path '%LOG_FILE%') { (Select-String -Path '%LOG_FILE%' -Pattern 'https://[a-z0-9-]+\.trycloudflare\.com' | Select-Object -First 1).Matches.Value }"`) do set "TUNNEL_URL=%%U"
+if defined TUNNEL_URL goto :got_url
+if %TRIES% LSS 20 goto :wait_url
+echo       [X] cloudflared did not report a URL. Check the "JMS Cloudflare tunnel" window.
+goto :fail
+:got_url
+echo       Tunnel URL: !TUNNEL_URL!
+
+rem The new hostname takes a few seconds to resolve
+set /a TRIES=0
+:wait_tunnel
 ping -n 4 127.0.0.1 >nul
 set /a TRIES+=1
-call :http_code "%PUBLIC_HEALTH%"
-if "%CODE%"=="200" goto :ngrok_ok
-if %TRIES% LSS 15 goto :wait_ngrok
-echo       [X] Tunnel did not come online. Check the "JMS ngrok tunnel" window for errors.
+call :http_code "!TUNNEL_URL!/health"
+if "!CODE!"=="200" goto :tunnel_ok
+if %TRIES% LSS 15 goto :wait_tunnel
+echo       [X] Tunnel did not come online. Check the "JMS Cloudflare tunnel" window for errors.
 goto :fail
-:ngrok_ok
+:tunnel_ok
+> "%URL_FILE%" echo !TUNNEL_URL!
+set "NEW_TUNNEL=1"
 echo       Tunnel online.
 
 rem ================= 3. Done =================
 :done
+set "OPEN_URL=%DASHBOARD_URL%/?api=!TUNNEL_URL!"
 echo.
-echo [3/3] All good. Refresh the dashboard with Ctrl+F5:
-echo       https://jms-tech.vercel.app
+echo [3/3] All good. Open the dashboard with this link (once per browser/device
+echo       after each new tunnel URL; it is remembered afterwards):
 echo.
-echo Keep the "JMS Backend" and "JMS ngrok tunnel" windows open - closing them stops the data.
+echo       !OPEN_URL!
+echo.
+if "%NEW_TUNNEL%"=="1" start "" "!OPEN_URL!"
+echo Keep the "JMS Backend" and "JMS Cloudflare tunnel" windows open - closing them stops the data.
 echo.
 pause
 exit /b 0
@@ -92,5 +130,5 @@ exit /b 1
 rem Sets CODE to the HTTP status of %1 (000 if unreachable)
 :http_code
 set "CODE=000"
-for /f %%C in ('curl -s -m 8 -o nul -w "%%{http_code}" -H "ngrok-skip-browser-warning: true" "%~1" 2^>nul') do set "CODE=%%C"
+for /f %%C in ('curl -s -m 8 -o nul -w "%%{http_code}" "%~1" 2^>nul') do set "CODE=%%C"
 exit /b 0

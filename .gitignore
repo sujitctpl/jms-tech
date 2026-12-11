@@ -112,3 +112,7 @@ static/
 .cross_camera_state.json
 .cross_camera_state.json.lock
 .cross_cam_tmp_*.json
+
+# Cloudflare quick tunnel state (start_server.bat)
+.tunnel_url
+.tunnel.log
