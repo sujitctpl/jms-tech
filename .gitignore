@@ -49,6 +49,8 @@ htmlcov/
 *.bin
 models/*
 !models/.gitkeep
+model_server/
+model_local/
 
 # 5. Frontend & Node.js (Dashboard)
 node_modules/
@@ -68,6 +70,8 @@ pnpm-debug.log*
 *.sqlite3
 *.dump
 *.sql
+backups/
+exports/
 
 # 7. Application Logs & Temporary Dumps
 logs/
@@ -116,3 +120,7 @@ static/
 # Cloudflare quick tunnel state (start_server.bat)
 .tunnel_url
 .tunnel.log
+.agents
+.claude
+.env.example
+Showroom Visitor Intelligence.pdf

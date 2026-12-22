@@ -12,10 +12,8 @@ import {
   Trash2,
   Sparkles,
   Clock,
-  Building2,
   ShieldCheck,
   Star,
-  Plus,
 } from 'lucide-react';
 
 interface AddEmployeeModalProps {

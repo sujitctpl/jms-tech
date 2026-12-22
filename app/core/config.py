@@ -131,6 +131,12 @@ class Settings(BaseSettings):
     # 7-Day Rolling Biometric & Snapshot Retention Policy Settings
     FACE_RETENTION_DAYS: int = 7  # Expire embeddings & snapshots not recognized for 7 days
     SNAPSHOT_RETENTION_DAYS: int = 7  # Purge physical CCTV image snapshots older than 7 days
+    ATTENDANCE_SNAPSHOT_RETENTION_DAYS: int = 7  # Purge employee attendance punch snapshots older than 7 days
+    RECLASSIFIED_STAFF_RETENTION_DAYS: int = 7  # Purge reclassified staff photos older than 7 days
+    EXIT_DEBUG_RETENTION_DAYS: int = 3  # Purge debug exit crops in logs/exit_debug older than 3 days
+    EXPORTS_RETENTION_DAYS: int = 30  # Purge daily export folders in exports/ older than 30 days
+    LOG_MAX_SIZE_MB: int = 10  # Rotate logs/*.jsonl and logs/*.log when larger than 10 MB
+    LOG_RETENTION_DAYS: int = 14  # Purge rotated/old log files in logs/ older than 14 days
     RETENTION_CLEANUP_INTERVAL_HOURS: int = 24  # Run scheduled cleanup at least once daily
     RETENTION_AUTO_CLEANUP_ENABLED: bool = True  # Enable background scheduled cleanup
 

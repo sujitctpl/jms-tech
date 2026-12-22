@@ -1,4 +1,3 @@
-import math
 import os
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -9,7 +8,6 @@ from app.core.logging import logger
 from app.vision.detector import (
     BaseDetector,
     Detection,
-    RFDETRDetector,
     YOLODetector,
     create_detector,
 )

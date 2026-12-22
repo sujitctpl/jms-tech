@@ -3,10 +3,9 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import List, Optional, Tuple
 import uuid
 import numpy as np
-from sqlalchemy import func, or_
+from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from app.core.logging import logger
 from app.db.models.person_identity import PersonIdentity
 from app.vision.vector_store import PgVectorStoreManager, _ist_today_start_utc
 

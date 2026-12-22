@@ -1,5 +1,4 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef, memo } from 'react';
-import { useSearchParams } from 'react-router-dom';
 import { useShowroom } from '../../context/ShowroomContext';
 import { useConfirmDialog } from '../common/ConfirmDialog';
 import { HeaderActions } from '../layout/HeaderActions';
@@ -21,7 +20,6 @@ import {
   MoreVertical,
   Pencil,
   BadgeCheck,
-  Calendar,
   ChevronLeft,
   ChevronRight,
   Users,
@@ -151,7 +149,6 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
   const [isMerging, setIsMerging] = useState(false);
   const [mergeError, setMergeError] = useState<string | null>(null);
 
-  const [searchParams] = useSearchParams();
   const { dateFilter, setDateFilter, customDateRange, setCustomDateRange } = usePeriodFilter();
   const [currentPage, setCurrentPage] = useState(1);
   const [searchQuery, setSearchQuery] = useState('');
@@ -362,19 +359,6 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
     setCheckoutNotification(ok ? `Visitor ${vis.visitorId} deleted.` : `Could not delete ${vis.visitorId}.`);
     setTimeout(() => setCheckoutNotification(null), 3000);
   }, [confirm]);
-
-  const openClearDialog = () => {
-    setClearMode('day');
-    setClearDay(
-      dateFilter === 'yesterday'
-        ? yesterdayStr
-        : dateFilter === 'custom' && customDateRange.start && customDateRange.start === customDateRange.end
-        ? customDateRange.start
-        : todayStr,
-    );
-    setClearError(null);
-    setIsClearDialogOpen(true);
-  };
 
   const handleConfirmClear = async () => {
     setIsClearing(true);

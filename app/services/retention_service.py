@@ -2,15 +2,16 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import glob
 import os
+import shutil
 import threading
 import time
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.logging import logger
+from app.db.models.unmatched_exit import UnmatchedExit
 from app.db.session import SessionLocal
 from app.repositories.person_identity_repo import PersonIdentityRepository
-from app.vision.vector_store import PgVectorStoreManager
 
 
 @dataclass
@@ -52,6 +53,7 @@ class RetentionService:
         retention_days: Optional[int] = None,
         now: Optional[datetime] = None,
         face_crops_dir: Optional[str] = None,
+        extra_dirs: Optional[List[Tuple[str, int]]] = None,
     ) -> RetentionCleanupReport:
         """
         Executes an idempotent biometric cleanup job.
@@ -73,11 +75,24 @@ class RetentionService:
         try:
             repo = PersonIdentityRepository(active_db)
             expired_records = repo.get_expired_identities(cutoff)
+            unmatched_deleted = self._purge_old_unmatched_exits(
+                active_db,
+                current_time - timedelta(days=settings.SNAPSHOT_RETENTION_DAYS),
+            )
+            if unmatched_deleted:
+                active_db.commit()
 
             if not expired_records:
+                extra_deleted = self._purge_auxiliary_dirs(
+                    extra_dirs=extra_dirs,
+                    include_visitors_dir=(face_crops_dir is None),
+                    visitor_days=settings.SNAPSHOT_RETENTION_DAYS if retention_days is None else days,
+                    include_housekeeping=(extra_dirs is None and face_crops_dir is None),
+                )
                 elapsed = time.time() - start_time
                 logger.info(
-                    "Retention cleanup: 0 expired embeddings found (cutoff: %s, policy: %d days).",
+                    "Retention cleanup: 0 expired embeddings found; purged %d aged image files (cutoff: %s, policy: %d days).",
+                    extra_deleted,
                     cutoff.isoformat(),
                     days,
                 )
@@ -87,7 +102,7 @@ class RetentionService:
                     retention_days=days,
                     cutoff_timestamp=cutoff,
                     execution_time_seconds=round(elapsed, 4),
-                    message="No expired face embeddings found.",
+                    message=f"No expired face embeddings found. Deleted {extra_deleted} aged image files.",
                 )
 
             expired_person_ids: List[str] = [r.person_id for r in expired_records]
@@ -114,6 +129,12 @@ class RetentionService:
                 deleted_files = self._purge_face_crops(snapshots_dir, expired_person_ids)
                 # Also purge any unlinked orphaned files older than retention days
                 deleted_files += self._purge_orphaned_snapshots(snapshots_dir, days)
+            deleted_files += self._purge_auxiliary_dirs(
+                extra_dirs=extra_dirs,
+                include_visitors_dir=False,
+                visitor_days=days,
+                include_housekeeping=(extra_dirs is None and face_crops_dir is None),
+            )
 
             # 3. Purge biometric data from database (face + body vectors, entry + exit snapshot URLs, is_expired = True)
             purged_count = repo.expire_identities(expired_person_ids, expired_at=current_time)
@@ -169,6 +190,94 @@ class RetentionService:
                 except Exception:
                     pass
         return deleted
+
+    def _purge_auxiliary_dirs(
+        self,
+        extra_dirs: Optional[List[Tuple[str, int]]] = None,
+        include_visitors_dir: bool = False,
+        visitor_days: int = 7,
+        include_housekeeping: bool = True,
+    ) -> int:
+        """Purge aged images, old exports, and oversized/old log files."""
+        targets: List[Tuple[str, int]] = []
+        if extra_dirs is not None:
+            targets.extend(extra_dirs)
+        else:
+            if include_visitors_dir:
+                targets.append((os.path.join("static", "uploads", "visitors"), visitor_days))
+            targets.extend([
+                (os.path.join("static", "uploads", "employee_attendance"), settings.ATTENDANCE_SNAPSHOT_RETENTION_DAYS),
+                (os.path.join("static", "uploads", "reclassified_staff"), settings.RECLASSIFIED_STAFF_RETENTION_DAYS),
+                (os.path.join("logs", "exit_debug"), settings.EXIT_DEBUG_RETENTION_DAYS),
+            ])
+        total_deleted = 0
+        for directory, max_age_days in targets:
+            if os.path.exists(directory):
+                total_deleted += self._purge_orphaned_snapshots(directory, max_age_days)
+        if include_housekeeping:
+            total_deleted += self._purge_old_exports("exports", settings.EXPORTS_RETENTION_DAYS)
+            total_deleted += self._rotate_and_purge_logs("logs", settings.LOG_MAX_SIZE_MB, settings.LOG_RETENTION_DAYS)
+        return total_deleted
+
+    @staticmethod
+    def _purge_old_unmatched_exits(db: Session, cutoff: datetime) -> int:
+        """Delete unmatched_exits rows older than snapshot retention whose images were purged."""
+        try:
+            return db.query(UnmatchedExit).filter(UnmatchedExit.exit_at < cutoff).delete(synchronize_session=False)
+        except Exception:
+            return 0
+
+    @staticmethod
+    def _purge_old_exports(exports_dir: str, retention_days: int) -> int:
+        """Remove dated export subdirectories (exports/YYYY-MM-DD/) older than retention_days."""
+        if not os.path.exists(exports_dir):
+            return 0
+        deleted = 0
+        cutoff_epoch = time.time() - (retention_days * 86400)
+        try:
+            for entry in os.scandir(exports_dir):
+                if entry.is_dir():
+                    try:
+                        if entry.stat().st_mtime < cutoff_epoch:
+                            shutil.rmtree(entry.path, ignore_errors=True)
+                            deleted += 1
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        return deleted
+
+    @staticmethod
+    def _rotate_and_purge_logs(logs_dir: str, max_size_mb: int, retention_days: int) -> int:
+        """Rotate logs/*.jsonl and logs/*.log exceeding max_size_mb and delete rotated/old logs."""
+        if not os.path.exists(logs_dir):
+            return 0
+        changed = 0
+        max_bytes = max_size_mb * 1024 * 1024
+        cutoff_epoch = time.time() - (retention_days * 86400)
+        try:
+            for entry in os.scandir(logs_dir):
+                if not entry.is_file():
+                    continue
+                name_lower = entry.name.lower()
+                if name_lower.endswith((".jsonl.1", ".log.1")):
+                    try:
+                        if entry.stat().st_mtime < cutoff_epoch:
+                            os.remove(entry.path)
+                            changed += 1
+                    except Exception:
+                        pass
+                elif name_lower.endswith((".jsonl", ".log")):
+                    try:
+                        st = entry.stat()
+                        if st.st_size > max_bytes:
+                            os.replace(entry.path, f"{entry.path}.1")
+                            changed += 1
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        return changed
 
     @staticmethod
     def _purge_orphaned_snapshots(directory: str, retention_days: int) -> int:

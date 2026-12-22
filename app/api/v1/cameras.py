@@ -1,12 +1,10 @@
 import copy
 import json
 import os
-import time
 import uuid
-from typing import Any, Dict, Generator, List, Optional
+from typing import Any, Dict, List, Optional
 import cv2
-from fastapi import APIRouter, Depends, HTTPException, Response, status
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from app.core.config_file import config_lock, write_json_atomic
 from app.api.routes import (
@@ -25,7 +23,7 @@ from app.api.routes import (
     TEST_CAMERA_STREAM,
     UPDATE_CAMERA,
 )
-from app.core.logging import logger, sanitize_url
+from app.core.logging import logger
 from app.db.models.camera import Camera
 from app.db.session import get_db
 from app.schemas.camera import (
@@ -38,7 +36,6 @@ from app.schemas.camera import (
     FootfallRecordResponse,
 )
 from app.services.camera_service import CameraService
-from app.workers.video_worker import worker_manager
 
 router = APIRouter(tags=["Cameras"])
 

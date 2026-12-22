@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { useShowroom } from '../../context/ShowroomContext';
 import { VisitPurpose } from '../../types';
 import { customerPhoneError } from '../../utils/formatters';
-import { X, UserPlus, Sparkles, CheckCircle2 } from 'lucide-react';
+import { X, UserPlus, CheckCircle2 } from 'lucide-react';
 
 interface QuickAddVisitorModalProps {
   isOpen: boolean;

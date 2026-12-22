@@ -1,8 +1,6 @@
-from datetime import datetime, timezone
 from typing import List, Optional, Tuple
 import uuid
 import numpy as np
-from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app.core.logging import logger
 from app.db.models.employee import Employee, EmployeeFace

@@ -19,7 +19,7 @@ import json
 import os
 import re
 import threading
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import List, Optional, Tuple
 
 import cv2
@@ -33,7 +33,6 @@ from app.db.models.unmatched_exit import UnmatchedExit
 from app.db.session import SessionLocal
 from app.services.visitor_service import (
     IST,
-    UNMATCHED_EXIT_DIR,
     VisitorService,
     append_note,
     to_ist,

@@ -1,7 +1,7 @@
 import uuid
 from datetime import date, datetime, timezone
 from typing import List, Optional, Tuple
-from sqlalchemy import Date, cast, func
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.core.logging import logger

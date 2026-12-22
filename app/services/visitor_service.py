@@ -28,7 +28,6 @@ from app.schemas.visitor import (
     VisitorZoneUpdateRequest,
     WalkInCreateRequest,
 )
-from app.services.employee_service import global_employee_recognizer
 from app.vision.face_embedder import FaceEmbedder, get_shared_face_embedder
 from app.vision.body_embedder import BodyEmbedder
 from app.vision.vit_body_embedder import get_shared_body_embedder

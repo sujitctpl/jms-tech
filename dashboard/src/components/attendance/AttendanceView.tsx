@@ -218,25 +218,18 @@ export const AttendanceView: React.FC = () => {
         ];
   }, [configuredDepartments]);
 
-  const { punctualityStats, biometricStats } = useMemo(() => {
+  const { punctualityStats } = useMemo(() => {
     const total = activeAttendance.length;
     let onTime = 0;
     let late = 0;
     let absentOrLeave = 0;
     let pendingReview = 0;
-    let enrolled = 0;
-    let totalPhotos = 0;
 
     for (const rec of activeAttendance) {
       if (rec.status === 'Present') onTime++;
       else if (rec.status === 'Late') late++;
       else if (rec.status === 'Absent' || rec.status === 'On Leave') absentOrLeave++;
       else if (rec.status === 'Entry Not Captured') pendingReview++;
-
-      if (rec.facePhotosCount && rec.facePhotosCount > 0) {
-        enrolled++;
-        totalPhotos += rec.facePhotosCount;
-      }
     }
 
     const pct = (n: number) => (total > 0 ? Math.round((n / total) * 100) : 0);
@@ -252,13 +245,6 @@ export const AttendanceView: React.FC = () => {
         latePct: pct(late),
         absentPct: pct(absentOrLeave),
         reviewPct: pct(pendingReview),
-      },
-      biometricStats: {
-        total,
-        enrolled,
-        missing: Math.max(0, total - enrolled),
-        totalPhotos,
-        enrolledPct: pct(enrolled),
       },
     };
   }, [activeAttendance]);
@@ -925,7 +911,6 @@ export const AttendanceView: React.FC = () => {
                 const isPresent = rec.status === 'Present';
                 const isLate = rec.status === 'Late';
                 const isOnLeave = rec.status === 'On Leave';
-                const isAbsent = rec.status === 'Absent';
                 const isReview = rec.status === 'Entry Not Captured';
 
                 return (

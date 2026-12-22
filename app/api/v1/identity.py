@@ -1,8 +1,7 @@
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 from fastapi import APIRouter, Depends, Query, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
-from app.api.routes import RETENTION_CLEANUP, RETENTION_STATUS
 from app.core.config import settings
 from app.db.models.person_identity import PersonIdentity
 from app.db.session import get_db

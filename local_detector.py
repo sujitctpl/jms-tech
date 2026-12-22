@@ -18,7 +18,6 @@ import threading
 import time
 import urllib.error
 import urllib.request
-import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -7863,6 +7862,42 @@ def load_camera_config() -> dict:
     return {}
 
 
+def _load_dotenv_vars(env_path: str = ".env") -> Dict[str, str]:
+    """Read key=value pairs from .env without overriding existing process env vars."""
+    vals: Dict[str, str] = {}
+    if not os.path.exists(env_path):
+        return vals
+    try:
+        with open(env_path, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                vals[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return vals
+
+
+def resolve_server_api_url(config: Dict[str, Any]) -> str:
+    """Resolve FastAPI URL using SERVER=LOCAL|PROD (process env first, then .env)."""
+    dotenv_vals = _load_dotenv_vars()
+    mode = (os.environ.get("SERVER") or dotenv_vals.get("SERVER") or "LOCAL").strip().upper()
+    if mode == "PROD":
+        return (
+            os.environ.get("PROD_API_URL")
+            or dotenv_vals.get("PROD_API_URL")
+            or "https://your-domain.com"
+        ).rstrip("/")
+    return (
+        os.environ.get("LOCAL_API_URL")
+        or dotenv_vals.get("LOCAL_API_URL")
+        or config.get("api_url")
+        or "http://127.0.0.1:8000"
+    ).rstrip("/")
+
+
 def main():
     config = load_camera_config()
     cameras_map = config.get("cameras", {})
@@ -7910,8 +7945,8 @@ def main():
     parser.add_argument(
         "--api-url",
         type=str,
-        default=config.get("api_url", "http://127.0.0.1:8000"),
-        help="FastAPI backend URL for footfall synchronization (default: 'http://127.0.0.1:8000')",
+        default=resolve_server_api_url(config),
+        help="FastAPI backend URL for footfall synchronization (controlled by SERVER=LOCAL|PROD in .env)",
     )
     parser.add_argument(
         "--line-y",

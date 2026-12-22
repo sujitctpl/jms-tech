@@ -1,6 +1,5 @@
 from datetime import date, datetime
 from typing import Any, List, Optional
-import uuid
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session

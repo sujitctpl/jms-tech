@@ -14,7 +14,6 @@ import {
   UserCheck,
   Plus,
   Image as ImageIcon,
-  Check,
 } from 'lucide-react';
 
 interface AddEmployeePhotosModalProps {

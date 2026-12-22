@@ -2,7 +2,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import List, Optional, Tuple, Union
 import os
 import uuid
-from sqlalchemy import Date, and_, desc, func
+from sqlalchemy import desc
 from sqlalchemy.orm import Session
 from app.core.camera_flags import is_exit_camera
 from app.core.showroom_hours import get_showroom_hours

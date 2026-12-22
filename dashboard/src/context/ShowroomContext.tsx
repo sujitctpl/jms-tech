@@ -20,14 +20,11 @@ import {
 } from '../types';
 import { DEFAULT_TAGGING_CONFIG, normalizeStoreProfiles, isSalesPurpose, isBookingPurpose } from '../data/taggingPresets';
 import {
-  INITIAL_VISITORS,
   INITIAL_EMPLOYEES,
   INITIAL_ATTENDANCE,
   INITIAL_STORE_HOURS,
   INITIAL_SHOWROOM_SETTINGS,
-  TODAY_HOURLY_FOOTFALL,
   PURPOSE_COLORS,
-  YESTERDAY_METRICS,
 } from '../data/seedData';
 import { cameraService, DepartmentModel } from '../services/cameraService';
 import { FASTAPI_BASE_URL } from '../config/env';

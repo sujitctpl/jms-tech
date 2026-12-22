@@ -1,7 +1,6 @@
 from datetime import datetime, timedelta, timezone
-from typing import Any, List, Optional, Tuple, Union
+from typing import List, Optional, Tuple
 import numpy as np
-from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.logging import logger

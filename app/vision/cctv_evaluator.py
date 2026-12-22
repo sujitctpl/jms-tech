@@ -3,10 +3,10 @@ Real Showroom CCTV Face Recognition Evaluation Workflow.
 Evaluates recognition accuracy across camera IDs, overhead angles, distances,
 and lighting conditions with strict gallery/probe separation to prevent data leakage.
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import json
 import os
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 

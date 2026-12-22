@@ -1,7 +1,7 @@
 import base64
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 import os
-from typing import Any, List, Optional, Union
+from typing import Any, List, Optional
 import uuid
 import cv2
 import numpy as np
@@ -25,7 +25,7 @@ from app.schemas.employee import (
     EmployeeUpdate,
 )
 from app.vision.employee_recognizer import EmployeeRecognitionManager
-from app.vision.face_embedder import FaceEmbedder, get_shared_face_embedder
+from app.vision.face_embedder import get_shared_face_embedder
 
 # Global singleton employee recognition manager
 global_employee_recognizer = EmployeeRecognitionManager()
