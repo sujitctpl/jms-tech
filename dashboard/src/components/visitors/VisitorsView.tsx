@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef, memo } from 'react';
 import { useShowroom } from '../../context/ShowroomContext';
+import { useAuth } from '../../context/AuthContext';
 import { useConfirmDialog } from '../common/ConfirmDialog';
 import { HeaderActions } from '../layout/HeaderActions';
 import { VisitorRecord, Employee } from '../../types';
@@ -122,6 +123,10 @@ const EXIT_LEVEL_STYLE: Record<ExitLevel, { text: string; border: string; badge:
 
 export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpenQuickAdd }) => {
   const { visitors, checkoutVisitor, undoVisitorExit, confirmVisitorExit, mergeVisitors, exportVisitorsCSV, clearAllVisitors, clearVisitorsForDay, deleteVisitor, markVisitorAsEmployee, employees, waitingConfig, activePurposes, purposeColorMap, ensureVisitorHistoryFrom } = useShowroom();
+  const { hasPermission, logAudit } = useAuth();
+  const canTag = hasPermission('tag_visitors');
+  const canDelete = hasPermission('delete_visitors');
+  const canExport = hasPermission('export_reports');
   const { confirm } = useConfirmDialog();
   const slaCutoffSec = (waitingConfig?.slaCutoffMinutes || 15) * 60;
 
@@ -356,15 +361,19 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
     });
     if (!confirmed) return;
     const ok = await deleteVisitorRef.current(vis.id);
+    if (ok) {
+      logAudit('visitor_deleted', vis.visitorId, vis.date ? `Date: ${vis.date}` : undefined);
+    }
     setCheckoutNotification(ok ? `Visitor ${vis.visitorId} deleted.` : `Could not delete ${vis.visitorId}.`);
     setTimeout(() => setCheckoutNotification(null), 3000);
-  }, [confirm]);
+  }, [confirm, logAudit]);
 
   const handleConfirmClear = async () => {
     setIsClearing(true);
     setClearError(null);
     if (clearMode === 'all') {
       await clearAllVisitors();
+      logAudit('visitors_cleared_all', 'all');
       setIsClearing(false);
       setIsClearDialogOpen(false);
       setCheckoutNotification('All visitor records and photos cleared.');
@@ -375,6 +384,7 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
         setClearError('Could not delete visitors for that day. Is the backend running?');
         return;
       }
+      logAudit('visitors_cleared_day', clearDay, `Deleted ${n} records`);
       setIsClearDialogOpen(false);
       setCheckoutNotification(`Deleted ${n} visitor record${n === 1 ? '' : 's'} from ${clearDay}.`);
     }
@@ -545,6 +555,8 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
           onClick={(e) => e.stopPropagation()}
         >
           <div className="px-3 py-1.5 text-xs font-medium text-slate-400">{rowMenu.visitor.visitorId}</div>
+          {canTag && (
+          <>
           <button
             role="menuitem"
             onClick={() => { const v = rowMenu.visitor; setRowMenu(null); onTagVisitor(v); }}
@@ -622,6 +634,10 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
               <span className="block text-[10px] font-normal text-slate-400">Staff member counted as a visitor</span>
             </span>
           </button>
+          </>
+          )}
+          {canDelete && (
+          <>
           <div className="my-1 border-t border-slate-100" />
           <button
             role="menuitem"
@@ -631,6 +647,8 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
             <Trash2 className="w-3.5 h-3.5" />
             Delete visitor
           </button>
+          </>
+          )}
         </div>
       )}
 
@@ -989,6 +1007,7 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {canTag && (
           <button
             type="button"
             onClick={onOpenQuickAdd}
@@ -997,6 +1016,8 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
             <PlusCircle className="w-4 h-4" />
             Log walk-in
           </button>
+          )}
+          {canExport && (
           <button
             type="button"
             onClick={() => exportVisitorsCSV()}
@@ -1005,6 +1026,7 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
             <FileSpreadsheet className="w-4 h-4 text-slate-500" />
             Export
           </button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2 lg:ml-auto">

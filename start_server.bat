@@ -10,7 +10,7 @@ rem tunnel is restarted this opens the dashboard with ?api=<new url>, which the 
 rem remembers in that browser (no Vercel redeploy needed).
 
 set "DASHBOARD_URL=https://jms-tech.vercel.app"
-set "LOCAL_HEALTH=http://localhost:8000/health"
+set "LOCAL_HEALTH=http://localhost:8001/health"
 set "URL_FILE=.tunnel_url"
 set "LOG_FILE=.tunnel.log"
 set "TUNNEL_URL="

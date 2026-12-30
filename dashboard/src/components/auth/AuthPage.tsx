@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 
 export const AuthPage: React.FC = () => {
-  const { login } = useAuth();
+  const { login, sessionError, clearSessionError } = useAuth();
 
   // Sign In fields
   const [signInEmail, setSignInEmail] = useState('');
@@ -37,6 +37,7 @@ export const AuthPage: React.FC = () => {
   const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
     setSignInError(null);
+    clearSessionError();
 
     if (!signInEmail) {
       setSignInError('Please enter your Capermint admin email.');
@@ -229,10 +230,10 @@ export const AuthPage: React.FC = () => {
                 </p>
               </div>
 
-              {signInError && (
+              {(signInError || sessionError) && (
                 <div className="p-3.5 bg-red-50/95 border border-red-300 rounded-xl text-red-900 text-xs shadow-2xs animate-fadeIn flex items-start gap-2.5">
                   <AlertCircle className="w-4 h-4 shrink-0 text-red-600 mt-0.5" />
-                  <p className="text-red-800 leading-relaxed">{signInError}</p>
+                  <p className="text-red-800 leading-relaxed">{signInError || sessionError}</p>
                 </div>
               )}
 
@@ -254,6 +255,7 @@ export const AuthPage: React.FC = () => {
                     onChange={(e) => {
                       setSignInEmail(e.target.value);
                       if (signInError) setSignInError(null);
+                      if (sessionError) clearSessionError();
                     }}
                     placeholder="Enter your email"
                     className={`w-full pl-9 pr-3 py-2.5 text-sm rounded-xl outline-none transition ${
@@ -297,6 +299,7 @@ export const AuthPage: React.FC = () => {
                     onChange={(e) => {
                       setSignInPassword(e.target.value);
                       if (signInError) setSignInError(null);
+                      if (sessionError) clearSessionError();
                     }}
                     placeholder="Enter your password"
                     className={`w-full pl-9 pr-10 py-2.5 text-sm rounded-xl outline-none transition ${

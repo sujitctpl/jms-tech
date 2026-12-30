@@ -3,6 +3,9 @@ import { Pool } from 'pg';
 import bcrypt from 'bcryptjs';
 
 const connectionString = process.env.DATABASE_URL || process.env.POSTGRES_URL;
+const isProdEnv = (process.env.VITE_APP_ENV || 'LOCAL').trim().toUpperCase() === 'PROD';
+const pgPrefix = isProdEnv ? 'PROD_' : 'LOCAL_';
+const pgDatabaseName = process.env[`${pgPrefix}PGDATABASE`] || process.env.PGDATABASE || 'jms_showroom_db';
 
 export const pool = new Pool(
   connectionString
@@ -11,18 +14,18 @@ export const pool = new Pool(
         ssl: { rejectUnauthorized: false },
       }
     : {
-        user: process.env.PGUSER || 'postgres',
-        host: process.env.PGHOST || 'localhost',
-        database: process.env.PGDATABASE || 'jms_showroom_db',
-        password: process.env.PGPASSWORD || 'postgres',
-        port: parseInt(process.env.PGPORT || '5432', 10),
+        user: process.env[`${pgPrefix}PGUSER`] || process.env.PGUSER || 'postgres',
+        host: process.env[`${pgPrefix}PGHOST`] || process.env.PGHOST || 'localhost',
+        database: pgDatabaseName,
+        password: process.env[`${pgPrefix}PGPASSWORD`] || process.env.PGPASSWORD || 'postgres',
+        port: parseInt(process.env[`${pgPrefix}PGPORT`] || process.env.PGPORT || '5432', 10),
       }
 );
 
 export async function initDatabase() {
   try {
     const client = await pool.connect();
-    console.log('[PostgreSQL] Connected to jms_showroom_db successfully.');
+    console.log(`[PostgreSQL] Connected to ${pgDatabaseName} (${isProdEnv ? 'PROD' : 'LOCAL'}) successfully.`);
 
     // Create admins table
     await client.query(`
@@ -32,6 +35,25 @@ export async function initDatabase() {
         email VARCHAR(255) UNIQUE NOT NULL,
         password_hash VARCHAR(255) NOT NULL,
         role VARCHAR(50) DEFAULT 'admin',
+        is_active BOOLEAN DEFAULT TRUE,
+        permissions JSONB DEFAULT '{}'::jsonb,
+        active_session_id VARCHAR(128),
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    await client.query(`ALTER TABLE admins ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE;`);
+    await client.query(`ALTER TABLE admins ADD COLUMN IF NOT EXISTS permissions JSONB DEFAULT '{}'::jsonb;`);
+    await client.query(`ALTER TABLE admins ADD COLUMN IF NOT EXISTS active_session_id VARCHAR(128);`);
+
+    // Create admin audit logs table
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS admin_audit_logs (
+        id SERIAL PRIMARY KEY,
+        actor_email VARCHAR(255) NOT NULL,
+        actor_name VARCHAR(255) NOT NULL,
+        action VARCHAR(100) NOT NULL,
+        target VARCHAR(255),
+        details TEXT,
         created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
       );
     `);
@@ -48,7 +70,7 @@ export async function initDatabase() {
       );
     `);
 
-    // Check if default admin exists
+    // Check if default superadmin exists (and ensure primary ADMIN_EMAIL has superadmin role)
     const defaultAdminEmail = (process.env.ADMIN_EMAIL || process.env.VITE_ADMIN_EMAIL || 'automuskagent@gmail.com').trim().toLowerCase();
     const defaultAdminPassword = process.env.ADMIN_PASSWORD || process.env.VITE_ADMIN_PASSWORD || 'Admin@123';
     const checkAdmin = await client.query('SELECT * FROM admins WHERE LOWER(email) = $1', [defaultAdminEmail]);
@@ -56,9 +78,11 @@ export async function initDatabase() {
       const defaultHash = await bcrypt.hash(defaultAdminPassword, 10);
       await client.query(
         'INSERT INTO admins (name, email, password_hash, role) VALUES ($1, $2, $3, $4)',
-        ['Capermint Administrator', defaultAdminEmail, defaultHash, 'admin']
+        ['Capermint Administrator', defaultAdminEmail, defaultHash, 'superadmin']
       );
-      console.log(`[PostgreSQL] Default administrator account seeded: ${defaultAdminEmail}`);
+      console.log(`[PostgreSQL] Default superadmin account seeded: ${defaultAdminEmail}`);
+    } else if (checkAdmin.rows[0].role !== 'superadmin') {
+      await client.query('UPDATE admins SET role = $1 WHERE id = $2', ['superadmin', checkAdmin.rows[0].id]);
     }
 
     client.release();

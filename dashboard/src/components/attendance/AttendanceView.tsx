@@ -90,7 +90,10 @@ export const AttendanceView: React.FC = () => {
   const [confirmTime, setConfirmTime] = useState('');
   const [confirmError, setConfirmError] = useState<string | null>(null);
 
-  const isOwner = user?.role === 'owner';
+  const { hasPermission } = useAuth();
+  const isOwner = hasPermission('override_attendance');
+  const canManageEmployees = hasPermission('manage_employees');
+  const canExport = hasPermission('export_reports');
 
   const istDateStr = (offsetDays = 0) => {
     const d = new Date();
@@ -627,6 +630,7 @@ export const AttendanceView: React.FC = () => {
             </button>
           </div>
 
+          {canManageEmployees && (
           <button
             type="button"
             onClick={() => setIsAddEmployeeModalOpen(true)}
@@ -635,6 +639,7 @@ export const AttendanceView: React.FC = () => {
             <UserPlus className="w-3.5 h-3.5" />
             <span>Add Employee</span>
           </button>
+          )}
         </div>
       </div>
 
@@ -791,6 +796,7 @@ export const AttendanceView: React.FC = () => {
           )}
         </div>
 
+        {canExport && (
         <button
           type="button"
           onClick={() => exportAttendanceCSV()}
@@ -799,6 +805,7 @@ export const AttendanceView: React.FC = () => {
           <FileSpreadsheet className="w-3.5 h-3.5 text-slate-500" />
           <span>Export</span>
         </button>
+        )}
 
         <div className="flex flex-wrap items-center gap-2">
           {isLoadingDateAttendance && (
@@ -1247,6 +1254,7 @@ export const AttendanceView: React.FC = () => {
                           </button>
                         ) : null}
 
+                        {canManageEmployees && (
                         <button
                           onClick={() => handleOpenAddPhotos(rec.employeeId)}
                           title={`Add more photos for ${rec.employeeName}`}
@@ -1255,6 +1263,7 @@ export const AttendanceView: React.FC = () => {
                           <Camera className="w-3.5 h-3.5 text-indigo-600" />
                           <span className="hidden xl:inline">Add Photos</span>
                         </button>
+                        )}
 
                         {isOwner && (
                           <button

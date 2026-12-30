@@ -7,6 +7,86 @@ import { pool, initDatabase } from './db.js';
 
 const app = express();
 const PORT = process.env.PORT || 5000;
+const AUTH_SECRET = process.env.AUTH_SECRET || process.env.ADMIN_PASSWORD || 'jms-auth-secret-change-me';
+
+function signAuthToken(payload: { id: string; email: string; role: string; sessionId: string }): string {
+  const data = Buffer.from(JSON.stringify({ ...payload, exp: Date.now() + 7 * 24 * 60 * 60 * 1000 })).toString('base64url');
+  const sig = crypto.createHmac('sha256', AUTH_SECRET).update(data).digest('base64url');
+  return `${data}.${sig}`;
+}
+
+function verifyAuthToken(token: string): { id: string; email: string; role: string; sessionId?: string; exp: number } | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [data, sig] = parts;
+  const expected = crypto.createHmac('sha256', AUTH_SECRET).update(data).digest('base64url');
+  if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
+    if (!parsed?.exp || Date.now() > parsed.exp) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function recordAuditLog(actorEmail: string, actorName: string, action: string, target?: string, details?: string) {
+  try {
+    await pool.query(
+      'INSERT INTO admin_audit_logs (actor_email, actor_name, action, target, details) VALUES ($1, $2, $3, $4, $5)',
+      [actorEmail, actorName, action, target || null, details || null]
+    );
+  } catch (err) {
+    console.warn('[Auth] Audit log insert warning:', err);
+  }
+}
+
+async function requireAuthenticatedAdmin(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const decoded = token ? verifyAuthToken(token) : null;
+  if (!decoded) {
+    return res.status(401).json({ success: false, error: 'Authentication required. Please sign in again.' });
+  }
+  try {
+    const result = await pool.query(
+      'SELECT id, name, email, role, is_active, active_session_id FROM admins WHERE LOWER(email) = $1',
+      [decoded.email.toLowerCase()]
+    );
+    if (result.rows.length === 0 || result.rows[0].is_active === false) {
+      return res.status(403).json({ success: false, error: 'Account is suspended or does not exist.' });
+    }
+    const adminRow = result.rows[0];
+    if (!decoded.sessionId || !adminRow.active_session_id || decoded.sessionId !== adminRow.active_session_id) {
+      return res.status(401).json({
+        success: false,
+        code: 'SESSION_TERMINATED',
+        error: 'Your session was terminated because this account was signed in from another browser or device.',
+      });
+    }
+    (req as express.Request & { authAdmin?: { id: number; name: string; email: string; role: string } }).authAdmin = {
+      id: adminRow.id,
+      name: adminRow.name,
+      email: adminRow.email,
+      role: adminRow.role,
+    };
+    return next();
+  } catch {
+    return res.status(500).json({ success: false, error: 'Unable to verify authentication.' });
+  }
+}
+
+async function requireSuperadmin(req: express.Request, res: express.Response, next: express.NextFunction) {
+  return requireAuthenticatedAdmin(req, res, () => {
+    const authAdmin = (req as express.Request & { authAdmin?: { role: string } }).authAdmin;
+    if (!authAdmin || authAdmin.role !== 'superadmin') {
+      return res.status(403).json({ success: false, error: 'Only the superadmin can manage administrator accounts.' });
+    }
+    return next();
+  });
+}
 
 app.use(cors());
 app.use(express.json());
@@ -63,6 +143,13 @@ app.post(['/api/auth/login', '/auth/login'], async (req, res) => {
     }
 
     const admin = result.rows[0];
+    if (admin.is_active === false) {
+      return res.status(403).json({
+        success: false,
+        error: 'Your administrator account is suspended. Please contact the superadmin.',
+      });
+    }
+
     const isPasswordValid = await bcrypt.compare(password, admin.password_hash);
 
     if (!isPasswordValid) {
@@ -72,14 +159,22 @@ app.post(['/api/auth/login', '/auth/login'], async (req, res) => {
       });
     }
 
+    const role = admin.role || 'admin';
+    const permissions = admin.permissions || {};
+    const sessionId = crypto.randomUUID();
+    await pool.query('UPDATE admins SET active_session_id = $1 WHERE id = $2', [sessionId, admin.id]);
+    const token = signAuthToken({ id: String(admin.id), email: admin.email, role, sessionId });
+
     return res.json({
       success: true,
+      token,
       user: {
         id: String(admin.id),
         name: admin.name,
         email: admin.email,
         showroomName: 'Capermint Showroom',
-        role: 'owner',
+        role,
+        permissions,
         createdAt: admin.created_at,
         avatarUrl: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(admin.name)}`,
       },
@@ -117,9 +212,157 @@ app.post(['/api/auth/login', '/auth/login'], async (req, res) => {
   }
 });
 
-// Admin Registration endpoint
-app.post(['/api/auth/register', '/auth/register'], async (req, res) => {
-  const { name, email, password } = req.body;
+// Verify active single-session token
+app.get(['/api/auth/session', '/auth/session'], requireAuthenticatedAdmin, (req, res) => {
+  const authAdmin = (req as express.Request & { authAdmin?: { id: number; name: string; email: string; role: string } }).authAdmin;
+  return res.json({ success: true, user: authAdmin });
+});
+
+// Logout - clear active_session_id only if it matches the caller's session
+app.post(['/api/auth/logout', '/auth/logout'], async (req, res) => {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const decoded = token ? verifyAuthToken(token) : null;
+  if (decoded?.sessionId) {
+    try {
+      await pool.query(
+        'UPDATE admins SET active_session_id = NULL WHERE LOWER(email) = $1 AND active_session_id = $2',
+        [decoded.email.toLowerCase(), decoded.sessionId]
+      );
+    } catch {
+      // Ignore DB errors on logout
+    }
+  }
+  return res.json({ success: true });
+});
+
+// List Administrators (Superadmin only)
+app.get(['/api/auth/admins', '/auth/admins'], requireSuperadmin, async (_req, res) => {
+  try {
+    const result = await pool.query('SELECT id, name, email, role, is_active, permissions, created_at FROM admins ORDER BY id ASC');
+    return res.json({ success: true, admins: result.rows });
+  } catch (err) {
+    console.error('[Auth] List admins error:', err);
+    return res.status(500).json({ success: false, error: 'Failed to load administrators.' });
+  }
+});
+
+// Update Administrator permissions / status / password (Superadmin only)
+app.patch(['/api/auth/admins/:id', '/auth/admins/:id'], requireSuperadmin, async (req, res) => {
+  const targetId = parseInt(String(req.params.id), 10);
+  const authAdmin = (req as express.Request & { authAdmin?: { id: number; name: string; email: string } }).authAdmin;
+  if (!Number.isFinite(targetId)) {
+    return res.status(400).json({ success: false, error: 'Invalid administrator ID.' });
+  }
+  const { permissions, is_active, password } = req.body || {};
+  try {
+    const existing = await pool.query('SELECT id, email, role FROM admins WHERE id = $1', [targetId]);
+    if (existing.rows.length === 0) {
+      return res.status(404).json({ success: false, error: 'Administrator not found.' });
+    }
+    const target = existing.rows[0];
+    if (target.role === 'superadmin' && is_active === false) {
+      return res.status(400).json({ success: false, error: 'Cannot suspend the superadmin account.' });
+    }
+    const updates: string[] = [];
+    const values: unknown[] = [];
+    const notes: string[] = [];
+    if (permissions !== undefined && target.role !== 'superadmin') {
+      values.push(JSON.stringify(permissions || {}));
+      updates.push(`permissions = $${values.length}::jsonb`);
+      notes.push('permissions updated');
+    }
+    if (typeof is_active === 'boolean' && target.role !== 'superadmin') {
+      values.push(is_active);
+      updates.push(`is_active = $${values.length}`);
+      if (!is_active) {
+        updates.push(`active_session_id = NULL`);
+      }
+      notes.push(is_active ? 'reactivated' : 'suspended');
+    }
+    if (typeof password === 'string' && password.length > 0) {
+      const hash = await bcrypt.hash(password, 10);
+      values.push(hash);
+      updates.push(`password_hash = $${values.length}`);
+      updates.push(`active_session_id = NULL`);
+      notes.push('password reset');
+    }
+    if (updates.length === 0) {
+      return res.status(400).json({ success: false, error: 'No valid fields to update.' });
+    }
+    values.push(targetId);
+    const updated = await pool.query(
+      `UPDATE admins SET ${updates.join(', ')} WHERE id = $${values.length} RETURNING id, name, email, role, is_active, permissions, created_at`,
+      values
+    );
+    if (authAdmin) {
+      await recordAuditLog(authAdmin.email, authAdmin.name, 'admin_updated', target.email, notes.join(', '));
+    }
+    return res.json({ success: true, admin: updated.rows[0] });
+  } catch (err) {
+    console.error('[Auth] Update admin error:', err);
+    return res.status(500).json({ success: false, error: 'Failed to update administrator.' });
+  }
+});
+
+// Delete Administrator (Superadmin only)
+app.delete(['/api/auth/admins/:id', '/auth/admins/:id'], requireSuperadmin, async (req, res) => {
+  const targetId = parseInt(String(req.params.id), 10);
+  const authAdmin = (req as express.Request & { authAdmin?: { id: number; name: string; email: string } }).authAdmin;
+  if (!Number.isFinite(targetId)) {
+    return res.status(400).json({ success: false, error: 'Invalid administrator ID.' });
+  }
+  if (authAdmin && authAdmin.id === targetId) {
+    return res.status(400).json({ success: false, error: 'You cannot delete the superadmin account.' });
+  }
+  try {
+    const target = await pool.query('SELECT email, role FROM admins WHERE id = $1', [targetId]);
+    if (target.rows.length === 0) {
+      return res.status(404).json({ success: false, error: 'Administrator not found.' });
+    }
+    if (target.rows[0].role === 'superadmin') {
+      return res.status(403).json({ success: false, error: 'Cannot delete a superadmin account.' });
+    }
+    await pool.query('DELETE FROM admins WHERE id = $1', [targetId]);
+    if (authAdmin) {
+      await recordAuditLog(authAdmin.email, authAdmin.name, 'admin_deleted', target.rows[0].email);
+    }
+    return res.json({ success: true });
+  } catch (err) {
+    console.error('[Auth] Delete admin error:', err);
+    return res.status(500).json({ success: false, error: 'Failed to delete administrator.' });
+  }
+});
+
+// Audit Logs (Superadmin read, any authenticated admin write)
+app.get(['/api/auth/audit', '/auth/audit'], requireSuperadmin, async (_req, res) => {
+  try {
+    const result = await pool.query(
+      'SELECT id, actor_email, actor_name, action, target, details, created_at FROM admin_audit_logs ORDER BY created_at DESC LIMIT 100'
+    );
+    return res.json({ success: true, logs: result.rows });
+  } catch (err) {
+    console.error('[Auth] Audit list error:', err);
+    return res.status(500).json({ success: false, error: 'Failed to load audit logs.' });
+  }
+});
+
+app.post(['/api/auth/audit', '/auth/audit'], requireAuthenticatedAdmin, async (req, res) => {
+  const authAdmin = (req as express.Request & { authAdmin?: { name: string; email: string } }).authAdmin;
+  const { action, target, details } = req.body || {};
+  if (!action || typeof action !== 'string') {
+    return res.status(400).json({ success: false, error: 'Action is required.' });
+  }
+  if (authAdmin) {
+    await recordAuditLog(authAdmin.email, authAdmin.name, action.slice(0, 100), target ? String(target).slice(0, 255) : undefined, details ? String(details).slice(0, 1000) : undefined);
+  }
+  return res.status(201).json({ success: true });
+});
+
+// Admin Registration endpoint (Superadmin only)
+app.post(['/api/auth/register', '/auth/register'], requireSuperadmin, async (req, res) => {
+  const { name, email, password, permissions } = req.body;
+  const authAdmin = (req as express.Request & { authAdmin?: { name: string; email: string } }).authAdmin;
 
   if (!name || !email || !password) {
     return res.status(400).json({ success: false, error: 'All fields are required.' });
@@ -139,11 +382,14 @@ app.post(['/api/auth/register', '/auth/register'], async (req, res) => {
 
     const hashedPassword = await bcrypt.hash(password, 10);
     const insertRes = await pool.query(
-      'INSERT INTO admins (name, email, password_hash, role) VALUES ($1, $2, $3, $4) RETURNING id, name, email, role, created_at',
-      [name.trim(), trimmedEmail, hashedPassword, 'admin']
+      'INSERT INTO admins (name, email, password_hash, role, is_active, permissions) VALUES ($1, $2, $3, $4, TRUE, $5::jsonb) RETURNING id, name, email, role, is_active, permissions, created_at',
+      [name.trim(), trimmedEmail, hashedPassword, 'admin', JSON.stringify(permissions || {})]
     );
 
     const newAdmin = insertRes.rows[0];
+    if (authAdmin) {
+      await recordAuditLog(authAdmin.email, authAdmin.name, 'admin_created', newAdmin.email);
+    }
     return res.status(201).json({
       success: true,
       user: {
@@ -151,7 +397,7 @@ app.post(['/api/auth/register', '/auth/register'], async (req, res) => {
         name: newAdmin.name,
         email: newAdmin.email,
         showroomName: 'Capermint Showroom',
-        role: 'owner',
+        role: 'admin',
         createdAt: newAdmin.created_at,
         avatarUrl: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(newAdmin.name)}`,
       },
@@ -276,7 +522,7 @@ app.post(['/api/auth/reset-password', '/auth/reset-password'], async (req, res) 
     }
 
     const hashedPassword = await bcrypt.hash(newPassword, 10);
-    await pool.query('UPDATE admins SET password_hash = $1 WHERE LOWER(email) = $2', [hashedPassword, trimmedEmail]);
+    await pool.query('UPDATE admins SET password_hash = $1, active_session_id = NULL WHERE LOWER(email) = $2', [hashedPassword, trimmedEmail]);
     await pool.query('UPDATE password_reset_tokens SET used = TRUE WHERE id = $1', [tokenRes.rows[0].id]);
 
     return res.json({ success: true, message: 'Password has been reset successfully. You can now sign in.' });
@@ -334,7 +580,7 @@ app.post(['/api/auth/change-password', '/auth/change-password'], async (req, res
     }
 
     const hashedPassword = await bcrypt.hash(newPassword, 10);
-    await pool.query('UPDATE admins SET password_hash = $1 WHERE id = $2', [hashedPassword, admin.id]);
+    await pool.query('UPDATE admins SET password_hash = $1, active_session_id = NULL WHERE id = $2', [hashedPassword, admin.id]);
 
     return res.json({ success: true, message: 'Admin password updated successfully.' });
   } catch (err) {

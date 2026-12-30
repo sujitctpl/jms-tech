@@ -1,11 +1,15 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
-import { User } from '../types';
+import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import { AdminPermission, User } from '../types';
 import { validateEmail, validatePassword } from '../utils/security';
 
 interface AuthContextType {
   user: User | null;
   isAuthenticated: boolean;
   isLoading: boolean;
+  sessionError: string | null;
+  clearSessionError: () => void;
+  hasPermission: (perm: AdminPermission) => boolean;
+  logAudit: (action: string, target?: string, details?: string) => void;
   login: (email: string, passwordPlain: string, rememberMe?: boolean) => Promise<{ success: boolean; error?: string }>;
   signup: (data: {
     name: string;
@@ -33,6 +37,43 @@ const persistSession = (userData: User, rememberMe: boolean) => {
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<User | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+
+  const clearSessionError = useCallback(() => setSessionError(null), []);
+
+  const clearLocalSession = useCallback((reason?: string) => {
+    localStorage.removeItem(CURRENT_USER_KEY);
+    sessionStorage.removeItem(CURRENT_USER_KEY);
+    setUser(null);
+    if (reason) {
+      setSessionError(reason);
+    }
+  }, []);
+
+  const verifySession = useCallback(
+    async (token?: string) => {
+      if (!token) return;
+      try {
+        const res = await fetch('/api/auth/session', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.status === 401 || res.status === 403) {
+          let message =
+            'Your session was terminated because this account was signed in from another browser or device.';
+          try {
+            const data = await res.json();
+            if (data?.error) message = data.error;
+          } catch {
+            // Use default termination message
+          }
+          clearLocalSession(message);
+        }
+      } catch {
+        // Ignore transient network errors
+      }
+    },
+    [clearLocalSession]
+  );
 
   // Restore authenticated session
   useEffect(() => {
@@ -41,7 +82,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         localStorage.getItem(CURRENT_USER_KEY) ||
         sessionStorage.getItem(CURRENT_USER_KEY);
       if (activeUser) {
-        setUser(JSON.parse(activeUser));
+        const parsed: User = JSON.parse(activeUser);
+        setUser(parsed);
+        if (parsed.token) {
+          void verifySession(parsed.token);
+        }
       } else {
         setUser(null);
       }
@@ -51,7 +96,31 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } finally {
       setIsLoading(false);
     }
-  }, []);
+  }, [verifySession]);
+
+  // Enforce single active session across tabs, focus changes, and periodic checks
+  useEffect(() => {
+    const token = user?.token;
+    if (!token) return;
+
+    const handleFocusOrVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void verifySession(token);
+      }
+    };
+
+    window.addEventListener('focus', handleFocusOrVisibility);
+    document.addEventListener('visibilitychange', handleFocusOrVisibility);
+    const intervalId = window.setInterval(() => {
+      void verifySession(token);
+    }, 15000);
+
+    return () => {
+      window.removeEventListener('focus', handleFocusOrVisibility);
+      document.removeEventListener('visibilitychange', handleFocusOrVisibility);
+      window.clearInterval(intervalId);
+    };
+  }, [user?.token, verifySession]);
 
   // Login with PostgreSQL Backend
   const login = async (email: string, passwordPlain: string, rememberMe = true) => {
@@ -81,8 +150,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         };
       }
 
-      setUser(data.user);
-      persistSession(data.user, rememberMe);
+      const authedUser: User = { ...data.user, token: data.token };
+      setSessionError(null);
+      setUser(authedUser);
+      persistSession(authedUser, rememberMe);
 
       return { success: true };
     } catch (apiErr) {
@@ -193,10 +264,45 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
+  const hasPermission = useCallback(
+    (perm: AdminPermission): boolean => {
+      if (!user) return false;
+      if (user.role === 'superadmin' || user.role === 'owner') return true;
+      return Boolean(user.permissions?.[perm]);
+    },
+    [user]
+  );
+
+  const logAudit = useCallback(
+    (action: string, target?: string, details?: string) => {
+      if (!user?.token) return;
+      fetch('/api/auth/audit', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${user.token}`,
+        },
+        body: JSON.stringify({ action, target, details }),
+      })
+        .then((res) => {
+          if (res.status === 401 || res.status === 403) {
+            void verifySession(user.token);
+          }
+        })
+        .catch(() => {});
+    },
+    [user?.token, verifySession]
+  );
+
   const logout = () => {
-    localStorage.removeItem(CURRENT_USER_KEY);
-    sessionStorage.removeItem(CURRENT_USER_KEY);
-    setUser(null);
+    const token = user?.token;
+    if (token) {
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => {});
+    }
+    clearLocalSession();
   };
 
   return (
@@ -205,6 +311,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         user,
         isAuthenticated: !!user,
         isLoading,
+        sessionError,
+        clearSessionError,
+        hasPermission,
+        logAudit,
         login,
         signup,
         logout,

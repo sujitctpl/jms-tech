@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useShowroom } from '../../context/ShowroomContext';
+import { useAuth } from '../../context/AuthContext';
 import type { AttendanceRecord } from '../../types';
 import { Archive, CheckCircle2, Clock, Download, FileSpreadsheet, RefreshCw, TrendingUp, Users } from 'lucide-react';
 import { FASTAPI_BASE_URL } from '../../config/env';
@@ -64,6 +65,8 @@ export const ReportsView: React.FC = () => {
   }, [dateFilter, customDateRange.start, customDateRange.end, fetchAttendanceForRange]);
 
   const scopedAttendance = dateFilter === 'today' ? attendance : (fetchedAttendance ?? []);
+  const { hasPermission } = useAuth();
+  const canExport = hasPermission('export_reports');
 
   const [downloaded, setDownloaded] = useState<string | null>(null);
   const [isExportingVisitors, setIsExportingVisitors] = useState(false);
@@ -200,9 +203,9 @@ export const ReportsView: React.FC = () => {
         { label: 'Tagged with a purpose', value: metrics.taggedCount, tone: 'text-emerald-700' },
         { label: 'Not tagged', value: metrics.untaggedCount, tone: metrics.untaggedCount > 0 ? 'text-amber-700' : undefined },
       ],
-      button: isExportingVisitors ? 'Building Excel with photos…' : 'Download visitors (Excel)',
+      button: !canExport ? 'Export permission required' : isExportingVisitors ? 'Building Excel with photos…' : 'Download visitors (Excel)',
       formatLabel: `${periodName}, Excel (.xlsx with embedded photos)`,
-      disabled: isExportingVisitors,
+      disabled: !canExport || isExportingVisitors,
       onClick: async () => {
         setIsExportingVisitors(true);
         try {
@@ -224,9 +227,9 @@ export const ReportsView: React.FC = () => {
         { label: 'Present or late', value: isLoadingAttendance ? '—' : attSummary.onDuty, tone: 'text-emerald-700' },
         { label: 'Absent or on leave', value: isLoadingAttendance ? '—' : attSummary.absentOrLeave, tone: attSummary.absentOrLeave > 0 ? 'text-red-700' : undefined },
       ],
-      button: isLoadingAttendance ? 'Loading attendance…' : 'Download attendance',
+      button: !canExport ? 'Export permission required' : isLoadingAttendance ? 'Loading attendance…' : 'Download attendance',
       formatLabel: `${periodName}, CSV`,
-      disabled: isLoadingAttendance,
+      disabled: !canExport || isLoadingAttendance,
       onClick: () => { exportAttendanceCSV(scopedAttendance, periodSlug); flash('Attendance file downloaded.'); },
     },
     {
@@ -239,8 +242,9 @@ export const ReportsView: React.FC = () => {
         { label: 'Visitors that hour', value: metrics.busiestHourCount },
         { label: 'Average visit', value: `${metrics.avgDurationMinutes} min` },
       ],
-      button: 'Download summary',
+      button: !canExport ? 'Export permission required' : 'Download summary',
       formatLabel: `${periodName}, CSV`,
+      disabled: !canExport,
       onClick: downloadSummary,
     },
   ];

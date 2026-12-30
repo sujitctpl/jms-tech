@@ -30,15 +30,24 @@ const SECTIONS: { id: SectionId; label: string; icon: LucideIcon }[] = [
 const ALIASES: Record<string, SectionId> = { detection: 'zones', schedule: 'hours' };
 
 export const SettingsView: React.FC = () => {
-  const { user } = useAuth();
+  const { user, hasPermission } = useAuth();
   const { storeHours, isStoreCurrentlyOpen, waitingConfig, taggingConfig, departments } = useShowroom();
   const { confirm } = useConfirmDialog();
   const [params, setParams] = useSearchParams();
   const [dirty, setDirty] = useState(false);
   const [cameraCount, setCameraCount] = useState<number | null>(null);
 
-  const raw = params.get('section') || 'cameras';
-  const section: SectionId = SECTIONS.some((s) => s.id === raw) ? (raw as SectionId) : ALIASES[raw] || 'cameras';
+  const canCameras = hasPermission('manage_cameras_zones');
+  const canStoreSettings = hasPermission('manage_store_settings');
+  const visibleSections = SECTIONS.filter((s) => {
+    if (s.id === 'cameras' || s.id === 'zones') return canCameras;
+    if (s.id === 'hours' || s.id === 'waiting' || s.id === 'tagging') return canStoreSettings;
+    return true;
+  });
+
+  const raw = params.get('section') || visibleSections[0]?.id || 'account';
+  const candidate: SectionId = SECTIONS.some((s) => s.id === raw) ? (raw as SectionId) : ALIASES[raw] || 'account';
+  const section: SectionId = visibleSections.some((s) => s.id === candidate) ? candidate : (visibleSections[0]?.id || 'account');
 
   // Load camera count once when opening Settings on a non-camera tab;
   // when on 'cameras', CameraSettingsSection reports the count on load/save.
@@ -97,7 +106,7 @@ export const SettingsView: React.FC = () => {
       <div className="grid grid-cols-[minmax(0,1fr)] gap-5 lg:grid-cols-[15rem_minmax(0,1fr)] lg:items-start">
         <nav aria-label="Settings sections" className="min-w-0 lg:sticky lg:top-24">
           <ul className="-mx-1 flex gap-1.5 overflow-x-auto px-1 pb-1 lg:mx-0 lg:flex-col lg:overflow-visible lg:px-0 lg:pb-0">
-            {SECTIONS.map(({ id, label, icon: Icon }) => {
+            {visibleSections.map(({ id, label, icon: Icon }) => {
               const on = id === section;
               return (
                 <li key={id} className="shrink-0">

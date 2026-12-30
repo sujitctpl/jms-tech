@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef, useDeferredValue, memo } from 'react';
 import { isBookingPurpose } from '../../data/taggingPresets';
 import { useShowroom } from '../../context/ShowroomContext';
+import { useAuth } from '../../context/AuthContext';
 import { PageTitle } from '../layout/PageTitle';
 import { PeriodPicker, usePeriodFilter } from '../layout/PeriodPicker';
 import { HeaderActions } from '../layout/HeaderActions';
@@ -50,6 +51,8 @@ export const VisitPurposeView: React.FC<VisitPurposeViewProps> = ({ onTagVisitor
     activePurposes,
     purposeColorMap,
   } = useShowroom();
+  const { hasPermission } = useAuth();
+  const canExport = hasPermission('export_reports');
 
   const { dateFilter, setDateFilter, customDateRange, setCustomDateRange } = usePeriodFilter();
 
@@ -404,6 +407,7 @@ export const VisitPurposeView: React.FC<VisitPurposeViewProps> = ({ onTagVisitor
             </button>
           )}
         </div>
+        {canExport && (
         <button
           type="button"
           onClick={() => exportVisitorsCSV(dateFilter, customDateRange)}
@@ -412,6 +416,7 @@ export const VisitPurposeView: React.FC<VisitPurposeViewProps> = ({ onTagVisitor
           <FileSpreadsheet className="w-4 h-4 text-slate-500" />
           Export
         </button>
+        )}
         <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
           {(stats.staff.length > 0 || staffFilter !== 'all') && (
             <select

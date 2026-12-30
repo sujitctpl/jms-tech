@@ -1,4 +1,25 @@
-export type UserRole = 'owner' | 'manager' | 'employee';
+export type UserRole = 'superadmin' | 'admin' | 'owner' | 'manager' | 'employee';
+
+export type AdminPermission =
+  | 'tag_visitors'
+  | 'delete_visitors'
+  | 'manage_employees'
+  | 'override_attendance'
+  | 'export_reports'
+  | 'manage_cameras_zones'
+  | 'manage_store_settings';
+
+export type AdminPermissionsMap = Partial<Record<AdminPermission, boolean>>;
+
+export const ADMIN_PERMISSION_DEFS: Array<{ key: AdminPermission; label: string; description: string }> = [
+  { key: 'tag_visitors', label: 'Tag & Quick-Add Visitors', description: 'Tag visit purpose, outcome, salesperson, and add walk-ins' },
+  { key: 'delete_visitors', label: 'Delete Visitors & Clear Data', description: 'Delete individual visitors or clear a day’s visitor records' },
+  { key: 'manage_employees', label: 'Manage Employees', description: 'Add, edit, or delete employees and upload face photos' },
+  { key: 'override_attendance', label: 'Override Attendance', description: 'Edit check-in/out times or approve Entry Not Captured punches' },
+  { key: 'export_reports', label: 'Export Reports', description: 'Download Excel and CSV visitor/attendance reports' },
+  { key: 'manage_cameras_zones', label: 'Cameras & Zones', description: 'Edit RTSP camera URLs, entry lines, exclusion zones, and departments' },
+  { key: 'manage_store_settings', label: 'Store & Tagging Settings', description: 'Change showroom hours, waiting-time SLA, and tagging categories' },
+];
 
 export interface User {
   id: string;
@@ -6,6 +27,8 @@ export interface User {
   email: string;
   showroomName: string;
   role: UserRole;
+  permissions?: AdminPermissionsMap;
+  token?: string;
   passwordHash?: string;
   avatarUrl?: string;
   createdAt: string;
