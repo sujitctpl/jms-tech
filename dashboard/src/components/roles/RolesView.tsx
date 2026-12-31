@@ -28,11 +28,28 @@ const JMS_MODULES: ModuleDefinition[] = [
 
 type ModulePermissionsState = Record<string, Partial<Record<CrudAction, boolean>>>;
 
+interface AssignedAdminSummary {
+  id: number;
+  name: string;
+  email: string;
+}
+
+interface AdminOption {
+  id: number;
+  name: string;
+  email: string;
+  role: string;
+  is_active?: boolean;
+  role_id?: number | null;
+  role_name?: string | null;
+}
+
 interface RoleRecord {
   id: number;
   name: string;
   permissions: ModulePermissionsState;
   admin_count?: number;
+  assigned_admins?: AssignedAdminSummary[];
   created_at: string;
   updated_at?: string;
 }
@@ -61,6 +78,7 @@ export const RolesView: React.FC = () => {
   const isSuperadmin = user?.role === 'superadmin';
 
   const [roles, setRoles] = useState<RoleRecord[]>([]);
+  const [admins, setAdmins] = useState<AdminOption[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [notice, setNotice] = useState<NoticeState>(null);
 
@@ -69,6 +87,7 @@ export const RolesView: React.FC = () => {
   const [editingRoleId, setEditingRoleId] = useState<number | null>(null);
   const [roleName, setRoleName] = useState('');
   const [modulePerms, setModulePerms] = useState<ModulePermissionsState>({});
+  const [selectedAdminIds, setSelectedAdminIds] = useState<number[]>([]);
   const [isSaving, setIsSaving] = useState(false);
 
   const loadRoles = useCallback(async () => {
@@ -78,11 +97,12 @@ export const RolesView: React.FC = () => {
     }
     setIsLoading(true);
     try {
-      const res = await fetch('/api/auth/roles', {
-        headers: { Authorization: `Bearer ${user.token}` },
-      });
-      const data = await res.json();
-      if (res.ok && data.success) {
+      const [roleRes, admRes] = await Promise.all([
+        fetch('/api/auth/roles', { headers: { Authorization: `Bearer ${user.token}` } }),
+        fetch('/api/auth/admins', { headers: { Authorization: `Bearer ${user.token}` } }),
+      ]);
+      const data = await roleRes.json();
+      if (roleRes.ok && data.success) {
         const list: RoleRecord[] = data.roles || [];
         setRoles(list);
         if (list.length === 0) {
@@ -90,6 +110,10 @@ export const RolesView: React.FC = () => {
         }
       } else {
         setNotice({ tone: 'error', text: data.error || 'Failed to load roles.' });
+      }
+      const admData = await admRes.json();
+      if (admRes.ok && admData.success) {
+        setAdmins((admData.admins || []).filter((a: AdminOption) => a.role !== 'superadmin'));
       }
     } catch {
       setNotice({ tone: 'error', text: 'Unable to reach authentication server.' });
@@ -110,6 +134,7 @@ export const RolesView: React.FC = () => {
     setEditingRoleId(null);
     setRoleName('');
     setModulePerms({});
+    setSelectedAdminIds([]);
     setNotice(null);
     setIsFormOpen(true);
   };
@@ -118,6 +143,7 @@ export const RolesView: React.FC = () => {
     setEditingRoleId(role.id);
     setRoleName(role.name);
     setModulePerms(role.permissions || {});
+    setSelectedAdminIds((role.assigned_admins || []).map((a) => a.id));
     setNotice(null);
     setIsFormOpen(true);
   };
@@ -126,7 +152,14 @@ export const RolesView: React.FC = () => {
     setEditingRoleId(null);
     setRoleName('');
     setModulePerms({});
+    setSelectedAdminIds([]);
     setIsFormOpen(false);
+  };
+
+  const toggleAdminSelection = (adminId: number) => {
+    setSelectedAdminIds((prev) =>
+      prev.includes(adminId) ? prev.filter((id) => id !== adminId) : [...prev, adminId]
+    );
   };
 
   const handleSelectAll = () => {
@@ -193,6 +226,7 @@ export const RolesView: React.FC = () => {
         body: JSON.stringify({
           name: trimmed,
           permissions: modulePerms,
+          admin_ids: selectedAdminIds,
         }),
       });
       const data = await res.json();
@@ -208,6 +242,7 @@ export const RolesView: React.FC = () => {
       setEditingRoleId(null);
       setRoleName('');
       setModulePerms({});
+      setSelectedAdminIds([]);
       void loadRoles();
     } catch {
       setNotice({ tone: 'error', text: 'Unable to reach authentication server.' });
@@ -313,10 +348,23 @@ export const RolesView: React.FC = () => {
                           </span>
                         </td>
                         <td className="py-3.5 px-3 text-xs text-slate-600">
-                          <span className="inline-flex items-center gap-1.5">
-                            <Users className="h-3.5 w-3.5 text-slate-400" />
-                            {role.admin_count ?? 0} admin{(role.admin_count ?? 0) === 1 ? '' : 's'}
-                          </span>
+                          {role.assigned_admins && role.assigned_admins.length > 0 ? (
+                            <div className="flex flex-wrap gap-1">
+                              {role.assigned_admins.map((a) => (
+                                <span
+                                  key={a.id}
+                                  className="inline-flex items-center rounded-md bg-slate-100 border border-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-700"
+                                >
+                                  {a.name}
+                                </span>
+                              ))}
+                            </div>
+                          ) : (
+                            <span className="inline-flex items-center gap-1.5 text-slate-400">
+                              <Users className="h-3.5 w-3.5" />
+                              Unassigned
+                            </span>
+                          )}
                         </td>
                         <td className="py-3.5 pl-3 pr-5 sm:pr-6 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
@@ -453,6 +501,55 @@ export const RolesView: React.FC = () => {
                 </tbody>
               </table>
             </div>
+          </div>
+
+          {/* Assign to Administrators */}
+          <div className="space-y-2.5">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">Assign to Administrators</h2>
+              <p className="text-xs text-slate-500">
+                Select which admin accounts should receive these permissions when you save.
+              </p>
+            </div>
+            {admins.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/70 px-4 py-3 text-xs text-slate-500">
+                No admin accounts yet. Create an admin in the <span className="font-semibold text-slate-700">Admins</span> tab first, or save this role now and assign it later.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                {admins.map((adm) => {
+                  const checked = selectedAdminIds.includes(adm.id);
+                  const otherRole =
+                    adm.role_name && adm.role_id !== editingRoleId ? adm.role_name : null;
+                  return (
+                    <label
+                      key={adm.id}
+                      className={`flex items-start gap-2.5 rounded-lg border px-3 py-2.5 text-xs cursor-pointer transition-colors ${
+                        checked
+                          ? 'border-blue-300 bg-blue-50/70 text-blue-950'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleAdminSelection(adm.id)}
+                        className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="font-semibold truncate">{adm.name}</div>
+                        <div className="text-[11px] text-slate-500 truncate">{adm.email}</div>
+                        {otherRole && (
+                          <div className="mt-0.5 text-[10px] font-medium text-amber-700">
+                            Currently: {otherRole}
+                          </div>
+                        )}
+                      </div>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Form Footer Actions */}
