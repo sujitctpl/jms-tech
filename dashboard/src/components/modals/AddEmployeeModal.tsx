@@ -159,6 +159,18 @@ export const AddEmployeeModal: React.FC<AddEmployeeModalProps> = ({
     }
   }, [isOpen, employees]);
 
+  const resetFormFields = () => {
+    setName('');
+    setDepartment('Sales');
+    setDesignation('Sales Executive');
+    setAssignedLocation('Main Showroom Floor');
+    setLateGrace('0');
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    handleClearAllPhotos();
+    stopWebcam();
+  };
+
   const stopWebcam = () => {
     if (mediaStreamRef.current) {
       mediaStreamRef.current.getTracks().forEach((track) => track.stop());
@@ -423,9 +435,7 @@ export const AddEmployeeModal: React.FC<AddEmployeeModalProps> = ({
       }
 
       setIsSubmitting(false);
-      setSuccessMsg(null);
-      handleClearAllPhotos();
-      stopWebcam();
+      resetFormFields();
       onClose();
     } catch (err: any) {
       setErrorMsg(err.message || 'An unexpected error occurred while adding the employee.');
@@ -773,14 +783,11 @@ export const AddEmployeeModal: React.FC<AddEmployeeModalProps> = ({
             <div className="flex items-center gap-3 pt-3 border-t border-slate-100">
               <button
                 type="button"
-                onClick={() => {
-                  stopWebcam();
-                  onClose();
-                }}
+                onClick={resetFormFields}
                 disabled={isSubmitting}
                 className="flex-1 py-2.5 border border-slate-200 hover:bg-slate-50 text-slate-700 font-semibold rounded-xl text-xs transition"
               >
-                Cancel
+                Reset
               </button>
 
               <button

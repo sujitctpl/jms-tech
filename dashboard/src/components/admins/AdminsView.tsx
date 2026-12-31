@@ -142,6 +142,12 @@ export const AdminsView: React.FC = () => {
     void loadData();
   }, [loadData]);
 
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
   const stats = useMemo(() => {
     const total = admins.length;
     const active = admins.filter((a) => a.is_active !== false).length;
@@ -198,13 +204,36 @@ export const AdminsView: React.FC = () => {
         setNotice({ tone: 'error', text: data.error || 'Failed to update administrator.' });
         return false;
       }
+      if (data.admin) {
+        setAdmins((prev) =>
+          prev.map((a) => (a.id === id ? { ...a, is_active: data.admin.is_active, permissions: data.admin.permissions } : a))
+        );
+      }
       setNotice({ tone: 'success', text: successMsg });
-      void loadData();
       return true;
     } catch {
       setNotice({ tone: 'error', text: 'Unable to reach authentication server.' });
       return false;
     }
+  };
+
+  const handleToggleStatus = async (adm: AdminAccount) => {
+    const active = adm.is_active !== false;
+    if (active) {
+      const ok = await confirm({
+        title: 'Deactivate Administrator',
+        message: `Are you sure you want to deactivate ${adm.name} (${adm.email})? They will be signed out and unable to log in until reactivated.`,
+        confirmLabel: 'Deactivate',
+        cancelLabel: 'Cancel',
+        tone: 'danger',
+      });
+      if (!ok) return;
+    }
+    await handlePatchAdmin(
+      adm.id,
+      { is_active: !active },
+      active ? `Deactivated ${adm.email}.` : `Activated ${adm.email}.`
+    );
   };
 
   const handleDeleteAdmin = async (adm: AdminAccount) => {
@@ -402,7 +431,11 @@ export const AdminsView: React.FC = () => {
         </div>
       </div>
 
-      {notice && <Notice notice={notice} onDismiss={() => setNotice(null)} />}
+      {notice && (
+        <div className="fixed bottom-5 right-5 z-50 w-full max-w-sm shadow-lg rounded-xl">
+          <Notice notice={notice} onDismiss={() => setNotice(null)} />
+        </div>
+      )}
 
       {/* Main Card */}
       <section className="rounded-2xl border border-slate-200 bg-white shadow-2xs overflow-hidden">
@@ -504,7 +537,7 @@ export const AdminsView: React.FC = () => {
                   <tr className="border-b border-slate-100 bg-slate-50/70 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                     <th className="py-3 pl-4 pr-3 sm:pl-6">Administrator</th>
                     <th className="py-3 px-3">Role</th>
-                    <th className="py-3 px-3">Status</th>
+                    <th className="py-3 px-3 w-36">Status</th>
                     <th className="py-3 px-3">Permissions</th>
                     <th className="py-3 px-3">Created</th>
                     <th className="py-3 pl-3 pr-4 sm:pr-6 text-right">Actions</th>
@@ -564,19 +597,13 @@ export const AdminsView: React.FC = () => {
                           </td>
 
                           {/* Status */}
-                          <td className="py-3.5 px-3 whitespace-nowrap">
+                          <td className="py-3.5 px-3 whitespace-nowrap w-36">
                             <button
                               type="button"
                               role="switch"
                               aria-checked={active}
                               aria-label={`${active ? 'Deactivate' : 'Activate'} ${adm.name}`}
-                              onClick={() =>
-                                void handlePatchAdmin(
-                                  adm.id,
-                                  { is_active: !active },
-                                  active ? `Deactivated ${adm.email}.` : `Activated ${adm.email}.`
-                                )
-                              }
+                              onClick={() => void handleToggleStatus(adm)}
                               title={active ? 'Click to deactivate' : 'Click to activate'}
                               className="inline-flex items-center gap-2 cursor-pointer"
                             >
@@ -591,7 +618,11 @@ export const AdminsView: React.FC = () => {
                                   }`}
                                 />
                               </span>
-                              <span className={`text-xs font-semibold ${active ? 'text-emerald-700' : 'text-red-600'}`}>
+                              <span
+                                className={`inline-block w-[68px] text-left text-xs font-semibold ${
+                                  active ? 'text-emerald-700' : 'text-red-600'
+                                }`}
+                              >
                                 {active ? 'Active' : 'Suspended'}
                               </span>
                             </button>

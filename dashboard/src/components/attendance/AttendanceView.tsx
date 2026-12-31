@@ -404,7 +404,7 @@ export const AttendanceView: React.FC = () => {
     <div className="space-y-3 pb-6 relative">
       {/* Header */}
       <div className="page-header flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <PageTitle icon={UserCheck} title="Attendance" />
+        <PageTitle icon={UserCheck} title="Employee Attendance" />
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <PeriodPicker

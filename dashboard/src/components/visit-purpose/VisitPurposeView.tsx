@@ -270,7 +270,7 @@ export const VisitPurposeView: React.FC<VisitPurposeViewProps> = ({ onTagVisitor
     <div className="space-y-3 pb-6">
       {/* Header */}
       <div className="page-header flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <PageTitle icon={Tags} title="Visit purpose" />
+        <PageTitle icon={Tags} title="Visit Purpose" />
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <PeriodPicker
             dateFilter={dateFilter}

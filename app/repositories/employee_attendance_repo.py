@@ -406,6 +406,13 @@ class EmployeeAttendanceRepository:
             self.db.refresh(daily)
         return log, daily
 
+    @staticmethod
+    def _was_created_after(emp: Optional[Employee], target_date: date) -> bool:
+        if emp is None or emp.created_at is None:
+            return False
+        created = ensure_tz_aware(emp.created_at)
+        return created is not None and created.astimezone(IST).date() > target_date
+
     def get_daily_attendance(
         self,
         target_date: date,
@@ -422,7 +429,11 @@ class EmployeeAttendanceRepository:
         if status:
             query = query.filter(EmployeeDailyAttendance.status == status)
 
-        return query.order_by(Employee.employee_id.asc()).all()
+        rows = query.order_by(Employee.employee_id.asc()).all()
+        return [
+            r for r in rows
+            if not (r.status == "ABSENT" and self._was_created_after(r.employee, r.date))
+        ]
 
     def get_daily_summary(
         self,
@@ -450,7 +461,11 @@ class EmployeeAttendanceRepository:
         if department:
             query = query.filter(Employee.department == department)
 
-        return query.order_by(EmployeeDailyAttendance.date.desc(), Employee.employee_id.asc()).all()
+        rows = query.order_by(EmployeeDailyAttendance.date.desc(), Employee.employee_id.asc()).all()
+        return [
+            r for r in rows
+            if not (r.status == "ABSENT" and self._was_created_after(r.employee, r.date))
+        ]
 
     def get_employee_history(
         self,
@@ -556,6 +571,8 @@ class EmployeeAttendanceRepository:
 
         absent_count = 0
         for emp in active_employees:
+            if self._was_created_after(emp, target_date):
+                continue
             if emp.id not in recorded_emp_ids:
                 absent_record = EmployeeDailyAttendance(
                     employee_id=emp.id,

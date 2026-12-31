@@ -252,7 +252,7 @@ export const ReportsView: React.FC = () => {
   return (
     <div className="space-y-3 pb-6">
       <div className="page-header flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <PageTitle icon={FileSpreadsheet} title="Reports" />
+        <PageTitle icon={FileSpreadsheet} title="Reports & Export" />
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <PeriodPicker
             dateFilter={dateFilter}
