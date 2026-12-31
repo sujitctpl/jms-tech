@@ -382,14 +382,7 @@ app.get(['/api/auth/roles', '/auth/roles'], requireSuperadmin, async (_req, res)
   try {
     const result = await pool.query(
       `SELECT r.id, r.name, r.permissions, r.created_at, r.updated_at,
-              COUNT(a.id)::int AS admin_count,
-              COALESCE(
-                json_agg(
-                  json_build_object('id', a.id, 'name', a.name, 'email', a.email)
-                  ORDER BY a.id ASC
-                ) FILTER (WHERE a.id IS NOT NULL),
-                '[]'::json
-              ) AS assigned_admins
+              COUNT(a.id)::int AS admin_count
        FROM roles r
        LEFT JOIN admins a ON a.role_id = r.id
        GROUP BY r.id
@@ -403,7 +396,7 @@ app.get(['/api/auth/roles', '/auth/roles'], requireSuperadmin, async (_req, res)
 });
 
 app.post(['/api/auth/roles', '/auth/roles'], requireSuperadmin, async (req, res) => {
-  const { name, permissions, admin_ids } = req.body || {};
+  const { name, permissions } = req.body || {};
   const authAdmin = (req as express.Request & { authAdmin?: { name: string; email: string } }).authAdmin;
   const trimmedName = typeof name === 'string' ? name.trim() : '';
   if (!trimmedName) {
@@ -420,21 +413,10 @@ app.post(['/api/auth/roles', '/auth/roles'], requireSuperadmin, async (req, res)
        RETURNING id, name, permissions, created_at, updated_at`,
       [trimmedName, JSON.stringify(permissions || {})]
     );
-    const createdRole = inserted.rows[0];
-    const cleanAdminIds = Array.isArray(admin_ids)
-      ? admin_ids.map((v) => parseInt(String(v), 10)).filter((v) => Number.isFinite(v))
-      : [];
-    if (cleanAdminIds.length > 0) {
-      const derived = deriveActionPermissions(permissions);
-      await pool.query(
-        `UPDATE admins SET role_id = $1, permissions = $2::jsonb WHERE id = ANY($3::int[]) AND role <> 'superadmin'`,
-        [createdRole.id, JSON.stringify(derived), cleanAdminIds]
-      );
-    }
     if (authAdmin) {
       await recordAuditLog(authAdmin.email, authAdmin.name, 'role_created', trimmedName);
     }
-    return res.status(201).json({ success: true, role: { ...createdRole, admin_count: cleanAdminIds.length } });
+    return res.status(201).json({ success: true, role: { ...inserted.rows[0], admin_count: 0 } });
   } catch (err) {
     console.error('[Auth] Create role error:', err);
     return res.status(500).json({ success: false, error: 'Failed to create role.' });
@@ -447,9 +429,9 @@ app.patch(['/api/auth/roles/:id', '/auth/roles/:id'], requireSuperadmin, async (
   if (!Number.isFinite(roleId)) {
     return res.status(400).json({ success: false, error: 'Invalid role ID.' });
   }
-  const { name, permissions, admin_ids } = req.body || {};
+  const { name, permissions } = req.body || {};
   try {
-    const existing = await pool.query('SELECT id, name, permissions FROM roles WHERE id = $1', [roleId]);
+    const existing = await pool.query('SELECT id, name FROM roles WHERE id = $1', [roleId]);
     if (existing.rows.length === 0) {
       return res.status(404).json({ success: false, error: 'Role not found.' });
     }
@@ -474,18 +456,8 @@ app.patch(['/api/auth/roles/:id', '/auth/roles/:id'], requireSuperadmin, async (
        RETURNING id, name, permissions, created_at, updated_at`,
       values
     );
-    const effectivePerms = permissions !== undefined ? permissions : existing.rows[0].permissions;
-    const derived = deriveActionPermissions(effectivePerms);
-    if (Array.isArray(admin_ids)) {
-      const cleanAdminIds = admin_ids.map((v) => parseInt(String(v), 10)).filter((v) => Number.isFinite(v));
-      await pool.query(`UPDATE admins SET role_id = NULL WHERE role_id = $1 AND role <> 'superadmin'`, [roleId]);
-      if (cleanAdminIds.length > 0) {
-        await pool.query(
-          `UPDATE admins SET role_id = $1, permissions = $2::jsonb WHERE id = ANY($3::int[]) AND role <> 'superadmin'`,
-          [roleId, JSON.stringify(derived), cleanAdminIds]
-        );
-      }
-    } else if (permissions !== undefined) {
+    if (permissions !== undefined) {
+      const derived = deriveActionPermissions(permissions);
       await pool.query('UPDATE admins SET permissions = $1::jsonb WHERE role_id = $2', [JSON.stringify(derived), roleId]);
     }
     if (authAdmin) {
