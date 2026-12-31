@@ -450,10 +450,16 @@ app.post(['/api/auth/forgot-password', '/auth/forgot-password'], async (req, res
   }
 
   try {
-    const userRes = await pool.query('SELECT id, name, email FROM admins WHERE LOWER(email) = $1', [trimmedEmail]);
+    const userRes = await pool.query('SELECT id, name, email, role FROM admins WHERE LOWER(email) = $1', [trimmedEmail]);
 
     if (userRes.rows.length > 0) {
       const admin = userRes.rows[0];
+      if (admin.role !== 'superadmin') {
+        return res.status(403).json({
+          success: false,
+          error: 'Password recovery is restricted to the superadmin account. Please contact your superadmin to reset your password.',
+        });
+      }
       const code = crypto.randomInt(100000, 1000000).toString();
 
       await pool.query('UPDATE password_reset_tokens SET used = TRUE WHERE LOWER(email) = $1 AND used = FALSE', [
@@ -515,6 +521,14 @@ app.post(['/api/auth/reset-password', '/auth/reset-password'], async (req, res) 
   const trimmedCode = String(code).trim();
 
   try {
+    const adminRes = await pool.query('SELECT id, role FROM admins WHERE LOWER(email) = $1', [trimmedEmail]);
+    if (adminRes.rows.length === 0 || adminRes.rows[0].role !== 'superadmin') {
+      return res.status(403).json({
+        success: false,
+        error: 'Password recovery is restricted to the superadmin account.',
+      });
+    }
+
     const tokenRes = await pool.query(
       `SELECT id FROM password_reset_tokens
        WHERE LOWER(email) = $1 AND token = $2 AND used = FALSE AND expires_at > NOW()
@@ -537,8 +551,8 @@ app.post(['/api/auth/reset-password', '/auth/reset-password'], async (req, res) 
   }
 });
 
-// Change Password - Verify current password and update to a new password
-app.post(['/api/auth/change-password', '/auth/change-password'], async (req, res) => {
+// Change Password - Superadmin only: verify current password and update to a new password
+app.post(['/api/auth/change-password', '/auth/change-password'], requireSuperadmin, async (req, res) => {
   const { email, currentPassword, newPassword } = req.body;
 
   if (!email || !currentPassword || !newPassword) {
@@ -565,7 +579,7 @@ app.post(['/api/auth/change-password', '/auth/change-password'], async (req, res
   const trimmedEmail = String(email).trim().toLowerCase();
 
   try {
-    const result = await pool.query('SELECT id, password_hash FROM admins WHERE LOWER(email) = $1', [trimmedEmail]);
+    const result = await pool.query('SELECT id, role, password_hash FROM admins WHERE LOWER(email) = $1', [trimmedEmail]);
 
     if (result.rows.length === 0) {
       return res.status(404).json({
@@ -575,6 +589,12 @@ app.post(['/api/auth/change-password', '/auth/change-password'], async (req, res
     }
 
     const admin = result.rows[0];
+    if (admin.role !== 'superadmin') {
+      return res.status(403).json({
+        success: false,
+        error: 'Only the superadmin can change their password here.',
+      });
+    }
     const isCurrentValid = await bcrypt.compare(currentPassword, admin.password_hash);
 
     if (!isCurrentValid) {

@@ -54,7 +54,10 @@ export const AccountSecuritySection: React.FC<SettingsSectionProps> = ({ onDirty
     try {
       const response = await fetch('/api/auth/change-password', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${user?.token || ''}`,
+        },
         body: JSON.stringify({
           email: user.email,
           currentPassword,

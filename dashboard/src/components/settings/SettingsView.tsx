@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Navigate, useSearchParams } from 'react-router-dom';
 import { Clock, KeyRound, Layers, Settings as SettingsIcon, Tag, Timer, Video, LucideIcon } from 'lucide-react';
 import { PageTitle } from '../layout/PageTitle';
 import { HeaderActions } from '../layout/HeaderActions';
@@ -31,15 +31,17 @@ const ALIASES: Record<string, SectionId> = { detection: 'zones', schedule: 'hour
 
 export const SettingsView: React.FC = () => {
   const { user, hasPermission } = useAuth();
+  const isSuperadmin = user?.role === 'superadmin';
   const { storeHours, isStoreCurrentlyOpen, waitingConfig, taggingConfig, departments } = useShowroom();
   const { confirm } = useConfirmDialog();
   const [params, setParams] = useSearchParams();
   const [dirty, setDirty] = useState(false);
   const [cameraCount, setCameraCount] = useState<number | null>(null);
 
-  const canCameras = hasPermission('manage_cameras_zones');
-  const canStoreSettings = hasPermission('manage_store_settings');
+  const canCameras = isSuperadmin && hasPermission('manage_cameras_zones');
+  const canStoreSettings = isSuperadmin && hasPermission('manage_store_settings');
   const visibleSections = SECTIONS.filter((s) => {
+    if (!isSuperadmin) return false;
     if (s.id === 'cameras' || s.id === 'zones') return canCameras;
     if (s.id === 'hours' || s.id === 'waiting' || s.id === 'tagging') return canStoreSettings;
     return true;
@@ -52,7 +54,7 @@ export const SettingsView: React.FC = () => {
   // Load camera count once when opening Settings on a non-camera tab;
   // when on 'cameras', CameraSettingsSection reports the count on load/save.
   useEffect(() => {
-    if (section === 'cameras' || cameraCount !== null) return;
+    if (!isSuperadmin || section === 'cameras' || cameraCount !== null) return;
     let cancelled = false;
     cameraService
       .getCameraConfig()
@@ -95,6 +97,10 @@ export const SettingsView: React.FC = () => {
     tagging: storeName || `${taggingConfig.purposes.filter((p) => p.isActive).length} purposes`,
     account: user?.email || 'Change password',
   };
+
+  if (!isSuperadmin) {
+    return <Navigate to="/dashboard" replace />;
+  }
 
   return (
     <div className="w-full space-y-3 pb-6">

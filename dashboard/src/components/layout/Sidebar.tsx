@@ -93,14 +93,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
             icon: ShieldCheck,
             badge: null,
           },
+          {
+            id: 'settings' as ActiveTab,
+            label: 'Settings',
+            icon: Settings,
+            badge: null,
+          },
         ]
       : []),
-    {
-      id: 'settings' as ActiveTab,
-      label: 'Settings',
-      icon: Settings,
-      badge: null,
-    },
   ];
 
   const handleNavClick = (tab: ActiveTab) => {

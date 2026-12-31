@@ -358,7 +358,7 @@ export const AuthPage: React.FC = () => {
             <h4 className="text-lg font-bold text-slate-900 font-['Outfit']">Admin Password Recovery</h4>
             <p className="text-xs text-slate-500 mt-1">
               {forgotStep === 'email' &&
-                'Enter your Capermint admin email address to receive a 6-digit verification code.'}
+                'Superadmin only: enter your superadmin email address to receive a 6-digit verification code. Regular admins must contact their superadmin to reset their password.'}
               {forgotStep === 'reset' &&
                 `Enter the 6-digit code sent to ${forgotEmail} and choose a new password.`}
               {forgotStep === 'done' && 'Your administrator password has been updated.'}
