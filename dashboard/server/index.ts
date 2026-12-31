@@ -296,7 +296,12 @@ app.patch(['/api/auth/admins/:id', '/auth/admins/:id'], requireSuperadmin, async
     if (role_id !== undefined && target.role !== 'superadmin') {
       if (role_id === null || role_id === '') {
         updates.push(`role_id = NULL`);
-        notes.push('role unassigned');
+        updates.push(`permissions = '{}'::jsonb`);
+        if (typeof is_active !== 'boolean') {
+          updates.push(`is_active = FALSE`);
+          updates.push(`active_session_id = NULL`);
+        }
+        notes.push('role unassigned & deactivated');
       } else {
         const parsedRoleId = parseInt(String(role_id), 10);
         const roleRes = await pool.query('SELECT id, name, permissions FROM roles WHERE id = $1', [parsedRoleId]);
@@ -307,7 +312,10 @@ app.patch(['/api/auth/admins/:id', '/auth/admins/:id'], requireSuperadmin, async
         updates.push(`role_id = $${values.length}`);
         values.push(JSON.stringify(deriveActionPermissions(roleRes.rows[0].permissions)));
         updates.push(`permissions = $${values.length}::jsonb`);
-        notes.push(`role assigned (${roleRes.rows[0].name})`);
+        if (typeof is_active !== 'boolean') {
+          updates.push(`is_active = TRUE`);
+        }
+        notes.push(`role assigned (${roleRes.rows[0].name}) & activated`);
       }
     }
     if (permissions !== undefined && target.role !== 'superadmin') {
@@ -481,6 +489,12 @@ app.delete(['/api/auth/roles/:id', '/auth/roles/:id'], requireSuperadmin, async 
     if (existing.rows.length === 0) {
       return res.status(404).json({ success: false, error: 'Role not found.' });
     }
+    await pool.query(
+      `UPDATE admins
+       SET role_id = NULL, permissions = '{}'::jsonb, is_active = FALSE, active_session_id = NULL
+       WHERE role_id = $1 AND role <> 'superadmin'`,
+      [roleId]
+    );
     await pool.query('DELETE FROM roles WHERE id = $1', [roleId]);
     if (authAdmin) {
       await recordAuditLog(authAdmin.email, authAdmin.name, 'role_deleted', existing.rows[0].name);

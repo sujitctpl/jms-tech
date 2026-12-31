@@ -18,7 +18,6 @@ import {
   User,
   AlertTriangle,
   Merge,
-  MoreVertical,
   Pencil,
   BadgeCheck,
   ChevronLeft,
@@ -122,31 +121,13 @@ const EXIT_LEVEL_STYLE: Record<ExitLevel, { text: string; border: string; bg: st
 };
 
 export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpenQuickAdd }) => {
-  const { visitors, checkoutVisitor, undoVisitorExit, confirmVisitorExit, mergeVisitors, exportVisitorsCSV, clearAllVisitors, clearVisitorsForDay, deleteVisitor, markVisitorAsEmployee, employees, waitingConfig, activePurposes, purposeColorMap, ensureVisitorHistoryFrom } = useShowroom();
+  const { visitors, undoVisitorExit, confirmVisitorExit, mergeVisitors, exportVisitorsCSV, clearAllVisitors, clearVisitorsForDay, deleteVisitor, markVisitorAsEmployee, employees, waitingConfig, activePurposes, purposeColorMap, ensureVisitorHistoryFrom } = useShowroom();
   const { hasPermission, logAudit } = useAuth();
   const canTag = hasPermission('tag_visitors');
   const canDelete = hasPermission('delete_visitors');
   const canExport = hasPermission('export_reports');
   const { confirm } = useConfirmDialog();
   const slaCutoffSec = (waitingConfig?.slaCutoffMinutes || 15) * 60;
-
-  // Row "⋮" menu (fixed-positioned so the scrolling table does not clip it)
-  const [rowMenu, setRowMenu] = useState<{ visitor: VisitorRecord; top: number; right: number } | null>(null);
-  useEffect(() => {
-    if (!rowMenu) return;
-    const close = () => setRowMenu(null);
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
-    window.addEventListener('click', close);
-    window.addEventListener('scroll', close, true);
-    window.addEventListener('resize', close);
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('click', close);
-      window.removeEventListener('scroll', close, true);
-      window.removeEventListener('resize', close);
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [rowMenu]);
 
   // Admin merge: two records that are really the same person (e.g. no face captured on re-entry)
   const [mergeSource, setMergeSource] = useState<VisitorRecord | null>(null);
@@ -342,12 +323,6 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
     setInspectedPhotoType(type);
   }, []);
 
-  const handleOpenRowMenu = useCallback((vis: VisitorRecord, rect: DOMRect) => {
-    setRowMenu((prev) =>
-      prev?.visitor.id === vis.id ? null : { visitor: vis, top: rect.bottom + 4, right: window.innerWidth - rect.right },
-    );
-  }, []);
-
   const handleOpenMerge = useCallback((vis: VisitorRecord) => {
     setMergeSource(vis);
     setMergeTargetId('');
@@ -476,12 +451,6 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
     closeMarkStaff();
   };
 
-  const handleCheckout = (visitorId: string, customId: string) => {
-    checkoutVisitor(visitorId);
-    setCheckoutNotification(`Visitor ${customId} exit recorded successfully.`);
-    setTimeout(() => setCheckoutNotification(null), 3000);
-  };
-
   const hasActiveFilters = Boolean(
     searchQuery.trim() ||
     filterPurpose !== 'all' ||
@@ -557,112 +526,6 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
           <HeaderActions className="hidden lg:flex" />
         </div>
       </div>
-
-      {/* Row actions menu (fixed-positioned overlay, kept after page-header to avoid space-y margin shift) */}
-      {rowMenu && (
-        <div
-          role="menu"
-          style={{ position: 'fixed', top: rowMenu.top, right: rowMenu.right }}
-          className="z-40 w-56 bg-white rounded-xl border border-slate-200 shadow-lg py-1 text-xs"
-          onClick={(e) => e.stopPropagation()}
-        >
-          <div className="px-3 py-1.5 text-xs font-medium text-slate-400">{rowMenu.visitor.visitorId}</div>
-          {canTag && (
-          <>
-          <button
-            role="menuitem"
-            onClick={() => { const v = rowMenu.visitor; setRowMenu(null); onTagVisitor(v); }}
-            className="w-full flex items-center gap-2 px-3 py-2 text-left font-semibold text-slate-700 hover:bg-blue-50 hover:text-blue-700"
-          >
-            <Pencil className="w-3.5 h-3.5 text-slate-500" />
-            Edit purpose &amp; staff
-          </button>
-          {(needsExitReview(rowMenu.visitor) || (getExitVerdict(rowMenu.visitor)?.level ?? 'confirmed') !== 'confirmed') && (
-            <>
-              <div className="my-1 border-t border-slate-100" />
-              <button
-                role="menuitem"
-                onClick={() => { const v = rowMenu.visitor; setRowMenu(null); handleConfirmExit(v.id, v.visitorId); }}
-                title="The entry and exit photos show the same person. Clears the warning."
-                className="w-full flex items-center gap-2 px-3 py-2 text-left font-semibold text-emerald-700 hover:bg-emerald-50"
-              >
-                <CheckCircle className="w-3.5 h-3.5" />
-                Confirm exit
-              </button>
-              <button
-                role="menuitem"
-                onClick={() => { const v = rowMenu.visitor; setRowMenu(null); handleUndoExit(v.id, v.visitorId); }}
-                title="The exit photo is a different person. Marks this visitor as still inside."
-                className="w-full flex items-center gap-2 px-3 py-2 text-left font-semibold text-amber-700 hover:bg-amber-50"
-              >
-                <AlertTriangle className="w-3.5 h-3.5" />
-                Not them, undo exit
-              </button>
-            </>
-          )}
-          {!rowMenu.visitor.exitTime && (
-            <button
-              role="menuitem"
-              onClick={() => { const v = rowMenu.visitor; setRowMenu(null); handleCheckout(v.id, v.visitorId); }}
-              title="Mark customer exit"
-              className="w-full flex items-center gap-2 px-3 py-2 text-left font-semibold text-slate-700 hover:bg-blue-50 hover:text-blue-700"
-            >
-              <LogOut className="w-3.5 h-3.5 text-slate-500" />
-              Mark as exited
-            </button>
-          )}
-          <div className="my-1 border-t border-slate-100" />
-          <button
-            role="menuitem"
-            onClick={() => {
-              const v = rowMenu.visitor;
-              setRowMenu(null);
-              setMergeSource(v);
-              setMergeTargetId('');
-              setMergeError(null);
-            }}
-            className="w-full flex items-center gap-2 px-3 py-2 text-left font-semibold text-slate-700 hover:bg-blue-50 hover:text-blue-700"
-          >
-            <Merge className="w-3.5 h-3.5 text-slate-500" />
-            <span>
-              Merge with another visitor
-              <span className="block text-[10px] font-normal text-slate-400">Same person logged under two IDs</span>
-            </span>
-          </button>
-          <button
-            role="menuitem"
-            onClick={() => {
-              const v = rowMenu.visitor;
-              setRowMenu(null);
-              setStaffSource(v);
-              setStaffEmployeeId('');
-              setStaffError(null);
-            }}
-            className="w-full flex items-center gap-2 px-3 py-2 text-left font-semibold text-slate-700 hover:bg-blue-50 hover:text-blue-700"
-          >
-            <BadgeCheck className="w-3.5 h-3.5 text-slate-500" />
-            <span>
-              Mark as employee
-              <span className="block text-[10px] font-normal text-slate-400">Staff member counted as a visitor</span>
-            </span>
-          </button>
-          </>
-          )}
-          {canDelete && (
-          <>
-          <div className="my-1 border-t border-slate-100" />
-          <button
-            role="menuitem"
-            onClick={() => { const v = rowMenu.visitor; setRowMenu(null); handleDeleteVisitor(v); }}
-            className="w-full flex items-center gap-2 px-3 py-2 text-left font-semibold text-red-700 hover:bg-red-50"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-            Delete visitor
-          </button>
-          </>
-          )}
-        </div>
-      )}
 
       {/* Clear visitors: one day or everything */}
       {isClearDialogOpen && (() => {
@@ -1135,7 +998,6 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                     onMergeVisitor={handleOpenMerge}
                     onMarkAsEmployee={handleOpenMarkEmployee}
                     onDeleteVisitor={handleDeleteVisitor}
-                    onOpenRowMenu={handleOpenRowMenu}
                     showDate={dateFilter !== 'today' && dateFilter !== 'yesterday'}
                   />
                 ))
@@ -1524,7 +1386,6 @@ interface VisitorRowProps {
   onMergeVisitor: (vis: VisitorRecord) => void;
   onMarkAsEmployee: (vis: VisitorRecord) => void;
   onDeleteVisitor: (vis: VisitorRecord) => void;
-  onOpenRowMenu: (vis: VisitorRecord, rect: DOMRect) => void;
 }
 
 const formatMinutes = (m: number) => {
@@ -1533,7 +1394,7 @@ const formatMinutes = (m: number) => {
   return `${Math.floor(m / 60)} h ${m % 60} min`;
 };
 
-const VisitorRow = memo<VisitorRowProps>(({ vis, assignedRep, purposeColor, showDate, canTag, onInspectPhoto, onTagVisitor, onMergeVisitor, onMarkAsEmployee, onDeleteVisitor, onOpenRowMenu }) => {
+const VisitorRow = memo<VisitorRowProps>(({ vis, assignedRep, purposeColor, showDate, canTag, onInspectPhoto, onTagVisitor, onMergeVisitor, onMarkAsEmployee, onDeleteVisitor }) => {
   const exitVerdict = getExitVerdict(vis);
   // Staff should look at flagged exits and at every best guess (picked by elimination).
   const showReviewDot = needsExitReview(vis) || exitVerdict?.level === 'guess';
@@ -1730,21 +1591,6 @@ const VisitorRow = memo<VisitorRowProps>(({ vis, assignedRep, purposeColor, show
             className="p-1.5 rounded-md text-slate-600 border border-slate-200 bg-white hover:bg-red-50 hover:border-red-300 hover:text-red-700 transition focus-visible:outline-2 focus-visible:outline-red-600"
           >
             <Trash2 className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenRowMenu(vis, e.currentTarget.getBoundingClientRect());
-            }}
-            aria-label={`More actions for ${vis.visitorId}${showReviewDot ? ' (exit needs checking)' : ''}`}
-            aria-haspopup="menu"
-            className="relative p-1.5 rounded-md text-slate-500 hover:bg-blue-50 hover:text-blue-700 transition focus-visible:outline-2 focus-visible:outline-blue-600"
-          >
-            <MoreVertical className="w-4 h-4" />
-            {showReviewDot && (
-              <span className="absolute top-0.5 right-0.5 w-2 h-2 rounded-full bg-amber-500 ring-2 ring-white" />
-            )}
           </button>
         </div>
       </td>

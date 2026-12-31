@@ -1,16 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Ban,
-  CheckCircle2,
   Eye,
   EyeOff,
   History,
-  KeyRound,
   RefreshCw,
   Search,
   ShieldAlert,
   ShieldCheck,
-  SlidersHorizontal,
   Trash2,
   UserCheck,
   UserPlus,
@@ -23,7 +20,7 @@ import { HeaderActions } from '../layout/HeaderActions';
 import { PageTitle } from '../layout/PageTitle';
 import { Notice, NoticeState } from '../settings/ui';
 import { btnPrimary, btnSecondary, inputClass } from '../settings/styles';
-import { ADMIN_PERMISSION_DEFS, AdminPermission, AdminPermissionsMap } from '../../types';
+import { ADMIN_PERMISSION_DEFS, AdminPermissionsMap } from '../../types';
 import { validateEmail, validatePassword } from '../../utils/security';
 
 interface AdminAccount {
@@ -90,9 +87,6 @@ export const AdminsView: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
 
-  // Expanded permissions editor row
-  const [expandedAdminId, setExpandedAdminId] = useState<number | null>(null);
-
   // Add Admin modal state
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [newAdminName, setNewAdminName] = useState('');
@@ -103,13 +97,6 @@ export const AdminsView: React.FC = () => {
   const [newAdminPermissions, setNewAdminPermissions] = useState<AdminPermissionsMap>({ tag_visitors: true });
   const [isCreatingAdmin, setIsCreatingAdmin] = useState(false);
   const [modalNotice, setModalNotice] = useState<NoticeState>(null);
-
-  // Reset Password modal state
-  const [resetTarget, setResetTarget] = useState<AdminAccount | null>(null);
-  const [resetPasswordValue, setResetPasswordValue] = useState('');
-  const [showResetPassword, setShowResetPassword] = useState(false);
-  const [isResettingPassword, setIsResettingPassword] = useState(false);
-  const [resetNotice, setResetNotice] = useState<NoticeState>(null);
 
   const loadData = useCallback(async () => {
     if (!isSuperadmin || !user?.token) {
@@ -213,33 +200,6 @@ export const AdminsView: React.FC = () => {
     }
   };
 
-  const handleTogglePermission = (adm: AdminAccount, perm: AdminPermission) => {
-    const nextPerms: AdminPermissionsMap = {
-      ...(adm.permissions || {}),
-      [perm]: !adm.permissions?.[perm],
-    };
-    void handlePatchAdmin(adm.id, { permissions: nextPerms }, `Updated permissions for ${adm.email}.`);
-  };
-
-  const handleToggleActive = async (adm: AdminAccount) => {
-    const active = adm.is_active !== false;
-    if (active) {
-      const ok = await confirm({
-        title: 'Suspend Administrator',
-        message: `Suspend ${adm.name} (${adm.email})? They will be signed out immediately and unable to log in until reactivated.`,
-        confirmLabel: 'Suspend',
-        cancelLabel: 'Cancel',
-        tone: 'warning',
-      });
-      if (!ok) return;
-    }
-    await handlePatchAdmin(
-      adm.id,
-      { is_active: !active },
-      active ? `Suspended ${adm.email}.` : `Reactivated ${adm.email}.`
-    );
-  };
-
   const handleDeleteAdmin = async (adm: AdminAccount) => {
     const ok = await confirm({
       title: 'Remove Administrator',
@@ -325,31 +285,6 @@ export const AdminsView: React.FC = () => {
       setModalNotice({ tone: 'error', text: 'Unable to reach authentication server.' });
     } finally {
       setIsCreatingAdmin(false);
-    }
-  };
-
-  const handleResetPasswordSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!resetTarget) return;
-    setResetNotice(null);
-    const passCheck = validatePassword(resetPasswordValue);
-    if (!passCheck.isValid) {
-      setResetNotice({ tone: 'error', text: passCheck.errors[0] || 'Password does not meet requirements.' });
-      return;
-    }
-    setIsResettingPassword(true);
-    try {
-      const ok = await handlePatchAdmin(
-        resetTarget.id,
-        { password: resetPasswordValue },
-        `Password reset for ${resetTarget.email}.`
-      );
-      if (ok) {
-        setResetTarget(null);
-        setResetPasswordValue('');
-      }
-    } finally {
-      setIsResettingPassword(false);
     }
   };
 
@@ -539,7 +474,6 @@ export const AdminsView: React.FC = () => {
                   {filteredAdmins.map((adm) => {
                     const active = adm.is_active !== false;
                     const isSelf = adm.email.toLowerCase() === user?.email?.toLowerCase();
-                    const isExpanded = expandedAdminId === adm.id;
                     const enabledPerms = ADMIN_PERMISSION_DEFS.filter((p) => Boolean(adm.permissions?.[p.key]));
 
                     return (
@@ -581,9 +515,28 @@ export const AdminsView: React.FC = () => {
                                 Superadmin
                               </span>
                             ) : (
-                              <span className="inline-flex items-center rounded-full bg-slate-100 border border-slate-200 px-2.5 py-0.5 text-xs font-medium text-slate-700">
-                                {adm.role_name || adm.role}
-                              </span>
+                              <select
+                                value={adm.role_id ?? ''}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  void handlePatchAdmin(
+                                    adm.id,
+                                    { role_id: val ? Number(val) : null },
+                                    val
+                                      ? `Assigned role to ${adm.email} and activated account.`
+                                      : `Unassigned role for ${adm.email} and deactivated account.`
+                                  );
+                                }}
+                                aria-label={`Role for ${adm.name}`}
+                                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/15"
+                              >
+                                <option value="">No role</option>
+                                {roles.map((r) => (
+                                  <option key={r.id} value={r.id}>
+                                    {r.name}
+                                  </option>
+                                ))}
+                              </select>
                             )}
                           </td>
 
@@ -644,43 +597,6 @@ export const AdminsView: React.FC = () => {
                               <div className="inline-flex items-center justify-end gap-1.5">
                                 <button
                                   type="button"
-                                  onClick={() => setExpandedAdminId(isExpanded ? null : adm.id)}
-                                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
-                                    isExpanded
-                                      ? 'border-blue-300 bg-blue-50 text-blue-700'
-                                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
-                                  }`}
-                                >
-                                  <SlidersHorizontal className="h-3.5 w-3.5" />
-                                  <span>Permissions</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => void handleToggleActive(adm)}
-                                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
-                                    active
-                                      ? 'border-amber-200 bg-amber-50 text-amber-700 hover:bg-amber-100'
-                                      : 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
-                                  }`}
-                                >
-                                  {active ? <Ban className="h-3.5 w-3.5" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
-                                  <span>{active ? 'Suspend' : 'Activate'}</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setResetTarget(adm);
-                                    setResetPasswordValue('');
-                                    setShowResetPassword(false);
-                                    setResetNotice(null);
-                                  }}
-                                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                                >
-                                  <KeyRound className="h-3.5 w-3.5" />
-                                  <span>Reset</span>
-                                </button>
-                                <button
-                                  type="button"
                                   onClick={() => void handleDeleteAdmin(adm)}
                                   title="Delete administrator"
                                   className="rounded-lg p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 transition-colors"
@@ -691,88 +607,6 @@ export const AdminsView: React.FC = () => {
                             )}
                           </td>
                         </tr>
-
-                        {/* Expanded Permissions Row */}
-                        {isExpanded && adm.role !== 'superadmin' && (
-                          <tr className="bg-slate-50/80">
-                            <td colSpan={6} className="px-4 py-4 sm:px-6 border-t border-slate-100">
-                              <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-                                <div>
-                                  <p className="text-xs font-semibold text-slate-800">
-                                    Permissions for {adm.name}
-                                  </p>
-                                  <p className="text-[11px] text-slate-500">
-                                    Assign a role profile or toggle individual permissions below.
-                                  </p>
-                                </div>
-                                <div className="flex items-center gap-2">
-                                  {roles.length > 0 && (
-                                    <select
-                                      value={adm.role_id ?? ''}
-                                      onChange={(e) => {
-                                        const val = e.target.value;
-                                        void handlePatchAdmin(
-                                          adm.id,
-                                          { role_id: val ? Number(val) : null },
-                                          val ? `Assigned role to ${adm.email}.` : `Unassigned role for ${adm.email}.`
-                                        );
-                                      }}
-                                      aria-label={`Assign role for ${adm.name}`}
-                                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-700 focus:border-blue-500 focus:outline-none"
-                                    >
-                                      <option value="">Custom permissions</option>
-                                      {roles.map((r) => (
-                                        <option key={r.id} value={r.id}>
-                                          Role: {r.name}
-                                        </option>
-                                      ))}
-                                    </select>
-                                  )}
-                                  <button
-                                    type="button"
-                                    onClick={() => setExpandedAdminId(null)}
-                                    className="text-xs font-medium text-slate-500 hover:text-slate-800"
-                                  >
-                                    Done
-                                  </button>
-                                </div>
-                              </div>
-                              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                                {ADMIN_PERMISSION_DEFS.map((p) => {
-                                  const enabled = Boolean(adm.permissions?.[p.key]);
-                                  return (
-                                    <button
-                                      key={p.key}
-                                      type="button"
-                                      onClick={() => handleTogglePermission(adm, p.key)}
-                                      className={`flex items-start gap-2.5 rounded-xl border p-2.5 text-left transition-colors ${
-                                        enabled
-                                          ? 'border-blue-300 bg-blue-50/80 text-blue-900'
-                                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
-                                      }`}
-                                    >
-                                      <span
-                                        className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border text-[10px] font-bold ${
-                                          enabled
-                                            ? 'border-blue-600 bg-blue-600 text-white'
-                                            : 'border-slate-300 bg-white'
-                                        }`}
-                                      >
-                                        {enabled ? '✓' : ''}
-                                      </span>
-                                      <div className="min-w-0">
-                                        <div className="text-xs font-semibold">{p.label}</div>
-                                        <div className="text-[11px] opacity-75 leading-snug mt-0.5">
-                                          {p.description}
-                                        </div>
-                                      </div>
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            </td>
-                          </tr>
-                        )}
                       </React.Fragment>
                     );
                   })}
@@ -973,71 +807,6 @@ export const AdminsView: React.FC = () => {
                 >
                   <UserPlus className="h-4 w-4" />
                   <span>{isCreatingAdmin ? 'Creating...' : 'Create Admin'}</span>
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* Reset Password Modal */}
-      {resetTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden">
-            <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
-              <div>
-                <h2 className="font-['Outfit'] text-lg font-semibold text-slate-900">Reset Password</h2>
-                <p className="text-xs text-slate-500">Set a new password for {resetTarget.email}</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setResetTarget(null)}
-                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleResetPasswordSubmit} autoComplete="off" className="p-5 space-y-4">
-              {resetNotice && <Notice notice={resetNotice} onDismiss={() => setResetNotice(null)} />}
-
-              <div>
-                <label htmlFor="reset-admin-password" className="block text-xs font-semibold text-slate-700 mb-1">
-                  New password
-                </label>
-                <div className="relative">
-                  <input
-                    id="reset-admin-password"
-                    type={showResetPassword ? 'text' : 'password'}
-                    autoComplete="new-password"
-                    required
-                    value={resetPasswordValue}
-                    onChange={(e) => setResetPasswordValue(e.target.value)}
-                    placeholder="Min 8 chars, upper, lower, number, symbol"
-                    className={`${inputClass} pr-10`}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowResetPassword((v) => !v)}
-                    aria-label={showResetPassword ? 'Hide password' : 'Show password'}
-                    className="absolute inset-y-0 right-0 flex items-center pr-3 text-slate-400 hover:text-slate-600"
-                  >
-                    {showResetPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                  </button>
-                </div>
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
-                <button type="button" onClick={() => setResetTarget(null)} className={btnSecondary}>
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={!resetPasswordValue || isResettingPassword}
-                  className={btnPrimary}
-                >
-                  <KeyRound className="h-4 w-4" />
-                  <span>{isResettingPassword ? 'Saving...' : 'Reset Password'}</span>
                 </button>
               </div>
             </form>
