@@ -33,7 +33,14 @@ interface AdminAccount {
   role: string;
   is_active?: boolean;
   permissions?: AdminPermissionsMap;
+  role_id?: number | null;
+  role_name?: string | null;
   created_at: string;
+}
+
+interface RoleOption {
+  id: number;
+  name: string;
 }
 
 interface AuditLogEntry {
@@ -74,6 +81,7 @@ export const AdminsView: React.FC = () => {
   const isSuperadmin = user?.role === 'superadmin';
 
   const [admins, setAdmins] = useState<AdminAccount[]>([]);
+  const [roles, setRoles] = useState<RoleOption[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [notice, setNotice] = useState<NoticeState>(null);
@@ -91,6 +99,7 @@ export const AdminsView: React.FC = () => {
   const [newAdminEmail, setNewAdminEmail] = useState('');
   const [newAdminPassword, setNewAdminPassword] = useState('');
   const [showNewPassword, setShowNewPassword] = useState(false);
+  const [newAdminRoleId, setNewAdminRoleId] = useState<string>('');
   const [newAdminPermissions, setNewAdminPermissions] = useState<AdminPermissionsMap>({ tag_visitors: true });
   const [isCreatingAdmin, setIsCreatingAdmin] = useState(false);
   const [modalNotice, setModalNotice] = useState<NoticeState>(null);
@@ -109,9 +118,10 @@ export const AdminsView: React.FC = () => {
     }
     setIsLoading(true);
     try {
-      const [admRes, audRes] = await Promise.all([
+      const [admRes, audRes, roleRes] = await Promise.all([
         fetch('/api/auth/admins', { headers: { Authorization: `Bearer ${user.token}` } }),
         fetch('/api/auth/audit', { headers: { Authorization: `Bearer ${user.token}` } }),
+        fetch('/api/auth/roles', { headers: { Authorization: `Bearer ${user.token}` } }),
       ]);
       const admData = await admRes.json();
       if (admRes.ok && admData.success) {
@@ -122,6 +132,10 @@ export const AdminsView: React.FC = () => {
       const audData = await audRes.json();
       if (audRes.ok && audData.success) {
         setAuditLogs(audData.logs || []);
+      }
+      const roleData = await roleRes.json();
+      if (roleRes.ok && roleData.success) {
+        setRoles(roleData.roles || []);
       }
     } catch {
       setNotice({ tone: 'error', text: 'Unable to reach authentication server.' });
@@ -172,7 +186,7 @@ export const AdminsView: React.FC = () => {
 
   const handlePatchAdmin = async (
     id: number,
-    payload: { permissions?: AdminPermissionsMap; is_active?: boolean; password?: string },
+    payload: { permissions?: AdminPermissionsMap; is_active?: boolean; password?: string; role_id?: number | null },
     successMsg: string
   ): Promise<boolean> => {
     setNotice(null);
@@ -260,6 +274,7 @@ export const AdminsView: React.FC = () => {
     setNewAdminEmail('');
     setNewAdminPassword('');
     setShowNewPassword(false);
+    setNewAdminRoleId('');
     setNewAdminPermissions({ tag_visitors: true });
     setModalNotice(null);
     setIsAddModalOpen(true);
@@ -295,7 +310,7 @@ export const AdminsView: React.FC = () => {
           name: trimmedName,
           email: trimmedEmail,
           password: newAdminPassword,
-          permissions: newAdminPermissions,
+          ...(newAdminRoleId ? { role_id: Number(newAdminRoleId) } : { permissions: newAdminPermissions }),
         }),
       });
       const data = await res.json();
@@ -566,8 +581,8 @@ export const AdminsView: React.FC = () => {
                                 Superadmin
                               </span>
                             ) : (
-                              <span className="inline-flex items-center rounded-full bg-slate-100 border border-slate-200 px-2.5 py-0.5 text-xs font-medium text-slate-700 capitalize">
-                                {adm.role}
+                              <span className="inline-flex items-center rounded-full bg-slate-100 border border-slate-200 px-2.5 py-0.5 text-xs font-medium text-slate-700">
+                                {adm.role_name || adm.role}
                               </span>
                             )}
                           </td>
@@ -681,22 +696,46 @@ export const AdminsView: React.FC = () => {
                         {isExpanded && adm.role !== 'superadmin' && (
                           <tr className="bg-slate-50/80">
                             <td colSpan={6} className="px-4 py-4 sm:px-6 border-t border-slate-100">
-                              <div className="flex items-center justify-between mb-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
                                 <div>
                                   <p className="text-xs font-semibold text-slate-800">
                                     Permissions for {adm.name}
                                   </p>
                                   <p className="text-[11px] text-slate-500">
-                                    Click any permission below to grant or revoke it immediately.
+                                    Assign a role profile or toggle individual permissions below.
                                   </p>
                                 </div>
-                                <button
-                                  type="button"
-                                  onClick={() => setExpandedAdminId(null)}
-                                  className="text-xs font-medium text-slate-500 hover:text-slate-800"
-                                >
-                                  Done
-                                </button>
+                                <div className="flex items-center gap-2">
+                                  {roles.length > 0 && (
+                                    <select
+                                      value={adm.role_id ?? ''}
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        void handlePatchAdmin(
+                                          adm.id,
+                                          { role_id: val ? Number(val) : null },
+                                          val ? `Assigned role to ${adm.email}.` : `Unassigned role for ${adm.email}.`
+                                        );
+                                      }}
+                                      aria-label={`Assign role for ${adm.name}`}
+                                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-700 focus:border-blue-500 focus:outline-none"
+                                    >
+                                      <option value="">Custom permissions</option>
+                                      {roles.map((r) => (
+                                        <option key={r.id} value={r.id}>
+                                          Role: {r.name}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => setExpandedAdminId(null)}
+                                    className="text-xs font-medium text-slate-500 hover:text-slate-800"
+                                  >
+                                    Done
+                                  </button>
+                                </div>
                               </div>
                               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                                 {ADMIN_PERMISSION_DEFS.map((p) => {
@@ -853,52 +892,75 @@ export const AdminsView: React.FC = () => {
                 </div>
               </div>
 
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">Permissions</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const allSelected = ADMIN_PERMISSION_DEFS.every((p) => Boolean(newAdminPermissions[p.key]));
-                      if (allSelected) {
-                        setNewAdminPermissions({});
-                      } else {
-                        const all: AdminPermissionsMap = {};
-                        ADMIN_PERMISSION_DEFS.forEach((p) => {
-                          all[p.key] = true;
-                        });
-                        setNewAdminPermissions(all);
-                      }
-                    }}
-                    className="text-xs font-medium text-blue-600 hover:text-blue-700"
+              {roles.length > 0 && (
+                <div>
+                  <label htmlFor="modal-admin-role" className="block text-xs font-semibold text-slate-700 mb-1">
+                    Role (optional)
+                  </label>
+                  <select
+                    id="modal-admin-role"
+                    value={newAdminRoleId}
+                    onChange={(e) => setNewAdminRoleId(e.target.value)}
+                    className={inputClass}
                   >
-                    {ADMIN_PERMISSION_DEFS.every((p) => Boolean(newAdminPermissions[p.key]))
-                      ? 'Clear all'
-                      : 'Select all'}
-                  </button>
+                    <option value="">Custom permissions</option>
+                    {roles.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name}
+                      </option>
+                    ))}
+                  </select>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {ADMIN_PERMISSION_DEFS.map((p) => (
-                    <label
-                      key={p.key}
-                      className="flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs cursor-pointer hover:bg-slate-100"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={Boolean(newAdminPermissions[p.key])}
-                        onChange={(e) =>
-                          setNewAdminPermissions((prev) => ({ ...prev, [p.key]: e.target.checked }))
+              )}
+
+              {!newAdminRoleId && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">Permissions</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const allSelected = ADMIN_PERMISSION_DEFS.every((p) => Boolean(newAdminPermissions[p.key]));
+                        if (allSelected) {
+                          setNewAdminPermissions({});
+                        } else {
+                          const all: AdminPermissionsMap = {};
+                          ADMIN_PERMISSION_DEFS.forEach((p) => {
+                            all[p.key] = true;
+                          });
+                          setNewAdminPermissions(all);
                         }
-                        className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-                      />
-                      <div>
-                        <div className="font-medium text-slate-800">{p.label}</div>
-                        <div className="text-[11px] text-slate-500">{p.description}</div>
-                      </div>
-                    </label>
-                  ))}
+                      }}
+                      className="text-xs font-medium text-blue-600 hover:text-blue-700"
+                    >
+                      {ADMIN_PERMISSION_DEFS.every((p) => Boolean(newAdminPermissions[p.key]))
+                        ? 'Clear all'
+                        : 'Select all'}
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {ADMIN_PERMISSION_DEFS.map((p) => (
+                      <label
+                        key={p.key}
+                        className="flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs cursor-pointer hover:bg-slate-100"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={Boolean(newAdminPermissions[p.key])}
+                          onChange={(e) =>
+                            setNewAdminPermissions((prev) => ({ ...prev, [p.key]: e.target.checked }))
+                          }
+                          className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                        />
+                        <div>
+                          <div className="font-medium text-slate-800">{p.label}</div>
+                          <div className="text-[11px] text-slate-500">{p.description}</div>
+                        </div>
+                      </label>
+                    ))}
+                  </div>
                 </div>
-              </div>
+              )}
 
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
                 <button type="button" onClick={() => setIsAddModalOpen(false)} className={btnSecondary}>

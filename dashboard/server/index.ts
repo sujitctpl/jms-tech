@@ -241,10 +241,31 @@ app.post(['/api/auth/logout', '/auth/logout'], async (req, res) => {
   return res.json({ success: true });
 });
 
+type ModuleCrud = { read?: boolean; write?: boolean; update?: boolean; delete?: boolean };
+type ModulePermissionsInput = Record<string, ModuleCrud>;
+
+function deriveActionPermissions(modulePerms: ModulePermissionsInput | null | undefined) {
+  const m = modulePerms || {};
+  return {
+    tag_visitors: Boolean(m.visitors?.write || m.visitors?.update || m.visit_purpose?.update),
+    delete_visitors: Boolean(m.visitors?.delete),
+    manage_employees: Boolean(m.attendance?.write || m.attendance?.delete),
+    override_attendance: Boolean(m.attendance?.update),
+    export_reports: Boolean(m.reports?.read || m.reports?.write),
+    manage_cameras_zones: Boolean(m.cameras_zones?.write || m.cameras_zones?.update || m.cameras_zones?.delete),
+    manage_store_settings: Boolean(m.store_settings?.update),
+  };
+}
+
 // List Administrators (Superadmin only)
 app.get(['/api/auth/admins', '/auth/admins'], requireSuperadmin, async (_req, res) => {
   try {
-    const result = await pool.query('SELECT id, name, email, role, is_active, permissions, created_at FROM admins ORDER BY id ASC');
+    const result = await pool.query(
+      `SELECT a.id, a.name, a.email, a.role, a.is_active, a.permissions, a.role_id, r.name AS role_name, a.created_at
+       FROM admins a
+       LEFT JOIN roles r ON r.id = a.role_id
+       ORDER BY a.id ASC`
+    );
     return res.json({ success: true, admins: result.rows });
   } catch (err) {
     console.error('[Auth] List admins error:', err);
@@ -259,7 +280,7 @@ app.patch(['/api/auth/admins/:id', '/auth/admins/:id'], requireSuperadmin, async
   if (!Number.isFinite(targetId)) {
     return res.status(400).json({ success: false, error: 'Invalid administrator ID.' });
   }
-  const { permissions, is_active, password } = req.body || {};
+  const { permissions, is_active, password, role_id } = req.body || {};
   try {
     const existing = await pool.query('SELECT id, email, role FROM admins WHERE id = $1', [targetId]);
     if (existing.rows.length === 0) {
@@ -272,6 +293,23 @@ app.patch(['/api/auth/admins/:id', '/auth/admins/:id'], requireSuperadmin, async
     const updates: string[] = [];
     const values: unknown[] = [];
     const notes: string[] = [];
+    if (role_id !== undefined && target.role !== 'superadmin') {
+      if (role_id === null || role_id === '') {
+        updates.push(`role_id = NULL`);
+        notes.push('role unassigned');
+      } else {
+        const parsedRoleId = parseInt(String(role_id), 10);
+        const roleRes = await pool.query('SELECT id, name, permissions FROM roles WHERE id = $1', [parsedRoleId]);
+        if (roleRes.rows.length === 0) {
+          return res.status(404).json({ success: false, error: 'Selected role not found.' });
+        }
+        values.push(parsedRoleId);
+        updates.push(`role_id = $${values.length}`);
+        values.push(JSON.stringify(deriveActionPermissions(roleRes.rows[0].permissions)));
+        updates.push(`permissions = $${values.length}::jsonb`);
+        notes.push(`role assigned (${roleRes.rows[0].name})`);
+      }
+    }
     if (permissions !== undefined && target.role !== 'superadmin') {
       values.push(JSON.stringify(permissions || {}));
       updates.push(`permissions = $${values.length}::jsonb`);
@@ -339,6 +377,121 @@ app.delete(['/api/auth/admins/:id', '/auth/admins/:id'], requireSuperadmin, asyn
   }
 });
 
+// Roles & Responsibility CRUD (Superadmin only)
+app.get(['/api/auth/roles', '/auth/roles'], requireSuperadmin, async (_req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT r.id, r.name, r.permissions, r.created_at, r.updated_at,
+              COUNT(a.id)::int AS admin_count
+       FROM roles r
+       LEFT JOIN admins a ON a.role_id = r.id
+       GROUP BY r.id
+       ORDER BY r.id ASC`
+    );
+    return res.json({ success: true, roles: result.rows });
+  } catch (err) {
+    console.error('[Auth] List roles error:', err);
+    return res.status(500).json({ success: false, error: 'Failed to load roles.' });
+  }
+});
+
+app.post(['/api/auth/roles', '/auth/roles'], requireSuperadmin, async (req, res) => {
+  const { name, permissions } = req.body || {};
+  const authAdmin = (req as express.Request & { authAdmin?: { name: string; email: string } }).authAdmin;
+  const trimmedName = typeof name === 'string' ? name.trim() : '';
+  if (!trimmedName) {
+    return res.status(400).json({ success: false, error: 'Role name is required.' });
+  }
+  try {
+    const dup = await pool.query('SELECT id FROM roles WHERE LOWER(name) = $1', [trimmedName.toLowerCase()]);
+    if (dup.rows.length > 0) {
+      return res.status(409).json({ success: false, error: 'A role with this name already exists.' });
+    }
+    const inserted = await pool.query(
+      `INSERT INTO roles (name, permissions)
+       VALUES ($1, $2::jsonb)
+       RETURNING id, name, permissions, created_at, updated_at`,
+      [trimmedName, JSON.stringify(permissions || {})]
+    );
+    if (authAdmin) {
+      await recordAuditLog(authAdmin.email, authAdmin.name, 'role_created', trimmedName);
+    }
+    return res.status(201).json({ success: true, role: { ...inserted.rows[0], admin_count: 0 } });
+  } catch (err) {
+    console.error('[Auth] Create role error:', err);
+    return res.status(500).json({ success: false, error: 'Failed to create role.' });
+  }
+});
+
+app.patch(['/api/auth/roles/:id', '/auth/roles/:id'], requireSuperadmin, async (req, res) => {
+  const roleId = parseInt(String(req.params.id), 10);
+  const authAdmin = (req as express.Request & { authAdmin?: { name: string; email: string } }).authAdmin;
+  if (!Number.isFinite(roleId)) {
+    return res.status(400).json({ success: false, error: 'Invalid role ID.' });
+  }
+  const { name, permissions } = req.body || {};
+  try {
+    const existing = await pool.query('SELECT id, name FROM roles WHERE id = $1', [roleId]);
+    if (existing.rows.length === 0) {
+      return res.status(404).json({ success: false, error: 'Role not found.' });
+    }
+    const updates: string[] = ['updated_at = CURRENT_TIMESTAMP'];
+    const values: unknown[] = [];
+    if (typeof name === 'string' && name.trim()) {
+      const trimmedName = name.trim();
+      const dup = await pool.query('SELECT id FROM roles WHERE LOWER(name) = $1 AND id <> $2', [trimmedName.toLowerCase(), roleId]);
+      if (dup.rows.length > 0) {
+        return res.status(409).json({ success: false, error: 'Another role with this name already exists.' });
+      }
+      values.push(trimmedName);
+      updates.push(`name = $${values.length}`);
+    }
+    if (permissions !== undefined) {
+      values.push(JSON.stringify(permissions || {}));
+      updates.push(`permissions = $${values.length}::jsonb`);
+    }
+    values.push(roleId);
+    const updated = await pool.query(
+      `UPDATE roles SET ${updates.join(', ')} WHERE id = $${values.length}
+       RETURNING id, name, permissions, created_at, updated_at`,
+      values
+    );
+    if (permissions !== undefined) {
+      const derived = deriveActionPermissions(permissions);
+      await pool.query('UPDATE admins SET permissions = $1::jsonb WHERE role_id = $2', [JSON.stringify(derived), roleId]);
+    }
+    if (authAdmin) {
+      await recordAuditLog(authAdmin.email, authAdmin.name, 'role_updated', updated.rows[0].name);
+    }
+    return res.json({ success: true, role: updated.rows[0] });
+  } catch (err) {
+    console.error('[Auth] Update role error:', err);
+    return res.status(500).json({ success: false, error: 'Failed to update role.' });
+  }
+});
+
+app.delete(['/api/auth/roles/:id', '/auth/roles/:id'], requireSuperadmin, async (req, res) => {
+  const roleId = parseInt(String(req.params.id), 10);
+  const authAdmin = (req as express.Request & { authAdmin?: { name: string; email: string } }).authAdmin;
+  if (!Number.isFinite(roleId)) {
+    return res.status(400).json({ success: false, error: 'Invalid role ID.' });
+  }
+  try {
+    const existing = await pool.query('SELECT id, name FROM roles WHERE id = $1', [roleId]);
+    if (existing.rows.length === 0) {
+      return res.status(404).json({ success: false, error: 'Role not found.' });
+    }
+    await pool.query('DELETE FROM roles WHERE id = $1', [roleId]);
+    if (authAdmin) {
+      await recordAuditLog(authAdmin.email, authAdmin.name, 'role_deleted', existing.rows[0].name);
+    }
+    return res.json({ success: true });
+  } catch (err) {
+    console.error('[Auth] Delete role error:', err);
+    return res.status(500).json({ success: false, error: 'Failed to delete role.' });
+  }
+});
+
 // Audit Logs (Superadmin read, any authenticated admin write)
 app.get(['/api/auth/audit', '/auth/audit'], requireSuperadmin, async (_req, res) => {
   try {
@@ -366,7 +519,7 @@ app.post(['/api/auth/audit', '/auth/audit'], requireAuthenticatedAdmin, async (r
 
 // Admin Registration endpoint (Superadmin only)
 app.post(['/api/auth/register', '/auth/register'], requireSuperadmin, async (req, res) => {
-  const { name, email, password, permissions } = req.body;
+  const { name, email, password, permissions, role_id } = req.body;
   const authAdmin = (req as express.Request & { authAdmin?: { name: string; email: string } }).authAdmin;
 
   if (!name || !email || !password) {
@@ -385,10 +538,22 @@ app.post(['/api/auth/register', '/auth/register'], requireSuperadmin, async (req
       });
     }
 
+    let resolvedPerms = permissions || {};
+    let resolvedRoleId: number | null = null;
+    if (role_id !== undefined && role_id !== null && role_id !== '') {
+      const parsedRoleId = parseInt(String(role_id), 10);
+      const roleRes = await pool.query('SELECT id, permissions FROM roles WHERE id = $1', [parsedRoleId]);
+      if (roleRes.rows.length === 0) {
+        return res.status(404).json({ success: false, error: 'Selected role not found.' });
+      }
+      resolvedRoleId = parsedRoleId;
+      resolvedPerms = deriveActionPermissions(roleRes.rows[0].permissions);
+    }
+
     const hashedPassword = await bcrypt.hash(password, 10);
     const insertRes = await pool.query(
-      'INSERT INTO admins (name, email, password_hash, role, is_active, permissions) VALUES ($1, $2, $3, $4, TRUE, $5::jsonb) RETURNING id, name, email, role, is_active, permissions, created_at',
-      [name.trim(), trimmedEmail, hashedPassword, 'admin', JSON.stringify(permissions || {})]
+      'INSERT INTO admins (name, email, password_hash, role, is_active, permissions, role_id) VALUES ($1, $2, $3, $4, TRUE, $5::jsonb, $6) RETURNING id, name, email, role, is_active, permissions, role_id, created_at',
+      [name.trim(), trimmedEmail, hashedPassword, 'admin', JSON.stringify(resolvedPerms), resolvedRoleId]
     );
 
     const newAdmin = insertRes.rows[0];
@@ -452,49 +617,54 @@ app.post(['/api/auth/forgot-password', '/auth/forgot-password'], async (req, res
   try {
     const userRes = await pool.query('SELECT id, name, email, role FROM admins WHERE LOWER(email) = $1', [trimmedEmail]);
 
-    if (userRes.rows.length > 0) {
-      const admin = userRes.rows[0];
-      if (admin.role !== 'superadmin') {
-        return res.status(403).json({
-          success: false,
-          error: 'Password recovery is restricted to the superadmin account. Please contact your superadmin to reset your password.',
-        });
-      }
-      const code = crypto.randomInt(100000, 1000000).toString();
-
-      await pool.query('UPDATE password_reset_tokens SET used = TRUE WHERE LOWER(email) = $1 AND used = FALSE', [
-        trimmedEmail,
-      ]);
-
-      await pool.query(
-        `INSERT INTO password_reset_tokens (email, token, expires_at)
-         VALUES ($1, $2, NOW() + INTERVAL '15 minutes')`,
-        [trimmedEmail, code]
-      );
-
-      const fromAddress = process.env.SMTP_FROM || 'Capermint Intelligence <capermintt3@gmail.com>';
-      await transporter.sendMail({
-        from: fromAddress,
-        to: admin.email,
-        subject: 'Capermint Intelligence — Admin Password Reset Code',
-        text: `Hello ${admin.name},\n\nYour password reset verification code is: ${code}\n\nThis code expires in 15 minutes. If you did not request this, please ignore this email.\n\n— Capermint Intelligence`,
-        html: `
-          <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px;">
-            <h2 style="color: #0f172a; margin-top: 0;">Admin Password Reset</h2>
-            <p style="color: #475569; font-size: 14px;">Hello ${admin.name},</p>
-            <p style="color: #475569; font-size: 14px;">Use the verification code below to reset your Capermint Intelligence administrator password:</p>
-            <div style="background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 8px; padding: 16px; text-align: center; margin: 20px 0;">
-              <span style="font-family: monospace; font-size: 28px; font-weight: bold; letter-spacing: 6px; color: #1d4ed8;">${code}</span>
-            </div>
-            <p style="color: #64748b; font-size: 12px;">This code expires in 15 minutes. If you did not request a password reset, you can safely ignore this email.</p>
-          </div>
-        `,
+    if (userRes.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        error: 'No administrator account found for this email address.',
       });
     }
 
+    const admin = userRes.rows[0];
+    if (admin.role !== 'superadmin') {
+      return res.status(403).json({
+        success: false,
+        error: 'Password recovery is restricted to the superadmin account. Please contact your superadmin to reset your password.',
+      });
+    }
+    const code = crypto.randomInt(100000, 1000000).toString();
+
+    await pool.query('UPDATE password_reset_tokens SET used = TRUE WHERE LOWER(email) = $1 AND used = FALSE', [
+      trimmedEmail,
+    ]);
+
+    await pool.query(
+      `INSERT INTO password_reset_tokens (email, token, expires_at)
+       VALUES ($1, $2, NOW() + INTERVAL '15 minutes')`,
+      [trimmedEmail, code]
+    );
+
+    const fromAddress = process.env.SMTP_FROM || 'Capermint Intelligence <capermintt3@gmail.com>';
+    await transporter.sendMail({
+      from: fromAddress,
+      to: admin.email,
+      subject: 'Capermint Intelligence — Admin Password Reset Code',
+      text: `Hello ${admin.name},\n\nYour password reset verification code is: ${code}\n\nThis code expires in 15 minutes. If you did not request this, please ignore this email.\n\n— Capermint Intelligence`,
+      html: `
+        <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px;">
+          <h2 style="color: #0f172a; margin-top: 0;">Admin Password Reset</h2>
+          <p style="color: #475569; font-size: 14px;">Hello ${admin.name},</p>
+          <p style="color: #475569; font-size: 14px;">Use the verification code below to reset your Capermint Intelligence administrator password:</p>
+          <div style="background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 8px; padding: 16px; text-align: center; margin: 20px 0;">
+            <span style="font-family: monospace; font-size: 28px; font-weight: bold; letter-spacing: 6px; color: #1d4ed8;">${code}</span>
+          </div>
+          <p style="color: #64748b; font-size: 12px;">This code expires in 15 minutes. If you did not request a password reset, you can safely ignore this email.</p>
+        </div>
+      `,
+    });
+
     return res.json({
       success: true,
-      message: 'If an admin account exists for that email, a 6-digit verification code has been sent.',
+      message: 'A 6-digit verification code has been sent to your email.',
     });
   } catch (err) {
     console.error('[SMTP] Forgot password error:', err);

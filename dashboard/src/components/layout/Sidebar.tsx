@@ -7,6 +7,7 @@ import {
   Tags,
   FileSpreadsheet,
   ShieldCheck,
+  KeyRound,
   Settings,
   ChevronRight,
   PanelLeftClose,
@@ -23,6 +24,7 @@ export type ActiveTab =
   | 'visit-purpose'
   | 'reports'
   | 'admins'
+  | 'roles'
   | 'settings';
 
 interface SidebarProps {
@@ -91,6 +93,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
             id: 'admins' as ActiveTab,
             label: 'Admins',
             icon: ShieldCheck,
+            badge: null,
+          },
+          {
+            id: 'roles' as ActiveTab,
+            label: 'Roles & Responsibility',
+            icon: KeyRound,
             badge: null,
           },
           {

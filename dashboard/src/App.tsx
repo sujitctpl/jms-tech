@@ -14,6 +14,7 @@ import { PeakHoursView } from './components/peak-hours/PeakHoursView';
 import { VisitPurposeView } from './components/visit-purpose/VisitPurposeView';
 import { ReportsView } from './components/reports/ReportsView';
 import { AdminsView } from './components/admins/AdminsView';
+import { RolesView } from './components/roles/RolesView';
 import { SettingsView } from './components/settings/SettingsView';
 import { TagVisitorModal } from './components/modals/TagVisitorModal';
 import { QuickAddVisitorModal } from './components/modals/QuickAddVisitorModal';
@@ -27,6 +28,7 @@ const VALID_TABS: ActiveTab[] = [
   'visit-purpose',
   'reports',
   'admins',
+  'roles',
   'settings',
 ];
 
@@ -123,6 +125,7 @@ const DashboardContent: React.FC = () => {
             />
             <Route path="/reports" element={<ReportsView />} />
             <Route path="/admins" element={<AdminsView />} />
+            <Route path="/roles" element={<RolesView />} />
             <Route path="/settings" element={<SettingsView />} />
             <Route path="*" element={<Navigate to="/dashboard" replace />} />
           </Routes>

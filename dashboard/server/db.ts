@@ -29,6 +29,17 @@ export async function initDatabase(): Promise<boolean> {
     const client = await pool.connect();
     console.log(`[PostgreSQL] Connected to ${pgDatabaseName} (${isProdEnv ? 'PROD' : 'LOCAL'}) successfully.`);
 
+    // Create roles table
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS roles (
+        id SERIAL PRIMARY KEY,
+        name VARCHAR(120) UNIQUE NOT NULL,
+        permissions JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+
     // Create admins table
     await client.query(`
       CREATE TABLE IF NOT EXISTS admins (
@@ -39,12 +50,14 @@ export async function initDatabase(): Promise<boolean> {
         role VARCHAR(50) DEFAULT 'admin',
         is_active BOOLEAN DEFAULT TRUE,
         permissions JSONB DEFAULT '{}'::jsonb,
+        role_id INTEGER REFERENCES roles(id) ON DELETE SET NULL,
         active_session_id VARCHAR(128),
         created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
       );
     `);
     await client.query(`ALTER TABLE admins ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE;`);
     await client.query(`ALTER TABLE admins ADD COLUMN IF NOT EXISTS permissions JSONB DEFAULT '{}'::jsonb;`);
+    await client.query(`ALTER TABLE admins ADD COLUMN IF NOT EXISTS role_id INTEGER REFERENCES roles(id) ON DELETE SET NULL;`);
     await client.query(`ALTER TABLE admins ADD COLUMN IF NOT EXISTS active_session_id VARCHAR(128);`);
 
     // Create admin audit logs table
