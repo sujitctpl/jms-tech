@@ -85,9 +85,6 @@ export const RolesView: React.FC = () => {
       if (res.ok && data.success) {
         const list: RoleRecord[] = data.roles || [];
         setRoles(list);
-        if (list.length === 0) {
-          setIsFormOpen(true);
-        }
       } else {
         setNotice({ tone: 'error', text: data.error || 'Failed to load roles.' });
       }
@@ -457,15 +454,13 @@ export const RolesView: React.FC = () => {
 
           {/* Form Footer Actions */}
           <div className="flex items-center justify-end gap-2.5 pt-2">
-            {roles.length > 0 && (
-              <button
-                type="button"
-                onClick={handleCancelForm}
-                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
-              >
-                Cancel
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={handleCancelForm}
+              className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
+            >
+              Cancel
+            </button>
             <button
               type="submit"
               disabled={!roleName.trim() || isSaving}

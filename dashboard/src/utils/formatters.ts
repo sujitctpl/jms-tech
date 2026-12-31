@@ -57,8 +57,8 @@ export function mobileNumberError(countryCode: string, localNumber: string): str
   const digits = localNumber.replace(/\D/g, '');
   if (!digits) return null;
   if (countryCode === '+91') {
-    if (digits.length !== 10) {
-      return 'Enter a valid 10-digit mobile number.';
+    if (digits.length < 10 || digits.length > 12) {
+      return 'Enter a valid mobile number (10 to 12 digits).';
     }
     return null;
   }

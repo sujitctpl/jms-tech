@@ -455,15 +455,11 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
                     <select
                       value={countryCode}
                       onChange={(e) => {
-                        const nextCode = e.target.value;
-                        setCountryCode(nextCode);
-                        if (nextCode === '+91' && customerPhone.length > 10) {
-                          setCustomerPhone(customerPhone.slice(0, 10));
-                        }
+                        setCountryCode(e.target.value);
                         if (saveError) setSaveError(null);
                       }}
                       aria-label="Country code"
-                      className="px-2 py-2.5 text-xs bg-transparent border-r border-slate-200 outline-none font-semibold text-slate-700 cursor-pointer shrink-0"
+                      className="px-2.5 py-2.5 text-xs bg-slate-100 border-r border-slate-200 outline-none font-bold text-slate-800 cursor-pointer shrink-0"
                     >
                       {!COUNTRY_CODES.some((c) => c.code === countryCode) && (
                         <option value={countryCode}>{countryCode}</option>
@@ -480,14 +476,13 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
                       pattern="[0-9]*"
                       value={customerPhone}
                       onChange={(e) => {
-                        const maxLen = countryCode === '+91' ? 10 : 12;
-                        setCustomerPhone(e.target.value.replace(/\D/g, '').slice(0, maxLen));
+                        setCustomerPhone(e.target.value.replace(/\D/g, '').slice(0, 12));
                         if (saveError) setSaveError(null);
                       }}
-                      maxLength={countryCode === '+91' ? 10 : 12}
+                      maxLength={12}
                       autoComplete="off"
                       aria-label="Customer phone"
-                      placeholder="Phone number (Optional)"
+                      placeholder={`${countryCode} Phone number (Optional)`}
                       className="w-full min-w-0 px-3 py-2.5 text-xs bg-transparent outline-none font-semibold text-slate-800"
                     />
                   </div>
