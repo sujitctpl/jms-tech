@@ -4,6 +4,7 @@ import {
   Eye,
   EyeOff,
   History,
+  KeyRound,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -94,9 +95,15 @@ export const AdminsView: React.FC = () => {
   const [newAdminPassword, setNewAdminPassword] = useState('');
   const [showNewPassword, setShowNewPassword] = useState(false);
   const [newAdminRoleId, setNewAdminRoleId] = useState<string>('');
-  const [newAdminPermissions, setNewAdminPermissions] = useState<AdminPermissionsMap>({ tag_visitors: true });
   const [isCreatingAdmin, setIsCreatingAdmin] = useState(false);
   const [modalNotice, setModalNotice] = useState<NoticeState>(null);
+
+  // Reset Password modal state
+  const [resetTarget, setResetTarget] = useState<AdminAccount | null>(null);
+  const [resetPasswordValue, setResetPasswordValue] = useState('');
+  const [showResetPassword, setShowResetPassword] = useState(false);
+  const [isResettingPassword, setIsResettingPassword] = useState(false);
+  const [resetModalNotice, setResetModalNotice] = useState<NoticeState>(null);
 
   const loadData = useCallback(async () => {
     if (!isSuperadmin || !user?.token) {
@@ -228,14 +235,17 @@ export const AdminsView: React.FC = () => {
     }
   };
 
-  const openAddModal = () => {
+  const resetAddForm = () => {
     setNewAdminName('');
     setNewAdminEmail('');
     setNewAdminPassword('');
     setShowNewPassword(false);
     setNewAdminRoleId('');
-    setNewAdminPermissions({ tag_visitors: true });
     setModalNotice(null);
+  };
+
+  const openAddModal = () => {
+    resetAddForm();
     setIsAddModalOpen(true);
   };
 
@@ -269,7 +279,7 @@ export const AdminsView: React.FC = () => {
           name: trimmedName,
           email: trimmedEmail,
           password: newAdminPassword,
-          ...(newAdminRoleId ? { role_id: Number(newAdminRoleId) } : { permissions: newAdminPermissions }),
+          ...(newAdminRoleId ? { role_id: Number(newAdminRoleId) } : {}),
         }),
       });
       const data = await res.json();
@@ -284,6 +294,37 @@ export const AdminsView: React.FC = () => {
       setModalNotice({ tone: 'error', text: 'Unable to reach authentication server.' });
     } finally {
       setIsCreatingAdmin(false);
+    }
+  };
+
+  const openResetPasswordModal = (adm: AdminAccount) => {
+    setResetTarget(adm);
+    setResetPasswordValue('');
+    setShowResetPassword(false);
+    setResetModalNotice(null);
+  };
+
+  const handleResetPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetTarget) return;
+    setResetModalNotice(null);
+
+    const passCheck = validatePassword(resetPasswordValue);
+    if (!passCheck.isValid) {
+      setResetModalNotice({ tone: 'error', text: passCheck.errors[0] || 'Password does not meet requirements.' });
+      return;
+    }
+
+    setIsResettingPassword(true);
+    const ok = await handlePatchAdmin(
+      resetTarget.id,
+      { password: resetPasswordValue },
+      `Password reset for ${resetTarget.email}.`
+    );
+    setIsResettingPassword(false);
+    if (ok) {
+      setResetTarget(null);
+      setResetPasswordValue('');
     }
   };
 
@@ -513,45 +554,47 @@ export const AdminsView: React.FC = () => {
                                 <ShieldCheck className="h-3.5 w-3.5" />
                                 Superadmin
                               </span>
+                            ) : adm.role_name ? (
+                              <span className="inline-flex items-center rounded-md bg-slate-100 border border-slate-200 px-2.5 py-0.5 text-xs font-medium text-slate-700">
+                                {adm.role_name}
+                              </span>
                             ) : (
-                              <select
-                                value={adm.role_id ?? ''}
-                                onChange={(e) => {
-                                  const val = e.target.value;
-                                  void handlePatchAdmin(
-                                    adm.id,
-                                    { role_id: val ? Number(val) : null },
-                                    val
-                                      ? `Assigned role to ${adm.email} and activated account.`
-                                      : `Unassigned role for ${adm.email} and deactivated account.`
-                                  );
-                                }}
-                                aria-label={`Role for ${adm.name}`}
-                                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/15"
-                              >
-                                <option value="">No role</option>
-                                {roles.map((r) => (
-                                  <option key={r.id} value={r.id}>
-                                    {r.name}
-                                  </option>
-                                ))}
-                              </select>
+                              <span className="text-xs text-slate-400">No role</span>
                             )}
                           </td>
 
                           {/* Status */}
                           <td className="py-3.5 px-3 whitespace-nowrap">
-                            {active ? (
-                              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-xs font-semibold text-emerald-700">
-                                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                                Active
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={active}
+                              aria-label={`${active ? 'Deactivate' : 'Activate'} ${adm.name}`}
+                              onClick={() =>
+                                void handlePatchAdmin(
+                                  adm.id,
+                                  { is_active: !active },
+                                  active ? `Deactivated ${adm.email}.` : `Activated ${adm.email}.`
+                                )
+                              }
+                              title={active ? 'Click to deactivate' : 'Click to activate'}
+                              className="inline-flex items-center gap-2 cursor-pointer"
+                            >
+                              <span
+                                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                                  active ? 'bg-emerald-500' : 'bg-slate-300'
+                                }`}
+                              >
+                                <span
+                                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                                    active ? 'translate-x-4.5' : 'translate-x-1'
+                                  }`}
+                                />
                               </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1.5 rounded-full bg-red-50 border border-red-200 px-2.5 py-0.5 text-xs font-semibold text-red-700">
-                                <span className="h-1.5 w-1.5 rounded-full bg-red-500" />
-                                Suspended
+                              <span className={`text-xs font-semibold ${active ? 'text-emerald-700' : 'text-red-600'}`}>
+                                {active ? 'Active' : 'Suspended'}
                               </span>
-                            )}
+                            </button>
                           </td>
 
                           {/* Permissions */}
@@ -596,8 +639,18 @@ export const AdminsView: React.FC = () => {
                               <div className="inline-flex items-center justify-end gap-1.5">
                                 <button
                                   type="button"
+                                  onClick={() => openResetPasswordModal(adm)}
+                                  title="Reset password"
+                                  aria-label={`Reset password for ${adm.name}`}
+                                  className="rounded-lg p-1.5 text-slate-400 hover:bg-blue-50 hover:text-blue-600 transition-colors"
+                                >
+                                  <KeyRound className="h-4 w-4" />
+                                </button>
+                                <button
+                                  type="button"
                                   onClick={() => void handleDeleteAdmin(adm)}
                                   title="Delete administrator"
+                                  aria-label={`Delete ${adm.name}`}
                                   className="rounded-lg p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 transition-colors"
                                 >
                                   <Trash2 className="h-4 w-4" />
@@ -679,7 +732,7 @@ export const AdminsView: React.FC = () => {
                   required
                   value={newAdminName}
                   onChange={(e) => setNewAdminName(e.target.value)}
-                  placeholder="e.g. Showroom Manager"
+                  placeholder="e.g. John Doe"
                   className={inputClass}
                 />
               </div>
@@ -711,7 +764,7 @@ export const AdminsView: React.FC = () => {
                     required
                     value={newAdminPassword}
                     onChange={(e) => setNewAdminPassword(e.target.value)}
-                    placeholder="Min 8 chars, upper, lower, number, symbol"
+                    placeholder="Enter your password"
                     className={`${inputClass} pr-10`}
                   />
                   <button
@@ -728,15 +781,16 @@ export const AdminsView: React.FC = () => {
               {roles.length > 0 && (
                 <div>
                   <label htmlFor="modal-admin-role" className="block text-xs font-semibold text-slate-700 mb-1">
-                    Role (optional)
+                    Role
                   </label>
                   <select
                     id="modal-admin-role"
+                    required
                     value={newAdminRoleId}
                     onChange={(e) => setNewAdminRoleId(e.target.value)}
                     className={inputClass}
                   >
-                    <option value="">Custom permissions</option>
+                    <option value="">Select Permission</option>
                     {roles.map((r) => (
                       <option key={r.id} value={r.id}>
                         {r.name}
@@ -746,66 +800,95 @@ export const AdminsView: React.FC = () => {
                 </div>
               )}
 
-              {!newAdminRoleId && (
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">Permissions</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const allSelected = ADMIN_PERMISSION_DEFS.every((p) => Boolean(newAdminPermissions[p.key]));
-                        if (allSelected) {
-                          setNewAdminPermissions({});
-                        } else {
-                          const all: AdminPermissionsMap = {};
-                          ADMIN_PERMISSION_DEFS.forEach((p) => {
-                            all[p.key] = true;
-                          });
-                          setNewAdminPermissions(all);
-                        }
-                      }}
-                      className="text-xs font-medium text-blue-600 hover:text-blue-700"
-                    >
-                      {ADMIN_PERMISSION_DEFS.every((p) => Boolean(newAdminPermissions[p.key]))
-                        ? 'Clear all'
-                        : 'Select all'}
-                    </button>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {ADMIN_PERMISSION_DEFS.map((p) => (
-                      <label
-                        key={p.key}
-                        className="flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs cursor-pointer hover:bg-slate-100"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={Boolean(newAdminPermissions[p.key])}
-                          onChange={(e) =>
-                            setNewAdminPermissions((prev) => ({ ...prev, [p.key]: e.target.checked }))
-                          }
-                          className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-                        />
-                        <div>
-                          <div className="font-medium text-slate-800">{p.label}</div>
-                          <div className="text-[11px] text-slate-500">{p.description}</div>
-                        </div>
-                      </label>
-                    ))}
-                  </div>
-                </div>
-              )}
-
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
-                <button type="button" onClick={() => setIsAddModalOpen(false)} className={btnSecondary}>
-                  Cancel
+                <button type="button" onClick={resetAddForm} className={btnSecondary}>
+                  Reset
                 </button>
                 <button
                   type="submit"
-                  disabled={!newAdminName.trim() || !newAdminEmail.trim() || !newAdminPassword || isCreatingAdmin}
+                  disabled={
+                    !newAdminName.trim() ||
+                    !newAdminEmail.trim() ||
+                    !newAdminPassword ||
+                    (roles.length > 0 && !newAdminRoleId) ||
+                    isCreatingAdmin
+                  }
                   className={btnPrimary}
                 >
                   <UserPlus className="h-4 w-4" />
                   <span>{isCreatingAdmin ? 'Creating...' : 'Create Admin'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Reset Password Modal */}
+      {resetTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
+              <div>
+                <h2 className="font-['Outfit'] text-lg font-semibold text-slate-900">Reset Password</h2>
+                <p className="text-xs text-slate-500">
+                  Set a new password for {resetTarget.name} ({resetTarget.email}).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setResetTarget(null)}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleResetPassword} autoComplete="off" className="p-5 space-y-4">
+              {resetModalNotice && (
+                <Notice notice={resetModalNotice} onDismiss={() => setResetModalNotice(null)} />
+              )}
+
+              <div>
+                <label htmlFor="reset-admin-password" className="block text-xs font-semibold text-slate-700 mb-1">
+                  New Password
+                </label>
+                <div className="relative">
+                  <input
+                    id="reset-admin-password"
+                    type={showResetPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    required
+                    value={resetPasswordValue}
+                    onChange={(e) => setResetPasswordValue(e.target.value)}
+                    placeholder="Enter new password"
+                    className={`${inputClass} pr-10`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowResetPassword((v) => !v)}
+                    aria-label={showResetPassword ? 'Hide password' : 'Show password'}
+                    className="absolute inset-y-0 right-0 flex items-center pr-3 text-slate-400 hover:text-slate-600"
+                  >
+                    {showResetPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Min 8 characters with uppercase, lowercase, number, and symbol.
+                </p>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button type="button" onClick={() => setResetTarget(null)} className={btnSecondary}>
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={!resetPasswordValue || isResettingPassword}
+                  className={btnPrimary}
+                >
+                  <KeyRound className="h-4 w-4" />
+                  <span>{isResettingPassword ? 'Resetting...' : 'Reset Password'}</span>
                 </button>
               </div>
             </form>
