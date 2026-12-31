@@ -794,7 +794,7 @@ export const AdminsView: React.FC = () => {
               </button>
             </div>
 
-            <form onSubmit={handleCreateAdmin} className="p-5 space-y-4 max-h-[80vh] overflow-y-auto">
+            <form onSubmit={handleCreateAdmin} autoComplete="off" className="p-5 space-y-4 max-h-[80vh] overflow-y-auto">
               {modalNotice && <Notice notice={modalNotice} onDismiss={() => setModalNotice(null)} />}
 
               <div>
@@ -835,6 +835,7 @@ export const AdminsView: React.FC = () => {
                   <input
                     id="modal-admin-password"
                     type={showNewPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
                     required
                     value={newAdminPassword}
                     onChange={(e) => setNewAdminPassword(e.target.value)}
@@ -935,7 +936,7 @@ export const AdminsView: React.FC = () => {
               </button>
             </div>
 
-            <form onSubmit={handleResetPasswordSubmit} className="p-5 space-y-4">
+            <form onSubmit={handleResetPasswordSubmit} autoComplete="off" className="p-5 space-y-4">
               {resetNotice && <Notice notice={resetNotice} onDismiss={() => setResetNotice(null)} />}
 
               <div>
@@ -946,6 +947,7 @@ export const AdminsView: React.FC = () => {
                   <input
                     id="reset-admin-password"
                     type={showResetPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
                     required
                     value={resetPasswordValue}
                     onChange={(e) => setResetPasswordValue(e.target.value)}

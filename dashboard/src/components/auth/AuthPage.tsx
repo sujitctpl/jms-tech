@@ -387,12 +387,15 @@ export const AuthPage: React.FC = () => {
                 </button>
               </div>
             ) : forgotStep === 'reset' ? (
-              <form onSubmit={handleConfirmResetPassword} className="my-4 space-y-3">
+              <form onSubmit={handleConfirmResetPassword} autoComplete="off" className="my-4 space-y-3">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">6-Digit Verification Code</label>
+                  <label htmlFor="forgot-reset-code" className="block text-xs font-semibold text-slate-700 mb-1">6-Digit Verification Code</label>
                   <input
+                    id="forgot-reset-code"
+                    name="otp-verification-code"
                     type="text"
                     inputMode="numeric"
+                    autoComplete="one-time-code"
                     maxLength={6}
                     value={resetCode}
                     onChange={(e) => setResetCode(e.target.value)}
@@ -401,9 +404,12 @@ export const AuthPage: React.FC = () => {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">New Password</label>
+                  <label htmlFor="forgot-new-password" className="block text-xs font-semibold text-slate-700 mb-1">New Password</label>
                   <input
+                    id="forgot-new-password"
+                    name="new-password"
                     type="password"
+                    autoComplete="new-password"
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
                     placeholder="Min 8 chars, upper, lower, number, symbol"
@@ -411,9 +417,12 @@ export const AuthPage: React.FC = () => {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Confirm New Password</label>
+                  <label htmlFor="forgot-confirm-password" className="block text-xs font-semibold text-slate-700 mb-1">Confirm New Password</label>
                   <input
+                    id="forgot-confirm-password"
+                    name="confirm-new-password"
                     type="password"
+                    autoComplete="new-password"
                     value={confirmNewPassword}
                     onChange={(e) => setConfirmNewPassword(e.target.value)}
                     placeholder="Re-enter new password"
