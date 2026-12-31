@@ -54,29 +54,34 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
       : null
   );
 
+  const resetFormToActual = React.useCallback(() => {
+    if (!visitor) return;
+    const defaultPurpose = taggingConfig.requireManualPurpose
+      ? ''
+      : (activePurposes[0]?.label || '');
+    setSelectedPurpose(visitor.visitPurpose || defaultPurpose);
+    setSelectedSalesperson(visitor.assignedSalesperson || '');
+    setSelectedOutcome(visitor.visitOutcome ?? (isBookingPurpose(visitor.visitPurpose) ? 'Booked' : null));
+    // Staff notes only. The system notes (tracker tokens, exit-match scores) are read-only here:
+    // editing them broke exit attribution for tagged visitors.
+    setNotes(visitor.staffNotes || '');
+    setCustomerName(visitor.customerName || '');
+    setCustomerPhone(visitor.customerPhone || '');
+    setSaveError(null);
+  }, [visitor, taggingConfig.requireManualPurpose, activePurposes]);
+
   useEffect(() => {
     if (visitor) {
-      const defaultPurpose = taggingConfig.requireManualPurpose
-        ? ''
-        : (activePurposes[0]?.label || '');
-      setSelectedPurpose(visitor.visitPurpose || defaultPurpose);
-      setSelectedSalesperson(visitor.assignedSalesperson || '');
-      setSelectedOutcome(visitor.visitOutcome ?? (isBookingPurpose(visitor.visitPurpose) ? 'Booked' : null));
-      // Staff notes only. The system notes (tracker tokens, exit-match scores) are read-only here:
-      // editing them broke exit attribution for tagged visitors.
-      setNotes(visitor.staffNotes || '');
-      setCustomerName(visitor.customerName || '');
-      setCustomerPhone(visitor.customerPhone || '');
+      resetFormToActual();
       setIsSaved(false);
       setIsSaving(false);
-      setSaveError(null);
       setIsZoomed(false);
       setShowMarkStaff(false);
       setStaffEmployeeId('');
       setIsMarkingStaff(false);
       setStaffError(null);
     }
-  }, [visitor, taggingConfig.requireManualPurpose, activePurposes]);
+  }, [visitor, resetFormToActual]);
 
   if (!visitor) return null;
 
@@ -183,19 +188,28 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
         </div>
       )}
 
-      <div className="bg-white rounded-3xl max-w-2xl w-full max-h-[92vh] flex flex-col overflow-hidden shadow-2xl border border-slate-200/80 relative">
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close"
-          className="absolute top-4 right-4 z-10 p-2 text-slate-400 hover:text-blue-700 rounded-xl hover:bg-blue-50 transition"
-        >
-          <X className="w-5 h-5" />
-        </button>
+      <div className="bg-white rounded-3xl max-w-2xl w-full max-h-[92vh] flex flex-col overflow-hidden shadow-2xl border border-slate-200/80">
+        {/* Sticky Modal Header */}
+        <div className="flex items-center justify-between gap-3 px-5 sm:px-6 py-3.5 border-b border-slate-100 bg-white shrink-0">
+          <div className="flex items-center gap-2 min-w-0 flex-wrap">
+            <h3 className="font-extrabold text-slate-900 text-base font-['Outfit']">Tag Showroom Visitor</h3>
+            <span className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-blue-100 text-blue-800">
+              {visitor.visitorId}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="p-2 -mr-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-xl transition shrink-0"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
 
         <div className="overflow-y-auto flex-1 p-5 sm:p-6">
         {/* Visitor Card Header with Crisp Portrait */}
-        <div className="flex items-start gap-4 mb-4 p-3.5 pr-10 bg-slate-50/80 rounded-2xl border border-slate-200/80">
+        <div className="flex items-start gap-4 mb-4 p-3.5 bg-slate-50/80 rounded-2xl border border-slate-200/80">
           <div 
             onClick={() => visitor.avatarUrl && setIsZoomed(true)}
             title={visitor.avatarUrl ? "Click to zoom photo" : "No photo"}
@@ -225,16 +239,27 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
           </div>
           <div className="flex-1 min-w-0">
             <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex items-center gap-2 flex-wrap">
-                <h3 className="font-extrabold text-slate-900 text-base font-['Outfit']">Tag Showroom Visitor</h3>
-                <span className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-blue-100 text-blue-800">
-                  {visitor.visitorId}
+              <div className="text-xs text-slate-500 flex items-center gap-1.5 flex-wrap">
+                <span>Date: <strong className="text-slate-800 font-semibold">{formatDate(visitor.date)}</strong></span>
+                <span>•</span>
+                <span>Arrived: <strong className="text-slate-800 font-semibold">{visitor.firstSeenTime}</strong></span>
+                <span>•</span>
+                <span>
+                  Departed:{' '}
+                  {departureTime ? (
+                    <strong className="text-slate-800 font-semibold">{departureTime}</strong>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                      In Showroom
+                    </span>
+                  )}
                 </span>
               </div>
               <button
                 type="button"
                 onClick={() => { setShowMarkStaff((v) => !v); setStaffError(null); }}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition ${
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition shrink-0 ${
                   showMarkStaff
                     ? 'border-blue-500 bg-blue-50 text-blue-700'
                     : 'border-slate-200 bg-white text-slate-600 hover:border-blue-400 hover:bg-blue-50 hover:text-blue-700'
@@ -243,25 +268,6 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
                 <BadgeCheck className="w-3.5 h-3.5" />
                 Mark as employee
               </button>
-            </div>
-
-            {/* Arrived, Departed, and Arrival Date line */}
-            <div className="text-xs text-slate-500 mt-1 flex items-center gap-1.5 flex-wrap">
-              <span>Date: <strong className="text-slate-800 font-semibold">{formatDate(visitor.date)}</strong></span>
-              <span>•</span>
-              <span>Arrived: <strong className="text-slate-800 font-semibold">{visitor.firstSeenTime}</strong></span>
-              <span>•</span>
-              <span>
-                Departed:{' '}
-                {departureTime ? (
-                  <strong className="text-slate-800 font-semibold">{departureTime}</strong>
-                ) : (
-                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                    In Showroom
-                  </span>
-                )}
-              </span>
             </div>
 
             {/* Zone and Time Spent in Zone */}
@@ -551,10 +557,11 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
           <div className="flex gap-2.5 px-5 sm:px-6 py-3.5 border-t border-slate-100 bg-white shrink-0">
             <button
               type="button"
-              onClick={onClose}
-              className="flex-1 py-2.5 bg-white hover:bg-blue-50 hover:border-blue-400 hover:text-blue-700 text-slate-700 font-bold rounded-xl text-xs border border-slate-300 transition shadow-2xs active:scale-95"
+              onClick={resetFormToActual}
+              disabled={!hasChanges || isSaving}
+              className="flex-1 py-2.5 bg-white enabled:hover:bg-blue-50 enabled:hover:border-blue-400 enabled:hover:text-blue-700 disabled:opacity-45 disabled:cursor-not-allowed text-slate-700 font-bold rounded-xl text-xs border border-slate-300 transition shadow-2xs enabled:active:scale-95"
             >
-              Cancel
+              Reset form
             </button>
             <button
               type="submit"
