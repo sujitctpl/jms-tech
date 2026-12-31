@@ -221,7 +221,6 @@ export const AdminsView: React.FC = () => {
         setNotice({ tone: 'error', text: data.error || 'Failed to remove administrator.' });
         return;
       }
-      if (expandedAdminId === adm.id) setExpandedAdminId(null);
       setNotice({ tone: 'success', text: `Removed administrator ${adm.email}.` });
       void loadData();
     } catch {
