@@ -115,10 +115,10 @@ const getExitVerdict = (v: { exitTime: string | null; exitAvatarUrl?: string; no
     reason: '' };
 };
 
-const EXIT_LEVEL_STYLE: Record<ExitLevel, { text: string; border: string; badge: string; icon: string }> = {
-  confirmed: { text: 'text-emerald-400', border: 'border-emerald-500/40', badge: 'bg-emerald-950/90 border-emerald-400/50 text-emerald-300', icon: '✅' },
-  likely: { text: 'text-yellow-300', border: 'border-yellow-500/40', badge: 'bg-yellow-950/90 border-yellow-400/50 text-yellow-200', icon: '🟡' },
-  guess: { text: 'text-orange-400', border: 'border-orange-500/50', badge: 'bg-orange-950/90 border-orange-400/50 text-orange-200', icon: '🟠' },
+const EXIT_LEVEL_STYLE: Record<ExitLevel, { text: string; border: string; bg: string; badge: string; icon: string }> = {
+  confirmed: { text: 'text-emerald-700', border: 'border-emerald-200', bg: 'bg-emerald-50/70', badge: 'bg-emerald-50 border-emerald-200 text-emerald-700', icon: '✅' },
+  likely: { text: 'text-amber-700', border: 'border-amber-200', bg: 'bg-amber-50/70', badge: 'bg-amber-50 border-amber-200 text-amber-700', icon: '🟡' },
+  guess: { text: 'text-orange-700', border: 'border-orange-200', bg: 'bg-orange-50/70', badge: 'bg-orange-50 border-orange-200 text-orange-700', icon: '🟠' },
 };
 
 export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpenQuickAdd }) => {
@@ -1172,20 +1172,20 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
             onClick={(e) => {
               if (e.target === e.currentTarget) setInspectedVisitor(null);
             }}
-            className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-950/80 backdrop-blur-sm animate-fadeIn overflow-y-auto"
+            className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-900/60 backdrop-blur-sm animate-fadeIn overflow-y-auto"
           >
-            <div className="bg-slate-900 text-white rounded-3xl max-w-lg w-full max-h-[92vh] flex flex-col border border-slate-700 shadow-2xl overflow-hidden relative animate-scaleUp my-auto">
+            <div className="bg-white text-slate-800 rounded-3xl max-w-lg w-full max-h-[92vh] flex flex-col border border-slate-200/80 shadow-2xl overflow-hidden relative animate-scaleUp my-auto">
               {/* Header */}
-              <div className="p-3.5 sm:p-4 border-b border-slate-800 flex items-center justify-between bg-slate-950 shrink-0 sticky top-0 z-20">
+              <div className="p-3.5 sm:p-4 border-b border-slate-100 flex items-center justify-between bg-white shrink-0 sticky top-0 z-20">
                 <div className="flex items-center gap-2.5">
-                  <div className={`p-2 rounded-xl border ${inspectedPhotoType === 'exit' ? 'bg-blue-500/20 text-blue-400 border-blue-400/30' : 'bg-emerald-500/20 text-emerald-400 border-emerald-400/30'}`}>
+                  <div className={`p-2 rounded-xl border ${inspectedPhotoType === 'exit' ? 'bg-blue-50 text-blue-600 border-blue-200' : 'bg-emerald-50 text-emerald-600 border-emerald-200'}`}>
                     {inspectedPhotoType === 'exit' ? <LogOut className="w-5 h-5" /> : <Camera className="w-5 h-5" />}
                   </div>
                   <div>
-                    <h3 className="font-extrabold text-sm sm:text-base font-['Outfit'] text-white flex items-center gap-2">
+                    <h3 className="font-extrabold text-sm sm:text-base font-['Outfit'] text-slate-900 flex items-center gap-2">
                       {inspectedVisitor.visitorId}, {inspectedPhotoType === 'exit' ? 'exit photo' : 'entry photo'}
                     </h3>
-                    <p className="text-xs text-slate-400 tabular-nums">
+                    <p className="text-xs text-slate-500 tabular-nums">
                       {inspectedVisitor.date}, {inspectedPhotoType === 'exit' ? `left ${inspectedVisitor.exitTime || ''}` : `arrived ${inspectedVisitor.firstSeenTime}`}
                     </p>
                   </div>
@@ -1193,7 +1193,7 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                 <button
                   type="button"
                   onClick={() => setInspectedVisitor(null)}
-                  className="p-2 text-slate-300 hover:text-white rounded-xl bg-slate-800/80 hover:bg-slate-700 border border-slate-700 transition flex items-center gap-1 text-xs font-bold"
+                  className="p-2 text-slate-500 hover:text-slate-800 rounded-xl bg-slate-100 hover:bg-slate-200/80 border border-slate-200 transition flex items-center gap-1 text-xs font-bold"
                   title="Close (Esc)"
                 >
                   <X className="w-4 h-4" />
@@ -1203,15 +1203,15 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
 
               {/* Photo Selector Tabs if Exit Image is Available */}
               {inspectedVisitor.exitAvatarUrl && (
-                <div className="px-4 sm:px-5 pt-3 pb-0 bg-slate-900 shrink-0">
-                  <div className="flex items-center gap-2 p-1 bg-slate-950 rounded-xl border border-slate-800">
+                <div className="px-4 sm:px-5 pt-3 pb-0 bg-white shrink-0">
+                  <div className="flex items-center gap-2 p-1 bg-slate-100 rounded-xl border border-slate-200/80">
                     <button
                       type="button"
                       onClick={() => setInspectedPhotoType('entry')}
                       className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 ${
                         inspectedPhotoType === 'entry'
                           ? 'bg-emerald-600 text-white shadow-sm'
-                          : 'text-slate-400 hover:text-white'
+                          : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
                       }`}
                     >
                       <Camera className="w-3.5 h-3.5" />
@@ -1223,7 +1223,7 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                       className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 ${
                         inspectedPhotoType === 'exit'
                           ? 'bg-blue-600 text-white shadow-sm'
-                          : 'text-slate-400 hover:text-white'
+                          : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
                       }`}
                     >
                       <LogOut className="w-3.5 h-3.5" />
@@ -1236,7 +1236,7 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
               {/* Modal Body */}
               <div className="p-4 sm:p-5 space-y-3.5 overflow-y-auto flex-1 min-h-0">
                 {/* Clear CCTV Snapshot Frame (Full Body Portrait) */}
-                <div className="relative rounded-2xl overflow-hidden border border-slate-800 bg-slate-950 flex items-center justify-center h-64 sm:h-72 max-h-[36vh] group shadow-inner">
+                <div className="relative rounded-2xl overflow-hidden border border-slate-200 bg-slate-100 flex items-center justify-center h-64 sm:h-72 max-h-[36vh] group shadow-inner">
                   {currentPhotoUrl ? (
                     <img
                       src={currentPhotoUrl}
@@ -1244,8 +1244,8 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                       className="w-full h-full object-contain contrast-[1.05] brightness-95"
                     />
                   ) : (
-                    <div className="w-full h-full flex flex-col items-center justify-center bg-slate-900 text-slate-400">
-                      <User className="w-16 h-16 text-slate-500 mb-2" />
+                    <div className="w-full h-full flex flex-col items-center justify-center bg-slate-50 text-slate-500">
+                      <User className="w-16 h-16 text-slate-400 mb-2" />
                       <span className="text-xs font-semibold">
                         {inspectedPhotoType === 'exit' ? 'No exit photo captured' : 'No entry photo captured'}
                       </span>
@@ -1254,12 +1254,12 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
 
                   {/* AI Match % Badge Overlay */}
                   <div className="absolute top-3 right-3 z-10 pointer-events-none">
-                    <div className={`px-2 py-0.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 shadow-lg backdrop-blur-md border ${
+                    <div className={`px-2 py-0.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 shadow-sm backdrop-blur-md border ${
                       inspectedPhotoType === 'exit'
-                        ? 'bg-blue-600/90 border-blue-400/60 text-white'
-                        : 'bg-emerald-950/90 border-emerald-400/50 text-emerald-300'
+                        ? 'bg-blue-600/95 border-blue-500 text-white'
+                        : 'bg-white/95 border-emerald-200 text-emerald-700'
                     }`}>
-                      <span className={`w-1.5 h-1.5 rounded-full ${inspectedPhotoType === 'exit' ? 'bg-current' : 'bg-emerald-400'}`} />
+                      <span className={`w-1.5 h-1.5 rounded-full ${inspectedPhotoType === 'exit' ? 'bg-current' : 'bg-emerald-500'}`} />
                       {inspectedPhotoType === 'exit'
                         ? (exitVerdict ? `Exit: ${exitVerdict.label}` : 'Exit')
                         : (entryMatchPct != null ? `Returning, ${entryMatchPct}% match` : 'New visitor')}
@@ -1270,12 +1270,12 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
 
                 {/* Entry-exit verdict: how sure we are the exit photo is this visitor, plus staff Yes/No */}
                 {exitVerdict ? (
-                  <div className={`p-3 rounded-xl border bg-slate-800/90 shadow-sm space-y-2.5 ${EXIT_LEVEL_STYLE[exitVerdict.level].border}`}>
+                  <div className={`p-3 rounded-xl border shadow-2xs space-y-2.5 ${EXIT_LEVEL_STYLE[exitVerdict.level].bg} ${EXIT_LEVEL_STYLE[exitVerdict.level].border}`}>
                     <div className="flex items-start justify-between gap-3">
                       <div className="space-y-0.5">
-                        <span className="text-slate-400 text-[11px] font-medium block">Is the exit photo this visitor?</span>
+                        <span className="text-slate-500 text-[11px] font-medium block">Is the exit photo this visitor?</span>
                         {exitVerdict.reason && (
-                          <p className="text-[11px] text-slate-300 font-medium">{exitVerdict.reason}</p>
+                          <p className="text-[11px] text-slate-700 font-medium">{exitVerdict.reason}</p>
                         )}
                       </div>
                       <span
@@ -1286,8 +1286,8 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                       </span>
                     </div>
                     {exitVerdict.level === 'likely' ? (
-                      <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-700/60">
-                        <span className="text-[11px] font-bold text-slate-200">Compare the two photos. Same person?</span>
+                      <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/80">
+                        <span className="text-[11px] font-bold text-slate-800">Compare the two photos. Same person?</span>
                         <div className="flex gap-1.5 shrink-0">
                           <button
                             type="button"
@@ -1298,7 +1298,7 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                               setExitActionBusy(false);
                             }}
                             title="Yes, same person. Marks this exit as confirmed."
-                            className="px-3 py-1 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 flex items-center gap-1"
+                            className="px-3 py-1 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50 flex items-center gap-1"
                           >
                             <CheckCircle className="w-3.5 h-3.5" /> Yes
                           </button>
@@ -1313,7 +1313,7 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                               setInspectedVisitor(null);
                             }}
                             title="No, a different person. Removes this exit and marks the visitor as still inside."
-                            className="px-3 py-1 rounded-lg text-xs font-bold bg-slate-700 hover:bg-amber-600 text-white disabled:opacity-50 flex items-center gap-1"
+                            className="px-3 py-1 rounded-lg text-xs font-bold bg-white hover:bg-amber-50 text-slate-700 border border-slate-300 hover:border-amber-400 hover:text-amber-700 disabled:opacity-50 flex items-center gap-1"
                           >
                             <X className="w-3.5 h-3.5" /> No
                           </button>
@@ -1331,7 +1331,7 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                             setExitActionBusy(false);
                             setInspectedVisitor(null);
                           }}
-                          className="text-[10px] font-semibold text-slate-400 hover:text-amber-400 underline disabled:opacity-50"
+                          className="text-[10px] font-semibold text-slate-500 hover:text-amber-700 underline disabled:opacity-50"
                         >
                           Wrong person? Undo this exit
                         </button>
@@ -1339,23 +1339,23 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                     )}
                   </div>
                 ) : (
-                  <div className="p-3 rounded-xl border flex items-center justify-between bg-slate-800/60 border-slate-700/60">
+                  <div className="p-3 rounded-xl border flex items-center justify-between bg-slate-50 border-slate-200/80">
                     <div className="space-y-0.5">
-                      <span className="text-slate-400 text-[11px] font-medium flex items-center gap-1.5">
-                        <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+                      <span className="text-slate-500 text-[11px] font-medium flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-blue-600" />
                         Entry recognition
                       </span>
-                      <p className="text-[11px] text-slate-300 font-medium">
+                      <p className="text-[11px] text-slate-700 font-medium">
                         {entryMatchPct != null
                           ? 'Matched to an earlier visit by face and clothing.'
                           : 'First visit: no earlier visit to compare with.'}
                       </p>
                     </div>
                     <div className="text-right">
-                      <span className="font-extrabold text-lg sm:text-xl tabular-nums text-cyan-400">
+                      <span className="font-extrabold text-lg sm:text-xl tabular-nums text-blue-600">
                         {entryMatchPct != null ? `${entryMatchPct}%` : 'NEW'}
                       </span>
-                      <span className="text-[11px] text-slate-400 block">
+                      <span className="text-[11px] text-slate-500 block">
                         {entryMatchPct != null ? 'match' : 'visitor'}
                       </span>
                     </div>
@@ -1364,24 +1364,24 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
 
                 {/* Telemetry Grid */}
                 <div className="grid grid-cols-2 gap-2.5 text-xs">
-                  <div className="p-3 bg-slate-800/60 rounded-xl border border-slate-700/60">
-                    <span className="text-slate-400 text-[11px] font-medium block">Arrived</span>
-                    <p className="font-extrabold text-white tabular-nums mt-0.5">{inspectedVisitor.date}, {inspectedVisitor.firstSeenTime}</p>
+                  <div className="p-3 bg-slate-50 rounded-xl border border-slate-200/80">
+                    <span className="text-slate-500 text-[11px] font-medium block">Arrived</span>
+                    <p className="font-extrabold text-slate-900 tabular-nums mt-0.5">{inspectedVisitor.date}, {inspectedVisitor.firstSeenTime}</p>
                   </div>
-                  <div className="p-3 bg-slate-800/60 rounded-xl border border-slate-700/60">
-                    <span className="text-slate-400 text-[11px] font-medium block">Left</span>
-                    <p className="font-extrabold text-white tabular-nums mt-0.5">
+                  <div className="p-3 bg-slate-50 rounded-xl border border-slate-200/80">
+                    <span className="text-slate-500 text-[11px] font-medium block">Left</span>
+                    <p className="font-extrabold text-slate-900 tabular-nums mt-0.5">
                       {inspectedVisitor.exitTime ? inspectedVisitor.exitTime : `Still inside (${inspectedVisitor.durationMinutes} min)`}
                     </p>
                   </div>
-                  <div className="p-3 bg-slate-800/60 rounded-xl border border-slate-700/60">
-                    <span className="text-slate-400 text-[11px] font-medium block">Purpose and staff</span>
-                    <p className="font-extrabold text-cyan-400 mt-0.5">{inspectedVisitor.visitPurpose || 'Untagged'}</p>
-                    <p className="text-[11px] text-slate-300 mt-0.5 font-medium">{inspectedVisitor.assignedSalesperson || 'No staff assigned'}</p>
+                  <div className="p-3 bg-slate-50 rounded-xl border border-slate-200/80">
+                    <span className="text-slate-500 text-[11px] font-medium block">Purpose and staff</span>
+                    <p className="font-extrabold text-blue-700 mt-0.5">{inspectedVisitor.visitPurpose || 'Untagged'}</p>
+                    <p className="text-[11px] text-slate-600 mt-0.5 font-medium">{inspectedVisitor.assignedSalesperson || 'No staff assigned'}</p>
                   </div>
-                  <div className="p-3 bg-slate-800/60 rounded-xl border border-slate-700/60">
-                    <span className="text-slate-400 text-[11px] font-medium block">Time in each zone</span>
-                    <p className="font-extrabold text-amber-400 mt-0.5">
+                  <div className="p-3 bg-slate-50 rounded-xl border border-slate-200/80">
+                    <span className="text-slate-500 text-[11px] font-medium block">Time in each zone</span>
+                    <p className="font-extrabold text-amber-700 mt-0.5">
                       {inspectedVisitor.zoneDwell && Object.keys(inspectedVisitor.zoneDwell).length > 0
                         ? Object.entries(inspectedVisitor.zoneDwell).map(([z, t]) => `${z} (${t})`).join(', ')
                         : `${inspectedVisitor.zoneEntered || 'Main Showroom'} (${inspectedVisitor.durationMinutes}m)`}
@@ -1390,23 +1390,23 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                 </div>
 
                 {inspectedVisitor.visitLog && inspectedVisitor.visitLog.length > 0 && (
-                  <div className="p-3 bg-slate-800/60 rounded-xl border border-slate-700/60 text-xs">
+                  <div className="p-3 bg-slate-50 rounded-xl border border-slate-200/80 text-xs">
                     <div className="flex items-center justify-between mb-2">
-                      <span className="text-slate-400 text-[11px] font-medium">
+                      <span className="text-slate-500 text-[11px] font-medium">
                         Entry / Exit Log ({inspectedVisitor.visitLog.length} {inspectedVisitor.visitLog.length === 1 ? 'visit' : 'visits'})
                       </span>
-                      <div className="flex rounded-lg border border-slate-700 overflow-hidden text-[10px] font-bold">
+                      <div className="flex rounded-lg border border-slate-200 overflow-hidden text-[10px] font-bold">
                         <button
                           type="button"
                           onClick={() => setLogShowImages(false)}
-                          className={`px-2 py-0.5 transition ${!logShowImages ? 'bg-blue-600 text-white' : 'bg-slate-900 text-slate-400 hover:text-white'}`}
+                          className={`px-2 py-0.5 transition ${!logShowImages ? 'bg-blue-600 text-white' : 'bg-white text-slate-600 hover:text-slate-900'}`}
                         >
                           Times
                         </button>
                         <button
                           type="button"
                           onClick={() => setLogShowImages(true)}
-                          className={`px-2 py-0.5 transition ${logShowImages ? 'bg-blue-600 text-white' : 'bg-slate-900 text-slate-400 hover:text-white'}`}
+                          className={`px-2 py-0.5 transition ${logShowImages ? 'bg-blue-600 text-white' : 'bg-white text-slate-600 hover:text-slate-900'}`}
                         >
                           Images
                         </button>
@@ -1416,13 +1416,13 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                       {inspectedVisitor.visitLog.map((seg, i) => (
                         <div key={i} className="flex items-start gap-6">
                           {([
-                            { kind: 'Entry', icon: '↙', color: 'text-emerald-400', time: seg.entryTime, img: seg.entryImage },
-                            { kind: 'Exit', icon: '↗', color: 'text-blue-400', time: seg.exitTime, img: seg.exitImage },
+                            { kind: 'Entry', icon: '↙', color: 'text-emerald-600', time: seg.entryTime, img: seg.entryImage },
+                            { kind: 'Exit', icon: '↗', color: 'text-blue-600', time: seg.exitTime, img: seg.exitImage },
                           ] as const).map(({ kind, icon, color, time, img }) => (
                             <div key={kind} className="flex flex-col gap-1">
-                              <span className="flex items-center gap-1.5 text-white">
+                              <span className="flex items-center gap-1.5 text-slate-800">
                                 <span className={`${color} font-bold`} title={kind}>{icon}</span>
-                                {time || <span className="text-emerald-400">Inside</span>}
+                                {time || <span className="text-emerald-600">Inside</span>}
                               </span>
                               {logShowImages && (
                                 img ? (
@@ -1430,11 +1430,11 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                                     <img
                                       src={img}
                                       alt={`${kind} ${time}`}
-                                      className="w-20 h-24 object-cover rounded-lg border border-slate-700 hover:border-blue-500 transition"
+                                      className="w-20 h-24 object-cover rounded-lg border border-slate-200 hover:border-blue-500 transition"
                                     />
                                   </a>
                                 ) : (
-                                  <div className="w-20 h-24 rounded-lg border border-dashed border-slate-700 flex items-center justify-center text-[9px] text-slate-500 text-center font-sans">
+                                  <div className="w-20 h-24 rounded-lg border border-dashed border-slate-300 bg-white flex items-center justify-center text-[9px] text-slate-400 text-center font-sans">
                                     {kind === 'Exit' && !time ? 'Still inside' : 'No photo'}
                                   </div>
                                 )
@@ -1448,33 +1448,33 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                 )}
 
                 {(inspectedVisitor.customerName || inspectedVisitor.customerPhone) && (
-                  <div className="p-3 bg-slate-800/40 rounded-xl border border-slate-700/50 text-xs text-slate-200">
-                    <span className="text-[11px] text-slate-400 font-medium block mb-1">Customer</span>
+                  <div className="p-3 bg-slate-50 rounded-xl border border-slate-200/80 text-xs text-slate-800">
+                    <span className="text-[11px] text-slate-500 font-medium block mb-1">Customer</span>
                     {[inspectedVisitor.customerName, inspectedVisitor.customerPhone].filter(Boolean).join(' · ')}
                   </div>
                 )}
 
                 {inspectedVisitor.staffNotes && (
-                  <div className="p-3 bg-slate-800/40 rounded-xl border border-slate-700/50 text-xs text-slate-200">
-                    <span className="text-[11px] text-slate-400 font-medium block mb-1">Staff notes</span>
+                  <div className="p-3 bg-slate-50 rounded-xl border border-slate-200/80 text-xs text-slate-800">
+                    <span className="text-[11px] text-slate-500 font-medium block mb-1">Staff notes</span>
                     {inspectedVisitor.staffNotes}
                   </div>
                 )}
 
                 {inspectedVisitor.notes && (
-                  <div className="p-3 bg-slate-800/40 rounded-xl border border-slate-700/50 text-xs text-slate-300">
-                    <span className="text-[11px] text-slate-400 font-medium block mb-1">System notes</span>
+                  <div className="p-3 bg-slate-50 rounded-xl border border-slate-200/80 text-xs text-slate-700">
+                    <span className="text-[11px] text-slate-500 font-medium block mb-1">System notes</span>
                     {inspectedVisitor.notes}
                   </div>
                 )}
               </div>
 
               {/* Footer */}
-              <div className="p-3.5 sm:p-4 bg-slate-950 border-t border-slate-800 flex items-center justify-end gap-2.5 shrink-0 sticky bottom-0 z-20">
+              <div className="p-3.5 sm:p-4 bg-white border-t border-slate-100 flex items-center justify-end gap-2.5 shrink-0 sticky bottom-0 z-20">
                 <button
                   type="button"
                   onClick={() => setInspectedVisitor(null)}
-                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-white font-semibold rounded-xl text-xs transition border border-slate-700 shadow-sm"
+                  className="px-4 py-2 bg-white hover:bg-slate-50 text-slate-700 font-semibold rounded-xl text-xs transition border border-slate-300 shadow-2xs"
                 >
                   Close
                 </button>
@@ -1485,7 +1485,7 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                     setInspectedVisitor(null);
                     onTagVisitor(target);
                   }}
-                  className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold transition"
+                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition shadow-sm"
                 >
                   Edit purpose and staff
                 </button>

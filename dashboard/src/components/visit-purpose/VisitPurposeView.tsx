@@ -16,6 +16,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Check,
+  Pencil,
 } from 'lucide-react';
 
 interface VisitPurposeViewProps {
@@ -698,9 +699,11 @@ const PurposeRow = memo<PurposeRowProps>(({
         <button
           type="button"
           onClick={() => onOpenDetails(vis)}
-          className="px-2.5 py-1 rounded-md text-sm font-medium text-slate-700 border border-slate-300 bg-white hover:bg-blue-50 hover:border-blue-400 hover:text-blue-700 transition focus-visible:outline-2 focus-visible:outline-blue-600"
+          title={tagged ? 'Edit visit' : 'Tag visit'}
+          aria-label={tagged ? `Edit ${vis.visitorId}` : `Tag ${vis.visitorId}`}
+          className="p-1.5 rounded-md text-slate-600 border border-slate-200 bg-white hover:bg-blue-50 hover:border-blue-400 hover:text-blue-700 transition focus-visible:outline-2 focus-visible:outline-blue-600"
         >
-          {tagged ? 'Edit' : 'Details'}
+          <Pencil className="w-3.5 h-3.5" />
         </button>
       </td>
     </tr>
