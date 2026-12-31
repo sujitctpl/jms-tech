@@ -348,6 +348,18 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
     );
   }, []);
 
+  const handleOpenMerge = useCallback((vis: VisitorRecord) => {
+    setMergeSource(vis);
+    setMergeTargetId('');
+    setMergeError(null);
+  }, []);
+
+  const handleOpenMarkEmployee = useCallback((vis: VisitorRecord) => {
+    setStaffSource(vis);
+    setStaffEmployeeId('');
+    setStaffError(null);
+  }, []);
+
   // Ref keeps the row callback stable so memoized rows don't re-render when the context changes.
   const deleteVisitorRef = useRef(deleteVisitor);
   useEffect(() => { deleteVisitorRef.current = deleteVisitor; }, [deleteVisitor]);
@@ -1117,8 +1129,11 @@ export const VisitorsView: React.FC<VisitorsViewProps> = ({ onTagVisitor, onOpen
                     vis={vis}
                     assignedRep={vis.assignedSalesperson ? employeeByName.get(vis.assignedSalesperson) : undefined}
                     purposeColor={vis.visitPurpose ? (purposeColorMap[vis.visitPurpose] || '#94a3b8') : '#94a3b8'}
+                    canTag={canTag}
                     onInspectPhoto={handleInspectPhoto}
                     onTagVisitor={onTagVisitor}
+                    onMergeVisitor={handleOpenMerge}
+                    onMarkAsEmployee={handleOpenMarkEmployee}
                     onDeleteVisitor={handleDeleteVisitor}
                     onOpenRowMenu={handleOpenRowMenu}
                     showDate={dateFilter !== 'today' && dateFilter !== 'yesterday'}
@@ -1503,8 +1518,11 @@ interface VisitorRowProps {
   assignedRep?: Employee;
   purposeColor: string;
   showDate: boolean;
+  canTag: boolean;
   onInspectPhoto: (vis: VisitorRecord, type: 'entry' | 'exit') => void;
   onTagVisitor: (vis: VisitorRecord) => void;
+  onMergeVisitor: (vis: VisitorRecord) => void;
+  onMarkAsEmployee: (vis: VisitorRecord) => void;
   onDeleteVisitor: (vis: VisitorRecord) => void;
   onOpenRowMenu: (vis: VisitorRecord, rect: DOMRect) => void;
 }
@@ -1515,7 +1533,7 @@ const formatMinutes = (m: number) => {
   return `${Math.floor(m / 60)} h ${m % 60} min`;
 };
 
-const VisitorRow = memo<VisitorRowProps>(({ vis, assignedRep, purposeColor, showDate, onInspectPhoto, onTagVisitor, onDeleteVisitor, onOpenRowMenu }) => {
+const VisitorRow = memo<VisitorRowProps>(({ vis, assignedRep, purposeColor, showDate, canTag, onInspectPhoto, onTagVisitor, onMergeVisitor, onMarkAsEmployee, onDeleteVisitor, onOpenRowMenu }) => {
   const exitVerdict = getExitVerdict(vis);
   // Staff should look at flagged exits and at every best guess (picked by elimination).
   const showReviewDot = needsExitReview(vis) || exitVerdict?.level === 'guess';
@@ -1682,6 +1700,28 @@ const VisitorRow = memo<VisitorRowProps>(({ vis, assignedRep, purposeColor, show
           >
             <Pencil className="w-3.5 h-3.5" />
           </button>
+          {canTag && (
+            <>
+              <button
+                type="button"
+                onClick={() => onMergeVisitor(vis)}
+                title="Merge with another visitor"
+                aria-label={`Merge ${vis.visitorId} with another visitor`}
+                className="p-1.5 rounded-md text-slate-600 border border-slate-200 bg-white hover:bg-blue-50 hover:border-blue-400 hover:text-blue-700 transition focus-visible:outline-2 focus-visible:outline-blue-600"
+              >
+                <Merge className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onMarkAsEmployee(vis)}
+                title="Mark as employee"
+                aria-label={`Mark ${vis.visitorId} as employee`}
+                className="p-1.5 rounded-md text-slate-600 border border-slate-200 bg-white hover:bg-blue-50 hover:border-blue-400 hover:text-blue-700 transition focus-visible:outline-2 focus-visible:outline-blue-600"
+              >
+                <BadgeCheck className="w-3.5 h-3.5" />
+              </button>
+            </>
+          )}
           <button
             type="button"
             onClick={() => onDeleteVisitor(vis)}

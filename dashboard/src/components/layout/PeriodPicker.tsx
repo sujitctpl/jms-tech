@@ -8,11 +8,12 @@ const TABS: { value: DateFilterOption; label: string }[] = [
   { value: 'today', label: 'Today' },
   { value: 'yesterday', label: 'Yesterday' },
   { value: 'last7', label: '7 days' },
+  { value: 'last30', label: '30 days' },
 ];
 
 const istToday = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
 
-const VALID_FILTERS: DateFilterOption[] = ['today', 'yesterday', 'last7', 'custom'];
+const VALID_FILTERS: DateFilterOption[] = ['today', 'yesterday', 'last7', 'last30', 'custom'];
 
 export function usePeriodFilter() {
   const { ensureVisitorHistoryFrom } = useShowroom();

@@ -41,24 +41,6 @@ const istTodayStr = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kol
 const istDateStr = (offsetDays: number) =>
   new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(daysAgo(-offsetDays));
 
-/** "09:30" (24h) -> "9:30 AM" */
-const to12h = (hhmm: string | null | undefined) => {
-  if (!hhmm) return '';
-  const [hRaw, m = '00'] = hhmm.split(':');
-  const h = Number(hRaw);
-  if (Number.isNaN(h)) return hhmm;
-  const suffix = h >= 12 ? 'PM' : 'AM';
-  const h12 = h % 12 === 0 ? 12 : h % 12;
-  return `${h12}:${m.padStart(2, '0')} ${suffix}`;
-};
-
-const minutesBetween = (open: string, close: string) => {
-  const [oh, om] = open.split(':').map(Number);
-  const [ch, cm] = close.split(':').map(Number);
-  const diff = ch * 60 + (cm || 0) - (oh * 60 + (om || 0));
-  return diff > 0 ? diff : 0;
-};
-
 const formatMinutes = (m: number) => {
   const r = Math.round(m || 0);
   if (r <= 0) return '0 min';
@@ -135,7 +117,6 @@ const Avatar: React.FC<{ src?: string | null; name: string; size?: string }> = (
 export const OverviewView: React.FC<OverviewViewProps> = ({ onNavigateTab, onTagVisitor }) => {
   const {
     getMetricsForPeriod,
-    storeHours,
     visitors,
     attendance,
     fetchAttendanceForRange,
@@ -295,7 +276,6 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ onNavigateTab, onTag
   );
   const maxPurpose = purposes[0]?.count || 1;
 
-  const openMinutes = minutesBetween(storeHours.openingTime, storeHours.closingTime);
   const delta = metrics.comparisonYesterdayPct;
   const shownHour = activeHour ?? (chart.peakIndex >= 0 ? chart.peakIndex : null);
   const shownSlot = shownHour != null ? chart.data[shownHour] : null;
@@ -719,13 +699,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ onNavigateTab, onTag
         </Panel>
       </div>
 
-      {/* Departments + store hours */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <Panel
-          className="lg:col-span-2"
-          title="Departments"
-          subtitle="Visitors who went into each area, and who is there right now"
-        >
+      {/* Departments */}
+      <Panel
+        title="Departments"
+        subtitle="Visitors who went into each area, and who is there right now"
+      >
           {sectionKeys.length > 0 ? (
             <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2">
               {sectionKeys.map((key) => {
@@ -762,35 +740,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ onNavigateTab, onTag
               </ul>
             </div>
           )}
-        </Panel>
-
-        <Panel
-          title="Opening hours"
-          action={{ label: 'Edit', onClick: () => onNavigateTab('settings') }}
-        >
-          <dl className="grid grid-cols-2 gap-x-1 gap-y-1 text-sm [&>div]:rounded-md [&>div]:px-2 [&>div]:py-1.5 [&>div]:transition-colors [&>div]:duration-200 [&>div:hover]:bg-blue-50">
-            <div>
-              <dt className="text-xs text-slate-500">Opens</dt>
-              <dd className="font-semibold text-slate-900 tabular-nums">{to12h(storeHours.openingTime)}</dd>
-            </div>
-            <div>
-              <dt className="text-xs text-slate-500">Closes</dt>
-              <dd className="font-semibold text-slate-900 tabular-nums">{to12h(storeHours.closingTime)}</dd>
-            </div>
-            <div>
-              <dt className="text-xs text-slate-500">First visitor today</dt>
-              <dd className="font-semibold text-slate-900 tabular-nums">{storeHours.actualFirstEntryToday || <span className="text-slate-400 font-normal">None yet</span>}</dd>
-            </div>
-            <div>
-              <dt className="text-xs text-slate-500">Last exit today</dt>
-              <dd className="font-semibold text-slate-900 tabular-nums">{storeHours.actualLastExitToday || <span className="text-slate-400 font-normal">None yet</span>}</dd>
-            </div>
-          </dl>
-          <p className="mt-3 pt-3 border-t border-slate-100 text-xs text-slate-500">
-            Open {formatMinutes(openMinutes)} a day, {storeHours.timezone || 'IST'}.
-          </p>
-        </Panel>
-      </div>
+      </Panel>
 
       {/* Recent Visitors */}
       <Panel

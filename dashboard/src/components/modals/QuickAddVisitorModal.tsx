@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useShowroom } from '../../context/ShowroomContext';
 import { VisitPurpose } from '../../types';
-import { customerPhoneError } from '../../utils/formatters';
+import { COUNTRY_CODES, DEFAULT_COUNTRY_CODE, formatPhoneNumber, mobileNumberError } from '../../utils/formatters';
 import { X, UserPlus, CheckCircle2 } from 'lucide-react';
 
 interface QuickAddVisitorModalProps {
@@ -16,6 +16,7 @@ export const QuickAddVisitorModal: React.FC<QuickAddVisitorModalProps> = ({ isOp
   const [salesperson, setSalesperson] = useState<string>('');
   const [notes, setNotes] = useState<string>('');
   const [customerName, setCustomerName] = useState<string>('');
+  const [countryCode, setCountryCode] = useState<string>(DEFAULT_COUNTRY_CODE);
   const [customerPhone, setCustomerPhone] = useState<string>('');
   const [phoneError, setPhoneError] = useState<string | null>(null);
   type ZoneOption = 'Main Showroom' | 'Display Area' | 'Test Track' | 'Customer Lounge' | 'Service Bay';
@@ -27,6 +28,7 @@ export const QuickAddVisitorModal: React.FC<QuickAddVisitorModalProps> = ({ isOp
     setSalesperson('');
     setNotes('');
     setCustomerName('');
+    setCountryCode(DEFAULT_COUNTRY_CODE);
     setCustomerPhone('');
     setPhoneError(null);
     setZone('');
@@ -43,17 +45,18 @@ export const QuickAddVisitorModal: React.FC<QuickAddVisitorModalProps> = ({ isOp
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!purpose || !customerName.trim() || !zone) return;
-    const err = customerPhoneError(customerPhone);
+    const err = mobileNumberError(countryCode, customerPhone);
     if (err) {
       setPhoneError(err);
       return;
     }
+    const formattedPhone = formatPhoneNumber(countryCode, customerPhone);
     addNewVisitor({
       visitPurpose: purpose as VisitPurpose,
       assignedSalesperson: purpose ? salesperson : null,
       staffNotes: notes.trim() || null,
       customerName: customerName.trim(),
-      customerPhone: customerPhone.trim() || null,
+      customerPhone: formattedPhone || null,
       zoneEntered: zone as ZoneOption,
     });
 
@@ -140,7 +143,7 @@ export const QuickAddVisitorModal: React.FC<QuickAddVisitorModalProps> = ({ isOp
               <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">
                 Customer Contact <span className="text-rose-600">*</span>
               </label>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-[1fr_1.35fr] gap-2">
                 <input
                   type="text"
                   value={customerName}
@@ -152,24 +155,48 @@ export const QuickAddVisitorModal: React.FC<QuickAddVisitorModalProps> = ({ isOp
                   placeholder="Customer name *"
                   className="w-full px-3.5 py-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-blue-600 focus:ring-2 focus:ring-blue-100 outline-none transition font-medium text-slate-800"
                 />
-                <input
-                  type="tel"
-                  inputMode="numeric"
-                  pattern="[0-9]*"
-                  value={customerPhone}
-                  onChange={(e) => {
-                    const digitsOnly = e.target.value.replace(/\D/g, '');
-                    setCustomerPhone(digitsOnly);
-                    setPhoneError(null);
-                  }}
-                  maxLength={15}
-                  autoComplete="off"
-                  aria-label="Customer phone (optional)"
-                  aria-invalid={!!phoneError}
-                  placeholder="Phone number (Optional)"
-                  className={`w-full px-3.5 py-2.5 text-xs bg-slate-50 border rounded-xl focus:bg-white focus:ring-2 outline-none transition font-medium text-slate-800 ${phoneError ? 'border-rose-400 focus:border-rose-500 focus:ring-rose-100' : 'border-slate-200 focus:border-blue-600 focus:ring-blue-100'
+                <div
+                  className={`flex items-stretch bg-slate-50 border rounded-xl focus-within:bg-white focus-within:ring-2 transition overflow-hidden ${phoneError ? 'border-rose-400 focus-within:border-rose-500 focus-within:ring-rose-100' : 'border-slate-200 focus-within:border-blue-600 focus-within:ring-blue-100'
                     }`}
-                />
+                >
+                  <select
+                    value={countryCode}
+                    onChange={(e) => {
+                      const nextCode = e.target.value;
+                      setCountryCode(nextCode);
+                      if (nextCode === '+91' && customerPhone.length > 10) {
+                        setCustomerPhone(customerPhone.slice(0, 10));
+                      }
+                      setPhoneError(null);
+                    }}
+                    aria-label="Country code"
+                    className="px-2 py-2.5 text-xs bg-transparent border-r border-slate-200 outline-none font-semibold text-slate-700 cursor-pointer shrink-0"
+                  >
+                    {COUNTRY_CODES.map((c) => (
+                      <option key={c.code} value={c.code}>
+                        {c.code}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="tel"
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    value={customerPhone}
+                    onChange={(e) => {
+                      const maxLen = countryCode === '+91' ? 10 : 12;
+                      const digitsOnly = e.target.value.replace(/\D/g, '').slice(0, maxLen);
+                      setCustomerPhone(digitsOnly);
+                      setPhoneError(null);
+                    }}
+                    maxLength={countryCode === '+91' ? 10 : 12}
+                    autoComplete="off"
+                    aria-label="Customer phone (optional)"
+                    aria-invalid={!!phoneError}
+                    placeholder="Phone number (Optional)"
+                    className="w-full min-w-0 px-2.5 py-2.5 text-xs bg-transparent outline-none font-medium text-slate-800"
+                  />
+                </div>
               </div>
               {phoneError && <p className="text-[11px] text-rose-600 font-semibold mt-1.5">{phoneError}</p>}
             </div>
@@ -217,7 +244,7 @@ export const QuickAddVisitorModal: React.FC<QuickAddVisitorModalProps> = ({ isOp
               <button
                 type="button"
                 onClick={resetForm}
-                disabled={!purpose && !salesperson && !customerName && !customerPhone && !notes && !zone}
+                disabled={!purpose && !salesperson && !customerName && !customerPhone && countryCode === DEFAULT_COUNTRY_CODE && !notes && !zone}
                 className="flex-1 py-2.5 bg-white enabled:hover:bg-blue-50 enabled:hover:border-blue-400 enabled:hover:text-blue-700 disabled:opacity-50 disabled:cursor-not-allowed text-slate-700 font-bold rounded-xl text-xs border border-slate-300 transition shadow-2xs enabled:active:scale-95"
               >
                 Reset

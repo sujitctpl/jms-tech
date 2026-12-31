@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { VisitorRecord, VisitPurpose, VisitOutcome, VISIT_OUTCOMES } from '../../types';
 import { isSalesPurpose, isBookingPurpose } from '../../data/taggingPresets';
 import { useShowroom } from '../../context/ShowroomContext';
-import { customerPhoneError } from '../../utils/formatters';
+import { COUNTRY_CODES, DEFAULT_COUNTRY_CODE, formatPhoneNumber, mobileNumberError, splitPhoneNumber } from '../../utils/formatters';
 import { X, UserCheck, CheckCircle2, ZoomIn, User, Phone, BadgeCheck } from 'lucide-react';
 
 interface TagVisitorModalProps {
@@ -18,6 +18,7 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
   const [selectedOutcome, setSelectedOutcome] = useState<VisitOutcome | null>(null);
   const [notes, setNotes] = useState<string>('');
   const [customerName, setCustomerName] = useState<string>('');
+  const [countryCode, setCountryCode] = useState<string>(DEFAULT_COUNTRY_CODE);
   const [customerPhone, setCustomerPhone] = useState<string>('');
   const [isSaved, setIsSaved] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
@@ -66,7 +67,9 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
     // editing them broke exit attribution for tagged visitors.
     setNotes(visitor.staffNotes || '');
     setCustomerName(visitor.customerName || '');
-    setCustomerPhone(visitor.customerPhone || '');
+    const parsedPhone = splitPhoneNumber(visitor.customerPhone);
+    setCountryCode(parsedPhone.countryCode);
+    setCustomerPhone(parsedPhone.number);
     setSaveError(null);
   }, [visitor, taggingConfig.requireManualPurpose, activePurposes]);
 
@@ -104,13 +107,18 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
   const initialPurpose = visitor.visitPurpose || '';
   const initialOutcome = visitor.visitOutcome ?? (isBookingPurpose(visitor.visitPurpose) ? 'Booked' : null);
   const effectiveOutcome = showOutcome ? selectedOutcome : null;
+  const initialPhoneFormatted = formatPhoneNumber(
+    splitPhoneNumber(visitor.customerPhone).countryCode,
+    splitPhoneNumber(visitor.customerPhone).number,
+  );
+  const currentPhoneFormatted = formatPhoneNumber(countryCode, customerPhone);
   const hasChanges =
     selectedPurpose !== initialPurpose ||
     selectedSalesperson !== (visitor.assignedSalesperson || '') ||
     effectiveOutcome !== initialOutcome ||
     notes.trim() !== (visitor.staffNotes || '').trim() ||
     customerName.trim() !== (visitor.customerName || '').trim() ||
-    customerPhone.trim() !== (visitor.customerPhone || '').trim();
+    currentPhoneFormatted !== initialPhoneFormatted;
 
   const choosePurpose = (label: string) => {
     setSelectedPurpose(label);
@@ -120,7 +128,7 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedPurpose || !hasChanges || isSaving) return;
-    const phoneErr = customerPhoneError(customerPhone);
+    const phoneErr = mobileNumberError(countryCode, customerPhone);
     if (phoneErr) {
       setSaveError(phoneErr);
       return;
@@ -129,7 +137,7 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
     setIsSaving(true);
     const result = await tagVisitor(
       visitor.id, selectedPurpose, selectedSalesperson, notes, showOutcome ? selectedOutcome : null,
-      { name: customerName, phone: customerPhone },
+      { name: customerName, phone: currentPhoneFormatted },
     );
     setIsSaving(false);
     if (!result.ok) {
@@ -440,24 +448,47 @@ export const TagVisitorModal: React.FC<TagVisitorModalProps> = ({ visitor, onClo
                       className="w-full pl-10 pr-3.5 py-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-blue-600 focus:ring-2 focus:ring-blue-100 outline-none transition font-semibold text-slate-800"
                     />
                   </div>
-                  <div className="relative">
-                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+                  <div className="flex items-stretch bg-slate-50 border border-slate-200 rounded-xl focus-within:bg-white focus-within:border-blue-600 focus-within:ring-2 focus-within:ring-blue-100 transition overflow-hidden">
+                    <div className="pl-3 flex items-center pointer-events-none text-slate-400">
                       <Phone className="w-4 h-4" />
                     </div>
+                    <select
+                      value={countryCode}
+                      onChange={(e) => {
+                        const nextCode = e.target.value;
+                        setCountryCode(nextCode);
+                        if (nextCode === '+91' && customerPhone.length > 10) {
+                          setCustomerPhone(customerPhone.slice(0, 10));
+                        }
+                        if (saveError) setSaveError(null);
+                      }}
+                      aria-label="Country code"
+                      className="px-2 py-2.5 text-xs bg-transparent border-r border-slate-200 outline-none font-semibold text-slate-700 cursor-pointer shrink-0"
+                    >
+                      {!COUNTRY_CODES.some((c) => c.code === countryCode) && (
+                        <option value={countryCode}>{countryCode}</option>
+                      )}
+                      {COUNTRY_CODES.map((c) => (
+                        <option key={c.code} value={c.code}>
+                          {c.code}
+                        </option>
+                      ))}
+                    </select>
                     <input
                       type="tel"
                       inputMode="numeric"
                       pattern="[0-9]*"
                       value={customerPhone}
                       onChange={(e) => {
-                        setCustomerPhone(e.target.value.replace(/\D/g, ''));
+                        const maxLen = countryCode === '+91' ? 10 : 12;
+                        setCustomerPhone(e.target.value.replace(/\D/g, '').slice(0, maxLen));
                         if (saveError) setSaveError(null);
                       }}
-                      maxLength={15}
+                      maxLength={countryCode === '+91' ? 10 : 12}
                       autoComplete="off"
                       aria-label="Customer phone"
                       placeholder="Phone number (Optional)"
-                      className="w-full pl-10 pr-3.5 py-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-blue-600 focus:ring-2 focus:ring-blue-100 outline-none transition font-semibold text-slate-800"
+                      className="w-full min-w-0 px-3 py-2.5 text-xs bg-transparent outline-none font-semibold text-slate-800"
                     />
                   </div>
                 </div>
