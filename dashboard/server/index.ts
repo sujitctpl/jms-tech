@@ -3,7 +3,7 @@ import cors from 'cors';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import nodemailer from 'nodemailer';
-import { pool, initDatabase } from './db.js';
+import { pool, ensureDbInitialized } from './db.js';
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -91,8 +91,12 @@ async function requireSuperadmin(req: express.Request, res: express.Response, ne
 app.use(cors());
 app.use(express.json());
 
-// Initialize PostgreSQL tables and seeds
-initDatabase();
+// Initialize PostgreSQL tables and seeds and ensure schema is ready before handling requests
+void ensureDbInitialized();
+app.use(async (_req, _res, next) => {
+  await ensureDbInitialized();
+  next();
+});
 
 // Health check
 app.get(['/api/health', '/health'], async (_req, res) => {
@@ -214,6 +218,7 @@ app.post(['/api/auth/login', '/auth/login'], async (req, res) => {
 
 // Verify active single-session token
 app.get(['/api/auth/session', '/auth/session'], requireAuthenticatedAdmin, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   const authAdmin = (req as express.Request & { authAdmin?: { id: number; name: string; email: string; role: string } }).authAdmin;
   return res.json({ success: true, user: authAdmin });
 });

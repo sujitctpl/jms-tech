@@ -22,7 +22,9 @@ export const pool = new Pool(
       }
 );
 
-export async function initDatabase() {
+let initPromise: Promise<boolean> | null = null;
+
+export async function initDatabase(): Promise<boolean> {
   try {
     const client = await pool.connect();
     console.log(`[PostgreSQL] Connected to ${pgDatabaseName} (${isProdEnv ? 'PROD' : 'LOCAL'}) successfully.`);
@@ -86,7 +88,21 @@ export async function initDatabase() {
     }
 
     client.release();
+    return true;
   } catch (error) {
     console.error('[PostgreSQL] Database initialization error:', error);
+    return false;
   }
+}
+
+export async function ensureDbInitialized(): Promise<boolean> {
+  if (!initPromise) {
+    initPromise = initDatabase().then((ok) => {
+      if (!ok) {
+        initPromise = null;
+      }
+      return ok;
+    });
+  }
+  return initPromise;
 }

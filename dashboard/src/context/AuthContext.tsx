@@ -41,9 +41,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const clearSessionError = useCallback(() => setSessionError(null), []);
 
-  const clearLocalSession = useCallback((reason?: string) => {
-    localStorage.removeItem(CURRENT_USER_KEY);
-    sessionStorage.removeItem(CURRENT_USER_KEY);
+  const clearLocalSession = useCallback((reason?: string, failedToken?: string) => {
+    const shouldClearStorage = (raw: string | null) => {
+      if (!failedToken || !raw) return true;
+      try {
+        const parsed: User = JSON.parse(raw);
+        return !parsed.token || parsed.token === failedToken;
+      } catch {
+        return true;
+      }
+    };
+    if (shouldClearStorage(localStorage.getItem(CURRENT_USER_KEY))) {
+      localStorage.removeItem(CURRENT_USER_KEY);
+    }
+    if (shouldClearStorage(sessionStorage.getItem(CURRENT_USER_KEY))) {
+      sessionStorage.removeItem(CURRENT_USER_KEY);
+    }
     setUser(null);
     if (reason) {
       setSessionError(reason);
@@ -52,10 +65,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const verifySession = useCallback(
     async (token?: string) => {
-      if (!token) return;
       try {
+        const headers: Record<string, string> = {};
+        if (token) {
+          headers.Authorization = `Bearer ${token}`;
+        }
         const res = await fetch('/api/auth/session', {
-          headers: { Authorization: `Bearer ${token}` },
+          headers,
+          cache: 'no-store',
         });
         if (res.status === 401 || res.status === 403) {
           let message =
@@ -66,7 +83,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           } catch {
             // Use default termination message
           }
-          clearLocalSession(message);
+          clearLocalSession(message, token);
         }
       } catch {
         // Ignore transient network errors
@@ -84,9 +101,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (activeUser) {
         const parsed: User = JSON.parse(activeUser);
         setUser(parsed);
-        if (parsed.token) {
-          void verifySession(parsed.token);
-        }
+        void verifySession(parsed.token);
       } else {
         setUser(null);
       }
@@ -100,8 +115,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // Enforce single active session across tabs, focus changes, and periodic checks
   useEffect(() => {
-    const token = user?.token;
-    if (!token) return;
+    if (!user) return;
+    const token = user.token;
 
     const handleFocusOrVisibility = () => {
       if (document.visibilityState === 'visible') {
@@ -113,14 +128,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     document.addEventListener('visibilitychange', handleFocusOrVisibility);
     const intervalId = window.setInterval(() => {
       void verifySession(token);
-    }, 15000);
+    }, 5000);
 
     return () => {
       window.removeEventListener('focus', handleFocusOrVisibility);
       document.removeEventListener('visibilitychange', handleFocusOrVisibility);
       window.clearInterval(intervalId);
     };
-  }, [user?.token, verifySession]);
+  }, [user, verifySession]);
 
   // Login with PostgreSQL Backend
   const login = async (email: string, passwordPlain: string, rememberMe = true) => {
