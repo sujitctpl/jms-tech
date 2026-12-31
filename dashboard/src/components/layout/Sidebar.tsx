@@ -6,12 +6,14 @@ import {
   TrendingUp,
   Tags,
   FileSpreadsheet,
+  ShieldCheck,
   Settings,
   ChevronRight,
   PanelLeftClose,
   PanelLeftOpen,
 } from 'lucide-react';
 import { useShowroom } from '../../context/ShowroomContext';
+import { useAuth } from '../../context/AuthContext';
 
 export type ActiveTab =
   | 'dashboard'
@@ -20,6 +22,7 @@ export type ActiveTab =
   | 'peak-hours'
   | 'visit-purpose'
   | 'reports'
+  | 'admins'
   | 'settings';
 
 interface SidebarProps {
@@ -40,6 +43,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onToggleCollapse,
 }) => {
   const { metrics } = useShowroom();
+  const { user } = useAuth();
+  const isSuperadmin = user?.role === 'superadmin';
 
   const navigationItems = [
     {
@@ -80,6 +85,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: FileSpreadsheet,
       badge: null,
     },
+    ...(isSuperadmin
+      ? [
+          {
+            id: 'admins' as ActiveTab,
+            label: 'Admins',
+            icon: ShieldCheck,
+            badge: null,
+          },
+        ]
+      : []),
     {
       id: 'settings' as ActiveTab,
       label: 'Settings',
