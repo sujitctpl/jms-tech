@@ -361,7 +361,7 @@ export const AdminsView: React.FC = () => {
     return (
       <div className="w-full space-y-4 pb-6">
         <header className="page-header flex items-center justify-between gap-3">
-          <PageTitle icon={ShieldCheck} title="Admins" subtitle="Administrator management" />
+          <PageTitle icon={ShieldCheck} title="Admin" />
           <HeaderActions className="hidden lg:flex" />
         </header>
         <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-6 flex items-start gap-3">
@@ -380,11 +380,7 @@ export const AdminsView: React.FC = () => {
   return (
     <div className="w-full space-y-4 pb-6">
       <header className="page-header flex items-center justify-between gap-3">
-        <PageTitle
-          icon={ShieldCheck}
-          title="Admins"
-          subtitle={`${stats.total} account${stats.total === 1 ? '' : 's'} · ${stats.active} active`}
-        />
+        <PageTitle icon={ShieldCheck} title="Admin" />
         <HeaderActions className="hidden lg:flex" />
       </header>
 

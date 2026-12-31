@@ -155,7 +155,7 @@ export const AddEmployeeModal: React.FC<AddEmployeeModalProps> = ({
 
       computeNextEmployeeId();
     } else {
-      stopWebcam();
+      resetFormFields();
     }
   }, [isOpen, employees]);
 
@@ -167,7 +167,13 @@ export const AddEmployeeModal: React.FC<AddEmployeeModalProps> = ({
     setLateGrace('0');
     setErrorMsg(null);
     setSuccessMsg(null);
-    handleClearAllPhotos();
+    setPhotos((prev) => {
+      prev.forEach((p) => URL.revokeObjectURL(p.preview));
+      return [];
+    });
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
     stopWebcam();
   };
 
@@ -450,7 +456,7 @@ export const AddEmployeeModal: React.FC<AddEmployeeModalProps> = ({
       <div className="bg-white rounded-3xl max-w-xl w-full p-6 sm:p-7 shadow-2xl border border-slate-200/80 relative max-h-[92vh] overflow-y-auto">
         <button
           onClick={() => {
-            stopWebcam();
+            resetFormFields();
             onClose();
           }}
           className="absolute top-5 right-5 p-2 text-slate-400 hover:text-slate-600 rounded-xl hover:bg-slate-100 transition"
@@ -486,7 +492,7 @@ export const AddEmployeeModal: React.FC<AddEmployeeModalProps> = ({
             </div>
           </div>
         ) : (
-          <form onSubmit={handleSubmit} className="space-y-4">
+          <form onSubmit={handleSubmit} autoComplete="off" className="space-y-4">
             {errorMsg && (
               <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2.5 text-xs text-rose-800">
                 <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
