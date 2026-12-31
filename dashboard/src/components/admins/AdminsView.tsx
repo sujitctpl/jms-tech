@@ -112,7 +112,7 @@ export const AdminsView: React.FC = () => {
       ]);
       const admData = await admRes.json();
       if (admRes.ok && admData.success) {
-        setAdmins(admData.admins || []);
+        setAdmins((admData.admins || []).filter((a: AdminAccount) => a.role !== 'superadmin'));
       } else {
         setNotice({ tone: 'error', text: admData.error || 'Failed to load administrators.' });
       }

@@ -7,7 +7,7 @@ import { HeaderActions } from '../layout/HeaderActions';
 import { PageTitle } from '../layout/PageTitle';
 import { Notice, NoticeState } from '../settings/ui';
 
-type CrudAction = 'read' | 'write' | 'update' | 'delete';
+type CrudAction = 'read' | 'write' | 'update';
 
 interface ModuleDefinition {
   key: string;
@@ -17,12 +17,11 @@ interface ModuleDefinition {
 
 const JMS_MODULES: ModuleDefinition[] = [
   { key: 'dashboard', label: 'Dashboard Overview', actions: ['read'] },
-  { key: 'visitors', label: 'Visitors', actions: ['read', 'write', 'update', 'delete'] },
+  { key: 'visitors', label: 'Visitors', actions: ['read', 'write', 'update'] },
   { key: 'visit_purpose', label: 'Visit Purpose', actions: ['read', 'update'] },
-  { key: 'attendance', label: 'Employee Attendance', actions: ['read', 'write', 'update', 'delete'] },
+  { key: 'attendance', label: 'Employee Attendance', actions: ['read', 'write', 'update'] },
   { key: 'peak_hours', label: 'Peak Hours', actions: ['read'] },
   { key: 'reports', label: 'Reports & Export', actions: ['read'] },
-  { key: 'cameras_zones', label: 'Cameras & Floor Zones', actions: ['read', 'write', 'update', 'delete'] },
   { key: 'store_settings', label: 'Store & Tagging Settings', actions: ['read', 'update'] },
 ];
 
@@ -41,7 +40,6 @@ const CRUD_COLUMNS: { key: CrudAction; label: string }[] = [
   { key: 'read', label: 'Read' },
   { key: 'write', label: 'Write' },
   { key: 'update', label: 'Update' },
-  { key: 'delete', label: 'Delete' },
 ];
 
 function countEnabledPermissions(perms: ModulePermissionsState | undefined): number {
@@ -256,6 +254,38 @@ export const RolesView: React.FC = () => {
       </header>
 
       {notice && <Notice notice={notice} onDismiss={() => setNotice(null)} />}
+
+      {/* Top Navigation Tabs */}
+      <div className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white p-1.5 shadow-2xs">
+        <button
+          type="button"
+          onClick={handleCancelForm}
+          className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+            !isFormOpen
+              ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-200'
+              : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          <ShieldCheck className="h-3.5 w-3.5" />
+          <span>Saved Roles ({roles.length})</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            if (!isFormOpen) {
+              startCreateRole();
+            }
+          }}
+          className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+            isFormOpen
+              ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-200'
+              : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          <KeyRound className="h-3.5 w-3.5" />
+          <span>{editingRoleId !== null ? 'Edit Role Permissions' : 'Role Permissions'}</span>
+        </button>
+      </div>
 
       {/* Existing Roles List */}
       {!isFormOpen && (
